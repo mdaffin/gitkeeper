@@ -48,9 +48,13 @@
               toolchain
               openssl
               pkg-config
+              git
+              gh
               cargo-deny
               cargo-edit
               cargo-watch
+              cargo-nextest
+              ripgrep
               rust-analyzer
             ];
 
