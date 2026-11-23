@@ -43,7 +43,44 @@ fn main() {
 /// Display all gitkeeper worktrees with which commits are on them
 #[command]
 fn status() {
-    unimplemented!()
+    let default_branch_name = resolve_default_branch("origin");
+
+    println!("==== {} ====", default_branch_name);
+
+    let worktrees = worktree_list();
+    let prs = if worktrees.is_empty() {
+        Vec::new()
+    } else {
+        pull_requests()
+    };
+
+    for worktree in &worktrees {
+        let branch = worktree.branch.as_str();
+
+        let based_on = match branch_parent(branch) {
+            Some(parent) => format!(" based on {parent}"),
+            None => String::new(),
+        };
+
+        // Compare against the stacked parent when present, else the default branch.
+        let base_ref = parent_ref(branch).unwrap_or_else(|| default_branch_name.clone());
+
+        // Skip branches with no commits in their range (matches the reference, which prints only
+        // worktrees that actually have commits beyond their base).
+        let log = git_out(&["log", "--oneline", &format!("{base_ref}..{branch}")]);
+        if log.as_deref().unwrap_or("").is_empty() {
+            continue;
+        }
+
+        println!();
+        println!(
+            "==== {}{}{} ====",
+            branch,
+            based_on,
+            branch_notes_for(worktree, &prs)
+        );
+        println!("{}", log.unwrap_or_default());
+    }
 }
 
 /// The default branch for the given remote, e.g. `origin/main`. Prints the name the remote's
