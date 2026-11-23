@@ -10,6 +10,7 @@
 use defcmd::command;
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,12 +21,15 @@ use std::process::Command;
 enum GitKeeperError {
     /// The requested branch has no matching gk-managed worktree.
     NotFound(String),
+    /// The user provided no branch name (an empty or whitespace-only trimmed input).
+    Empty(String),
 }
 
 impl fmt::Display for GitKeeperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GitKeeperError::NotFound(msg) => write!(f, "{}", msg),
+            GitKeeperError::Empty(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -317,6 +321,26 @@ fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
             }
         }
     }
+}
+
+// Pick a branch to act on: a multi-select fuzzy picker when there are managed branches to choose
+// from (milestone 04), or the CLI escape hatch below. The escape hatch matches the reference: an
+// empty (or whitespace-only) trimmed name is an error, and the returned name is trimmed. The `new`
+// flag only matters to the picker (skip the list when creating a fresh branch); the escape hatch
+// reads a name either way.
+#[allow(dead_code)]
+fn prompt_branch(_new: bool) -> Result<String, GitKeeperError> {
+    // The escape hatch: read a name from stdin, trim it, and reject an empty one — mirroring the
+    // reference's `if ($name | default "" | str trim | is-empty) { error ... } $name | str trim`.
+    let mut name = String::new();
+    std::io::stdin()
+        .read_line(&mut name)
+        .map_err(|e| GitKeeperError::NotFound(format!("could not read branch name: {e}")))?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err(GitKeeperError::Empty("No branch given".to_string()));
+    }
+    Ok(name)
 }
 
 // Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
