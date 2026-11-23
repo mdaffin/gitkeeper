@@ -256,6 +256,69 @@ fn branch_worktree_dir(branch: &str) -> PathBuf {
     PathBuf::from(data_dir()).join(branch)
 }
 
+#[allow(dead_code)]
+fn git_config_get(key: &str) -> Option<String> {
+    // A git config --get for an unset key fails, so keep it non-panicking: None on failure, Some of
+    // the trimmed stdout otherwise. That is the resilient read the invariants insist on.
+    git_out(&["config", "--get", key]).map(|v| v.trim().to_string())
+}
+
+// The branch a stacked branch was created from, or `None` if it is based on the default branch.
+#[allow(dead_code)]
+fn branch_parent(branch: &str) -> Option<String> {
+    git_config_get(&format!("branch.{}.gk-parent", branch))
+}
+
+// The commit the stacked branch was last rebuilt against (the branch's own commits start here), or
+// `None` if unset.
+#[allow(dead_code)]
+fn branch_parent_base(branch: &str) -> Option<String> {
+    git_config_get(&format!("branch.{}.gk-parent-base", branch))
+}
+
+// The ref to compare/rebase a stacked branch against: the local parent if it exists as a branch,
+// else `origin/<parent>` — mirrors the script exactly. `None` if the branch is not stacked.
+#[allow(dead_code)]
+fn parent_ref(branch: &str) -> Option<String> {
+    let parent = branch_parent(branch)?;
+    if git_out(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("refs/heads/{}", parent),
+    ])
+    .is_some()
+    {
+        Some(parent)
+    } else {
+        Some(format!("origin/{}", parent))
+    }
+}
+
+// How many levels deep a branch is stacked (0 for a branch based on the default branch), walking the
+// gk-parent chain up to 100 levels and bailing with a cycle error past the guard limit the same way
+// the script does.
+#[allow(dead_code)]
+fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
+    let mut current = branch.to_string();
+    let mut depth = 0;
+    loop {
+        match branch_parent(&current) {
+            None => return Ok(depth),
+            Some(parent) => {
+                depth += 1;
+                if depth >= 100 {
+                    return Err(GitKeeperError::NotFound(format!(
+                        "Branch ({}) has a cycle in its gk-parent chain. Fix it with `git config branch.<name>.gk-parent <parent>` or `git config --unset branch.<name>.gk-parent`.",
+                        branch
+                    )));
+                }
+                current = parent;
+            }
+        }
+    }
+}
+
 // Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
 // `worktree_list`, so several lookups still hit git only once). Returns the first match, or a
 // `GitKeeperError::NotFound` that points the user at `gk list` — the same help the reference gives.
@@ -361,6 +424,74 @@ fn filter_and_name(porcelain: &str, data_dir: &Path) -> Vec<Worktree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    // The read primitives in this file shell out with `Command::new("git")` and no `current_dir`, so
+    // they read whichever repo the process working directory is in. The stacked-branch test has to
+    // `set_current_dir` into its temp repo to read its config — and that is process-wide, so every
+    // test that depends on a stable working directory has to run while holding this lock.
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    // Restores the working directory on drop, so a panicking test still leaves CWD where it found it.
+    struct CwdRestore(PathBuf);
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    // Builds a throwaway repo whose config lives in an explicit `.git` directory that git will never
+    // auto-discover up the tree, and never consult the global config — so the stacked-branch reads
+    // (which shell out through git_out without setting a cwd) see exactly the keys this test writes.
+    // Returns the path to that isolated git dir.
+    fn temp_repo() -> PathBuf {
+        let base = std::env::temp_dir().join(format!("gitkeeper-test-{}", std::process::id()));
+        if base.exists() {
+            // Remove everything inside first; `git init` refuses to run in a non-empty directory, and a
+            // leftover from a crashed run would otherwise make this one fail too.
+            for entry in std::fs::read_dir(&base).unwrap() {
+                std::fs::remove_dir_all(entry.unwrap().path()).ok();
+            }
+        }
+        std::fs::create_dir_all(&base).unwrap();
+        let git_dir = base.join(".git");
+        git_config(&git_dir, &["init", "--initial-branch=main"]);
+        // A main branch (the "default"), plus three stacked branches: feature -> main,
+        // feature2 -> feature, feature3 -> upstream (a nonexistent local branch).
+        git_config(&git_dir, &["config", "user.email", "t@t.git"]);
+        git_config(&git_dir, &["config", "user.name", "t"]);
+        git_config(
+            &git_dir,
+            &["commit", "--allow-empty", "--no-gpg-sign", "-m", "test"],
+        );
+        git_dir
+    }
+
+    // Runs `git <args>` against an explicit git dir, so it never touches the global/user config. Used
+    // by the stacked-branch test to lay down and read config in an isolated repo.
+    fn git_config(git_dir: &Path, args: &[&str]) {
+        let mut all: Vec<&str> = Vec::with_capacity(args.len() + 2);
+        let git_dir_str = git_dir.to_string_lossy();
+        all.push("--git-dir");
+        all.push(&git_dir_str);
+        all.extend(args.iter().copied());
+        let out = Command::new("git")
+            .args(all)
+            .current_dir(git_dir.parent().unwrap())
+            .output()
+            .expect("git is available");
+        // `git config --get` on an unset key exits non-zero; that is the "None" case the reads rely
+        // on, so tolerate non-zero only for config reads and still assert success otherwise.
+        let ok = out.status.success()
+            || (args.first() == Some(&"config") && args.get(1) == Some(&"--get"));
+        assert!(
+            ok,
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     // The pure parser records the branch a block declares and the short HEAD hash; a detached block
     // (no `branch` line) is left with an empty branch for worktree_list to fill in.
@@ -404,13 +535,17 @@ branch refs/heads/ignored
         assert_eq!(result[1].branch, "detached1");
     }
 
-    // branch_worktree_dir is just data_dir joined with the branch name.
+    // branch_worktree_dir just joins data_dir with the branch name, so it reads the real repo's
+    // data_dir through the shell-out — run it under the cwd lock.
     #[test]
     fn branch_worktree_dir_is_data_dir_joined_with_branch() {
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdRestore(std::env::current_dir().unwrap());
         assert_eq!(
             branch_worktree_dir("feature"),
             PathBuf::from(data_dir()).join("feature")
         );
+        drop(restore);
     }
 
     // get_worktree_for finds a managed branch and errors on one outside the set (defaulting to a
@@ -435,5 +570,58 @@ branch refs/heads/ignored
             get_worktree_for("ghost", Some(&built)),
             Err(GitKeeperError::NotFound(_))
         ));
+    }
+
+    // These primitives shell out to git, so the tests drive real config through a throwaway
+    // `git init` repo rather than faking the runner.
+    #[test]
+    fn stacked_branch_reads() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdRestore(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // A main branch (the "default"), plus two stacked branches: feature -> main,
+        // feature2 -> feature.
+        git_config(&git_dir, &["config", "user.email", "t@t.git"]);
+        git_config(&git_dir, &["config", "user.name", "t"]);
+        git_config(&git_dir, &["config", "branch.feature.gk-parent", "main"]);
+        git_config(
+            &git_dir,
+            &["config", "branch.feature2.gk-parent", "feature"],
+        );
+        git_config(
+            &git_dir,
+            &["config", "branch.feature3.gk-parent", "upstream"],
+        );
+
+        // Unset gk-parent-base, a set one, and an unset gk-parent (a branch on the default).
+        assert_eq!(branch_parent("feature"), Some("main".to_string()));
+        assert_eq!(branch_parent_base("feature"), None);
+        git_config(
+            &git_dir,
+            &["config", "branch.feature.gk-parent-base", "deadbeef"],
+        );
+        assert_eq!(branch_parent_base("feature"), Some("deadbeef".to_string()));
+        assert_eq!(branch_parent("main"), None);
+
+        // parent_ref resolves a local parent, and falls back to origin/<parent> when the parent is
+        // not a local branch (here feature3 points at `upstream`, which does not exist locally).
+        assert_eq!(parent_ref("feature"), Some("main".to_string()));
+        assert_eq!(parent_ref("feature3"), Some("origin/upstream".to_string()));
+
+        // Depth: 0 on the default branch, deeper as you stack, counting the parent chain up to the
+        // first branch with no gk-parent.
+        assert_eq!(branch_depth("main").unwrap(), 0);
+        assert_eq!(branch_depth("feature").unwrap(), 1);
+        assert_eq!(branch_depth("feature2").unwrap(), 2);
+
+        // A gk-parent cycle is caught past the 100-level guard.
+        git_config(&git_dir, &["config", "branch.main.gk-parent", "feature"]);
+        assert!(matches!(
+            branch_depth("feature"),
+            Err(GitKeeperError::NotFound(_))
+        ));
+        drop(restore);
     }
 }
