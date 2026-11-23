@@ -248,6 +248,19 @@ fn git_out(args: &[&str]) -> Option<String> {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// Like git_out, but run with a specific working directory (used for the per-worktree dirty check),
+// or `None` on failure.
+#[allow(dead_code)]
+fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
 /// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
 /// its own worktrees.
@@ -473,6 +486,25 @@ fn pull_requests() -> Vec<PullRequest> {
     }
 }
 
+// The short status flags for one branch: uncommitted changes, whether it is pushed / how far it is
+// from its remote branch, and whether it has an outstanding PR. Mirrors the reference `branch_notes`
+// exactly — dirty first, then sync (pushed / ahead N, behind M / not pushed), then a PR note when
+// one exists — and returns them bracketed and joined with ", ". Pure helper, never a #[command].
+#[allow(dead_code)]
+fn branch_notes_for(worktree: &Worktree, prs: &[PullRequest]) -> String {
+    let branch = worktree.branch.clone();
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let dirty = git_out_in(&worktree.worktree, &["status", "--porcelain"])
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    let sync = sync_state(&branch, &remote_ref).unwrap_or(SyncState::NotPushed);
+    let pr = prs
+        .iter()
+        .find(|pr| pr.head_ref_name == branch)
+        .map(|pr| (pr.number, pr.state.as_str()));
+    format_branch_notes(dirty, sync, pr)
+}
+
 // The pure parser behind pull_requests: turn gh's `--json` array of objects into PullRequests. This
 // is a deliberately lenient grab for three specific keys — no serde_json dependency, just enough to
 // read the object gh emits. Anything malformed falls through to an empty vector (no PRs).
@@ -482,13 +514,15 @@ fn parse_pull_requests(json: &str) -> Vec<PullRequest> {
     for obj in json.split('}') {
         let head_ref_name = get_json_string(obj, "headRefName");
         let number = get_json_number(obj, "number");
-        let state = get_json_string(obj, "state");
-        if let (Some(head), Some(n), Some(st)) = (head_ref_name, number, state) {
-            prs.push(PullRequest {
-                head_ref_name: head,
-                number: n,
-                state: st,
-            });
+        let state = get_json_string(obj, "state").unwrap_or_default();
+        if let (Some(head), Some(n)) = (head_ref_name, number) {
+            if !state.is_empty() {
+                prs.push(PullRequest {
+                    head_ref_name: head,
+                    number: n,
+                    state,
+                });
+            }
         }
     }
     prs
@@ -519,6 +553,69 @@ fn get_json_number(obj: &str, key: &str) -> Option<u64> {
     let rest = after_colon.trim_start();
     let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     num_str.parse().ok()
+}
+
+// The pure formatter behind branch_notes: turn the dirty/sync/PR findings for one branch into the
+// bracketed note the reference produces, e.g. `[pushed]`, `[not pushed]`,
+// `[dirty, ahead 2, behind 1]`, `[PR #12 open]`. A note is only shown when it has content, and the
+// parts are joined with ", " inside brackets.
+#[allow(dead_code)]
+fn format_branch_notes(dirty: bool, sync: SyncState, pr: Option<(u64, &str)>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if dirty {
+        parts.push("dirty".to_string());
+    }
+    match sync {
+        SyncState::Pushed => parts.push("pushed".to_string()),
+        SyncState::NotPushed => parts.push("not pushed".to_string()),
+        SyncState::Ahead { ahead, behind } => parts.push(format!("ahead {ahead}, behind {behind}")),
+    }
+    match pr {
+        Some((number, state)) => parts.push(format!("PR #{number} {}", state.to_ascii_lowercase())),
+        None => {}
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+// A branch's sync state against its remote counterpart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncState {
+    // Everything is pushed and the branch matches the remote.
+    Pushed,
+    // No remote branch yet.
+    NotPushed,
+    // The branch has commits the remote lacks (`ahead`) and/or the remote has commits the branch
+    // lacks (`behind`); either can be zero when the other is non-zero.
+    Ahead { ahead: u64, behind: u64 },
+}
+
+// The sync state of `branch` against `origin/<branch>`. `None` when the branch has never been
+// pushed (no remote branch yet), matching the reference's ["not pushed"] branch.
+#[allow(dead_code)]
+fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
+    if git_out(&["rev-parse", "--verify", "--quiet", remote_ref]).is_some() {
+        let counts = git_out(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{branch}...{remote_ref}"),
+        ]);
+        match counts {
+            Some(out) => {
+                let mut it = out.split('\t');
+                let ahead = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let behind = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                if ahead == 0 && behind == 0 {
+                    Some(SyncState::Pushed)
+                } else {
+                    Some(SyncState::Ahead { ahead, behind })
+                }
+            }
+            None => Some(SyncState::NotPushed),
+        }
+    } else {
+        None
+    }
 }
 
 // The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
@@ -759,6 +856,60 @@ branch refs/heads/ignored
         assert_eq!(get_json_number(obj, "number"), Some(42));
         assert_eq!(get_json_string(obj, "missing"), None);
         assert_eq!(get_json_number(obj, "missing"), None);
+    }
+
+    // format_branch_notes builds the bracketed note: dirty first, then sync state, then a PR note,
+    // joined with ", " inside brackets. Empty notes (pushed with no other state) still render [].
+    #[test]
+    fn format_branch_notes_builds_bracketed_note() {
+        assert_eq!(
+            format_branch_notes(false, SyncState::NotPushed, None),
+            "[not pushed]"
+        );
+        assert_eq!(
+            format_branch_notes(false, SyncState::Pushed, None),
+            "[pushed]"
+        );
+        assert_eq!(
+            format_branch_notes(
+                true,
+                SyncState::Ahead {
+                    ahead: 2,
+                    behind: 1
+                },
+                None
+            ),
+            "[dirty, ahead 2, behind 1]"
+        );
+        assert_eq!(
+            format_branch_notes(
+                false,
+                SyncState::Ahead {
+                    ahead: 0,
+                    behind: 3
+                },
+                None
+            ),
+            "[ahead 0, behind 3]"
+        );
+        assert_eq!(
+            format_branch_notes(false, SyncState::NotPushed, Some((12, "open"))),
+            "[not pushed, PR #12 open]"
+        );
+    }
+
+    // When there is nothing dirty and the branch matches its remote exactly, only "pushed" shows.
+    // A PR note is appended after sync state, and a clean non-pushed branch shows the sync note.
+    #[test]
+    fn format_branch_notes_combines_dirty_sync_pr() {
+        assert_eq!(
+            format_branch_notes(true, SyncState::Pushed, Some((7, "open"))),
+            "[dirty, pushed, PR #7 open]"
+        );
+        assert_eq!(
+            format_branch_notes(false, SyncState::NotPushed, Some((9, "closed"))),
+            "[not pushed, PR #9 closed]"
+        );
     }
 
     #[test]
