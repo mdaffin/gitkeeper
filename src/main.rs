@@ -9,8 +9,26 @@
 
 use defcmd::command;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The one error this milestone surfaces: a branch that no managed worktree could be found for.
+/// Small and growable — later milestones add variants here rather than around the port.
+#[derive(Debug)]
+#[allow(dead_code)]
+enum GitKeeperError {
+    /// The requested branch has no matching gk-managed worktree.
+    NotFound(String),
+}
+
+impl fmt::Display for GitKeeperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GitKeeperError::NotFound(msg) => write!(f, "{}", msg),
+        }
+    }
+}
 
 /// The default entry point. Calls `main status`.
 #[command]
@@ -230,6 +248,31 @@ fn data_dir() -> String {
         .into_owned()
 }
 
+// Where the worktree for `branch` lives: `<data_dir>/<branch>`, exactly how gk lays its branches out.
+#[allow(dead_code)]
+fn branch_worktree_dir(branch: &str) -> PathBuf {
+    PathBuf::from(data_dir()).join(branch)
+}
+
+// Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
+// `worktree_list`, so several lookups still hit git only once). Returns the first match, or a
+// `GitKeeperError::NotFound` that points the user at `gk list` — the same help the reference gives.
+#[allow(dead_code)]
+fn get_worktree_for(
+    branch: &str,
+    worktrees: Option<&Vec<Worktree>>,
+) -> Result<Worktree, GitKeeperError> {
+    let set = worktrees.cloned().unwrap_or_else(worktree_list);
+    set.into_iter()
+        .find(|wt| wt.branch == branch)
+        .ok_or_else(|| {
+            GitKeeperError::NotFound(format!(
+                "no worktree for branch '{}'; run `gk list` to see managed branches",
+                branch
+            ))
+        })
+}
+
 // A single row of `git worktree list --porcelain`: the worktree's path, the short SHA of its HEAD,
 // and the branch name gk assigns it (empty for a detached worktree, filled in from its path in
 // worktree_list).
@@ -357,5 +400,38 @@ branch refs/heads/ignored
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].branch, "feature");
         assert_eq!(result[1].branch, "detached1");
+    }
+
+    // branch_worktree_dir is just data_dir joined with the branch name.
+    #[test]
+    fn branch_worktree_dir_is_data_dir_joined_with_branch() {
+        assert_eq!(
+            branch_worktree_dir("feature"),
+            PathBuf::from(data_dir()).join("feature")
+        );
+    }
+
+    // get_worktree_for finds a managed branch and errors on one outside the set (defaulting to a
+    // live worktree_list).
+    #[test]
+    fn get_worktree_for_finds_and_errors() {
+        let built = vec![
+            Worktree {
+                worktree: PathBuf::from("/tmp/x/gitkeeper/feature"),
+                commit: "abc1234".to_string(),
+                branch: "feature".to_string(),
+            },
+            Worktree {
+                worktree: PathBuf::from("/tmp/x/gitkeeper/detached1"),
+                commit: "fedcba0".to_string(),
+                branch: "detached1".to_string(),
+            },
+        ];
+        let found = get_worktree_for("feature", Some(&built)).unwrap();
+        assert_eq!(found.commit, "abc1234");
+        assert!(matches!(
+            get_worktree_for("ghost", Some(&built)),
+            Err(GitKeeperError::NotFound(_))
+        ));
     }
 }
