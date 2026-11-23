@@ -169,7 +169,7 @@ fn pr(
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(branch: String) {
-    unimplemented!()
+    create_branch(&branch, None, false);
 }
 
 /// Remove a branch and worktree that is managed by gitkeeper
@@ -666,6 +666,46 @@ fn worktree_list() -> Vec<Worktree> {
     filter_and_name(&raw, data_dir_path)
 }
 
+// Add a branch + worktree under the data dir, and record the stacked-branch metadata on create.
+// The worktree is created from `origin/<from>` when `--from` is given (the remote-tracking ref, so
+// the worktree starts at the base rather than the tip of a stale local branch), while `gk-parent`
+// records the local base name; without `--from` it is created from the default branch and left
+// unstacked (`gk-parent` unset). `--force` first wipes any existing branch + worktree for the name.
+#[allow(dead_code)]
+fn create_branch(branch: &str, from: Option<&str>, force: bool) {
+    if force {
+        if worktree_list().iter().any(|it| it.branch == branch) {
+            git_out(&[
+                "worktree",
+                "remove",
+                "--force",
+                &branch_worktree_dir(branch).to_string_lossy(),
+            ]);
+        }
+        git_out(&["branch", "--delete", "--force", branch]);
+    }
+    let base_branch = match from {
+        Some(base) => format!("origin/{base}"),
+        None => resolve_default_branch("origin"),
+    };
+    git_out(&[
+        "worktree",
+        "add",
+        "-b",
+        branch,
+        &branch_worktree_dir(branch).to_string_lossy(),
+        &base_branch,
+    ]);
+    if let Some(from) = from {
+        git_out(&["config", &format!("branch.{branch}.gk-parent"), from]);
+        git_out(&[
+            "config",
+            &format!("branch.{branch}.gk-parent-base"),
+            &git_out(&["rev-parse", &base_branch]).unwrap_or_default(),
+        ]);
+    }
+}
+
 // The pure filter+name step behind worktree_list: drop every block whose worktree path is not under
 // data_dir, then give each detached worktree its synthetic branch (its path relative to data_dir).
 // Kept separate from worktree_list so it can be unit-tested with a hand-built porcelain string.
@@ -693,6 +733,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     // The read primitives in this file shell out with `Command::new("git")` and no `current_dir`, so
     // they read whichever repo the process working directory is in. The stacked-branch test has to
@@ -700,20 +741,34 @@ mod tests {
     // test that depends on a stable working directory has to run while holding this lock.
     static CWD_LOCK: Mutex<()> = Mutex::new(());
 
-    // Restores the working directory on drop, so a panicking test still leaves CWD where it found it.
-    struct CwdRestore(PathBuf);
-    impl Drop for CwdRestore {
+    // RAII guard that restores the working directory on drop — including after a panic — so a test
+    // that changes CWD via `set_current_dir` cannot leave the process (and therefore a sibling test)
+    // in a broken directory. Drop it (or let it fall out of scope) to restore the original CWD.
+    struct CwdGuard(PathBuf);
+    impl Drop for CwdGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.0);
         }
     }
 
+    // Unique per-test counter, so each temp repo gets its own directory and parallel tests never
+    // collide on the same `.git` (the shared-dir-by-pid scheme made one test's `git init` failure
+    // break every other test).
+    static TEMP_REPO_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
     // Builds a throwaway repo whose config lives in an explicit `.git` directory that git will never
     // auto-discover up the tree, and never consult the global config — so the stacked-branch reads
     // (which shell out through git_out without setting a cwd) see exactly the keys this test writes.
-    // Returns the path to that isolated git dir.
+    // Each call gets a fresh directory via the counter, so tests can safely run in parallel.
+    //
+    // Unlike a bare `git init`, this lays down a real bare `origin` remote with `main` pushed and
+    // `origin/HEAD` set to `origin/main` — exactly what the real workflow repo provides — so the
+    // remote-facing primitives (which shell out in the process cwd) resolve `origin/main` just like
+    // they would on a real checkout. Returns the path to that isolated git dir.
     fn temp_repo() -> PathBuf {
-        let base = std::env::temp_dir().join(format!("gitkeeper-test-{}", std::process::id()));
+        let counter = TEMP_REPO_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let base =
+            std::env::temp_dir().join(format!("gitkeeper-test-{}-{}", std::process::id(), counter));
         if base.exists() {
             // Remove everything inside first; `git init` refuses to run in a non-empty directory, and a
             // leftover from a crashed run would otherwise make this one fail too.
@@ -723,14 +778,30 @@ mod tests {
         }
         std::fs::create_dir_all(&base).unwrap();
         let git_dir = base.join(".git");
+        let origin_dir = base.join("origin.git");
+        // A bare origin to mirror the real repo's origin.
+        git_config(&origin_dir, &["init", "--bare", "--initial-branch=main"]);
+        // The working repo, with origin wired up.
         git_config(&git_dir, &["init", "--initial-branch=main"]);
-        // A main branch (the "default"), plus three stacked branches: feature -> main,
-        // feature2 -> feature, feature3 -> upstream (a nonexistent local branch).
+        git_config(
+            &git_dir,
+            &["remote", "add", "origin", &origin_dir.to_string_lossy()],
+        );
         git_config(&git_dir, &["config", "user.email", "t@t.git"]);
         git_config(&git_dir, &["config", "user.name", "t"]);
         git_config(
             &git_dir,
             &["commit", "--allow-empty", "--no-gpg-sign", "-m", "test"],
+        );
+        // Push main to origin so origin/main exists, and set origin/HEAD to it.
+        git_config(&git_dir, &["push", "-u", "origin", "main"]);
+        git_config(
+            &git_dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
         );
         git_dir
     }
@@ -807,7 +878,7 @@ branch refs/heads/ignored
     #[test]
     fn branch_worktree_dir_is_data_dir_joined_with_branch() {
         let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdRestore(std::env::current_dir().unwrap());
+        let restore = CwdGuard(std::env::current_dir().unwrap());
         assert_eq!(
             branch_worktree_dir("feature"),
             PathBuf::from(data_dir()).join("feature")
@@ -847,7 +918,7 @@ branch refs/heads/ignored
         // The real repo's remote HEAD is set, so this reads it back — no assertion on the value,
         // just that it does not panic and returns the `remote/branch` shape (origin/main).
         let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdRestore(std::env::current_dir().unwrap());
+        let restore = CwdGuard(std::env::current_dir().unwrap());
         let branch = resolve_default_branch("origin");
         assert!(
             branch.starts_with("origin/"),
@@ -954,7 +1025,7 @@ branch refs/heads/ignored
         let git_dir = temp_repo();
         let wt = git_dir.parent().unwrap().to_path_buf();
         let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdRestore(std::env::current_dir().unwrap());
+        let restore = CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
         // A main branch (the "default"), plus two stacked branches: feature -> main,
         // feature2 -> feature.
@@ -997,6 +1068,82 @@ branch refs/heads/ignored
             branch_depth("feature"),
             Err(GitKeeperError::NotFound(_))
         ));
+        drop(restore);
+    }
+
+    // A plain create_branch builds a branch from the default branch (origin/main), adds a worktree
+    // under the data dir, and leaves the stacked-branch keys unset.
+    #[test]
+    fn create_branch_plain_builds_from_default_and_leaves_parent_unset() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        create_branch("feature", None, false);
+        assert!(git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/feature"]).is_some());
+        assert!(branch_parent("feature").is_none());
+        assert!(branch_parent_base("feature").is_none());
+        // The worktree path is exactly data_dir/feature.
+        let dir = branch_worktree_dir("feature");
+        assert!(dir.starts_with(data_dir()));
+        assert!(dir.exists());
+        drop(restore);
+    }
+
+    // create_branch --from pins gk-parent to the *local* base and gk-parent-base to the
+    // origin/<base> commit, and starts the worktree from that remote-tracking ref.
+    #[test]
+    fn create_branch_from_pins_local_parent_and_remote_base_commit() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // Create a local base branch with a commit so there is something to stack on, and push it
+        // to origin so the `origin/base` worktree base resolves (as it would in a real repo).
+        git_config(&git_dir, &["checkout", "-q", "-b", "base"]);
+        git_config(
+            &git_dir,
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "base commit",
+            ],
+        );
+        git_config(&git_dir, &["push", "origin", "base"]);
+        git_config(&git_dir, &["checkout", "-q", "-b", "feature"]);
+        // The worktree base is origin/base, whose commit is the same as local base here.
+        create_branch("stack", Some("base"), false);
+        assert_eq!(branch_parent("stack"), Some("base".to_string()));
+        let expected_base = git_out(&["rev-parse", "origin/base"]).expect("origin/base resolves");
+        assert_eq!(branch_parent_base("stack"), Some(expected_base.to_string()));
+        // The branch tip equals the base commit: no commits were added onto it.
+        let tip = git_out(&["rev-parse", "stack"]).expect("stack resolves");
+        assert_eq!(tip, expected_base);
+        drop(restore);
+    }
+
+    // create_branch --force removes any pre-existing branch + worktree for the name before rebuilding.
+    #[test]
+    fn create_branch_force_wipes_existing_branch_and_worktree() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        git_config(&git_dir, &["config", "branch.feature.gk-parent", "main"]);
+        // Pre-existing worktree + branch.
+        let dir = branch_worktree_dir("feature");
+        git_out(&["worktree", "add", "-b", "feature", &dir.to_string_lossy()]);
+        assert!(dir.exists());
+        assert!(git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/feature"]).is_some());
+        // Recreate with --force: should rebuild cleanly rather than error on the existing branch.
+        create_branch("feature", None, true);
+        assert!(dir.exists());
+        assert!(git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/feature"]).is_some());
         drop(restore);
     }
 }
