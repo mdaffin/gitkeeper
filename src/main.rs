@@ -170,7 +170,9 @@ fn reparent(
 /// List gk managed branches
 #[command]
 fn list() {
-    unimplemented!()
+    for wt in worktree_list() {
+        println!("{}", wt.branch);
+    }
 }
 
 /// Update the main branch, then rebuild every gitkeeper branch by re-cherry-picking its commits from it
