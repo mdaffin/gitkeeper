@@ -229,3 +229,133 @@ fn data_dir() -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+// A single row of `git worktree list --porcelain`: the worktree's path, the short SHA of its HEAD,
+// and the branch name gk assigns it (empty for a detached worktree, filled in from its path in
+// worktree_list).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct Worktree {
+    worktree: PathBuf,
+    commit: String,
+    branch: String,
+}
+
+// The first 7 characters of a full commit hash, matching `gk`'s `str substring 0..<7`.
+fn take_short_hash(full: &str) -> String {
+    let len = 7.min(full.len());
+    full[..len].to_string()
+}
+
+// The pure parser behind worktree_list: turn the porcelain output of
+// `git worktree list --porcelain` into Worktrees. No git is run here so it can be unit-tested with a
+// hand-built string. A detached worktree (no `branch` line) has an empty branch, left to be filled
+// in — from its path within the data dir — by worktree_list.
+#[allow(dead_code)]
+fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
+    input
+        .split("\n\n")
+        .map(|block| block.trim())
+        .filter(|block| !block.is_empty())
+        .filter_map(|block| {
+            let mut worktree: Option<PathBuf> = None;
+            let mut commit = String::new();
+            let mut branch = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("worktree ") {
+                    worktree = Some(PathBuf::from(rest));
+                } else if let Some(rest) = line.strip_prefix("HEAD ") {
+                    commit = take_short_hash(rest);
+                } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
+                    branch = rest.to_string();
+                }
+            }
+            let worktree = worktree?;
+            Some(Worktree {
+                worktree,
+                commit,
+                branch,
+            })
+        })
+        .collect()
+}
+
+// The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
+// whose path is inside data_dir (exactly how `gk` finds its own worktrees). A detached worktree's
+// branch is empty after parsing, so it is named after its path relative to data_dir.
+#[allow(dead_code)]
+fn worktree_list() -> Vec<Worktree> {
+    let data_dir = data_dir();
+    let data_dir_path = Path::new(&data_dir);
+    let raw = git_out(&["worktree", "list", "--porcelain"]).unwrap_or_default();
+    filter_and_name(&raw, data_dir_path)
+}
+
+// The pure filter+name step behind worktree_list: drop every block whose worktree path is not under
+// data_dir, then give each detached worktree its synthetic branch (its path relative to data_dir).
+// Kept separate from worktree_list so it can be unit-tested with a hand-built porcelain string.
+#[allow(dead_code)]
+fn filter_and_name(porcelain: &str, data_dir: &Path) -> Vec<Worktree> {
+    parse_worktree_porcelain(porcelain)
+        .into_iter()
+        .filter(|wt| wt.worktree.starts_with(data_dir))
+        .map(|wt| {
+            let branch = if wt.branch.is_empty() {
+                wt.worktree
+                    .strip_prefix(data_dir)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                wt.branch
+            };
+            Worktree { branch, ..wt }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The pure parser records the branch a block declares and the short HEAD hash; a detached block
+    // (no `branch` line) is left with an empty branch for worktree_list to fill in.
+    #[test]
+    fn parses_managed_and_detached_blocks() {
+        let porcelain = "\
+worktree /tmp/gktest/gitkeeper/feature
+HEAD abc1234567890
+branch refs/heads/feature
+
+worktree /tmp/gktest/gitkeeper/detached1
+HEAD fedcba0987654
+";
+        let parsed = parse_worktree_porcelain(porcelain);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].branch, "feature");
+        assert_eq!(parsed[0].commit, "abc1234");
+        assert!(parsed[1].branch.is_empty());
+    }
+
+    // A non-gk worktree (outside data_dir) is dropped; the managed branch keeps its name; the
+    // detached block is given its synthetic branch — the path relative to data_dir.
+    #[test]
+    fn filter_and_name_keeps_managed_fills_detached_drops_foreign() {
+        let data_dir = "/tmp/gktest/gitkeeper";
+        let porcelain = "\
+worktree /tmp/gktest/gitkeeper/feature
+HEAD abc1234567890
+branch refs/heads/feature
+
+worktree /tmp/gktest/gitkeeper/detached1
+HEAD fedcba0987654
+
+worktree /tmp/other/foo
+HEAD 1111111111111
+branch refs/heads/ignored
+";
+        let result = filter_and_name(porcelain, Path::new(data_dir));
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].branch, "feature");
+        assert_eq!(result[1].branch, "detached1");
+    }
+}
