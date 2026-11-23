@@ -225,7 +225,12 @@ fn rebase(
 /// Run the git command in the worktree associated with the given branch
 #[command]
 fn run_in(branch: String, #[rest] args: Vec<String>) {
-    unimplemented!()
+    let dir = worktree_for_branch_name(&branch);
+    Command::new("git")
+        .args(&["-C", &dir.to_string_lossy()])
+        .args(&args)
+        .status()
+        .expect("git is available");
 }
 
 /// Run `git <args>` and return the trimmed stdout, or `None` if it exits non-zero or is not run
@@ -360,6 +365,15 @@ fn get_worktree_for(
                 branch
             ))
         })
+}
+
+// The worktree for a branch: the thin `(get_worktree_for(branch)).worktree` the reference shells out
+// to with `git -C`.
+#[allow(dead_code)]
+fn worktree_for_branch_name(branch: &str) -> PathBuf {
+    get_worktree_for(branch, None)
+        .expect("worktree_for_branch_name: unmanaged branch has no worktree")
+        .worktree
 }
 
 // A single row of `git worktree list --porcelain`: the worktree's path, the short SHA of its HEAD,
