@@ -9,6 +9,9 @@
 
 use defcmd::command;
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 /// The default entry point. Calls `main status`.
 #[command]
 fn main() {
@@ -199,4 +202,30 @@ fn rebase(
 #[command]
 fn run_in(branch: String, #[rest] args: Vec<String>) {
     unimplemented!()
+}
+
+/// Run `git <args>` and return the trimmed stdout, or `None` if it exits non-zero or is not run
+/// inside a repository. Every primitive below shares this so missing-repo / failure handling stays
+/// uniform — a `None` here is a normal, non-panic outcome.
+#[allow(dead_code)]
+fn git_out(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
+/// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
+/// its own worktrees.
+#[allow(dead_code)]
+fn data_dir() -> String {
+    let git_common_dir = git_out(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .expect("data_dir: not inside a git repository");
+    PathBuf::from(git_common_dir)
+        .join("gitkeeper")
+        .to_string_lossy()
+        .into_owned()
 }
