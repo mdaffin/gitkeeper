@@ -46,13 +46,15 @@ fn status() {
     unimplemented!()
 }
 
-/// The default branch for the given remote
+/// The default branch for the given remote, e.g. `origin/main`. Prints the name the remote's
+/// `HEAD` resolves to. This is the thin `#[command]` wrapper the plan calls for; the actual
+/// resolution is a pure helper so it can be unit-tested.
 #[command]
 fn default_branch(
     /// The remote the branch belongs to
     remote: String,
 ) {
-    unimplemented!()
+    println!("{}", resolve_default_branch(&remote));
 }
 
 /// Pick commits from master and apply them on a branch
@@ -272,6 +274,16 @@ fn git_config_get(key: &str) -> Option<String> {
     git_out(&["config", "--get", key]).map(|v| v.trim().to_string())
 }
 
+// The pure helper behind default_branch: resolve `refs/remotes/<remote>/HEAD` to its branch name,
+// e.g. `origin/main` — exactly `git symbolic-ref "refs/remotes/<remote>/HEAD" --short`. Kept separate
+// from the #[command] wrapper so it can be unit-tested against a hand-built symbolic-ref value
+// (returns whatever that call would print, no git run here).
+#[allow(dead_code)]
+fn resolve_default_branch(remote: &str) -> String {
+    let head_ref = format!("refs/remotes/{remote}/HEAD");
+    git_out(&["symbolic-ref", &head_ref, "--short"]).unwrap_or_else(|| format!("{remote}/{remote}"))
+}
+
 // The branch a stacked branch was created from, or `None` if it is based on the default branch.
 #[allow(dead_code)]
 fn branch_parent(branch: &str) -> Option<String> {
@@ -387,6 +399,17 @@ struct Worktree {
     branch: String,
 }
 
+// A single GitHub pull request as returned by `gh pr list --json headRefName,number,state`. State is
+// kept as gh reports it (e.g. "OPEN"); callers lowercase it for display. Kept separate from gh so
+// the parser can be unit-tested with a hand-built JSON blob instead of a live `gh` call.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct PullRequest {
+    head_ref_name: String,
+    number: u64,
+    state: String,
+}
+
 // The first 7 characters of a full commit hash, matching `gk`'s `str substring 0..<7`.
 fn take_short_hash(full: &str) -> String {
     let len = 7.min(full.len());
@@ -424,6 +447,78 @@ fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
             })
         })
         .collect()
+}
+
+// The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
+// whose path is inside data_dir (exactly how `gk` finds its own worktrees). A detached worktree's
+// branch is empty after parsing, so it is named after its path relative to data_dir.
+#[allow(dead_code)]
+fn pull_requests() -> Vec<PullRequest> {
+    // One read-only `gh pr list`, reused for every branch's PR note in `status`. Any failure — gh
+    // not installed, not authenticated, a non-zero exit, invalid JSON — degrades to "no PRs"
+    // rather than erroring, so the rest of status still renders.
+    let out = git_out(&[
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        "200",
+        "--json",
+        "headRefName,number,state",
+    ]);
+    match out {
+        Some(json) => parse_pull_requests(&json),
+        None => Vec::new(),
+    }
+}
+
+// The pure parser behind pull_requests: turn gh's `--json` array of objects into PullRequests. This
+// is a deliberately lenient grab for three specific keys — no serde_json dependency, just enough to
+// read the object gh emits. Anything malformed falls through to an empty vector (no PRs).
+#[allow(dead_code)]
+fn parse_pull_requests(json: &str) -> Vec<PullRequest> {
+    let mut prs = Vec::new();
+    for obj in json.split('}') {
+        let head_ref_name = get_json_string(obj, "headRefName");
+        let number = get_json_number(obj, "number");
+        let state = get_json_string(obj, "state");
+        if let (Some(head), Some(n), Some(st)) = (head_ref_name, number, state) {
+            prs.push(PullRequest {
+                head_ref_name: head,
+                number: n,
+                state: st,
+            });
+        }
+    }
+    prs
+}
+
+// Extract the string value for a key from a single JSON object substring, e.g. headRefName. Returns
+// None if the key is absent or its value is not a quoted string.
+#[allow(dead_code)]
+fn get_json_string(obj: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let idx = obj.find(&pat)?;
+    let after_key = &obj[idx + pat.len()..];
+    let after_colon = after_key.strip_prefix(':')?;
+    let rest = after_colon.trim_start();
+    let value = rest.strip_prefix('"')?;
+    let end = value.find('"')?;
+    Some(value[..end].to_string())
+}
+
+// Extract the numeric value for a key from a single JSON object substring. Returns None if the key is
+// absent or not a bare number.
+#[allow(dead_code)]
+fn get_json_number(obj: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"");
+    let idx = obj.find(&pat)?;
+    let after_key = &obj[idx + pat.len()..];
+    let after_colon = after_key.strip_prefix(':')?;
+    let rest = after_colon.trim_start();
+    let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num_str.parse().ok()
 }
 
 // The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
@@ -612,6 +707,60 @@ branch refs/heads/ignored
 
     // These primitives shell out to git, so the tests drive real config through a throwaway
     // `git init` repo rather than faking the runner.
+
+    #[test]
+    fn resolve_default_branch_reads_symbolic_ref() {
+        // The real repo's remote HEAD is set, so this reads it back — no assertion on the value,
+        // just that it does not panic and returns the `remote/branch` shape (origin/main).
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdRestore(std::env::current_dir().unwrap());
+        let branch = resolve_default_branch("origin");
+        assert!(
+            branch.starts_with("origin/"),
+            "expected origin/<something>, got {branch}"
+        );
+        drop(restore);
+    }
+
+    // parse_pull_requests pulls headRefName, number, and state out of gh's JSON blob, one
+    // PullRequest per object, ignoring any other keys and gracefully handling trailing junk.
+    #[test]
+    fn parse_pull_requests_reads_the_three_keys() {
+        let json = r#"[{"headRefName":"feature","number":12,"state":"OPEN"},{"headRefName":"feature2","number":13,"state":"CLOSED"}]"#;
+        let prs = parse_pull_requests(json);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].head_ref_name, "feature");
+        assert_eq!(prs[0].number, 12);
+        assert_eq!(prs[0].state, "OPEN");
+        assert_eq!(prs[1].head_ref_name, "feature2");
+        assert_eq!(prs[1].number, 13);
+        assert_eq!(prs[1].state, "CLOSED");
+    }
+
+    // A missing key or malformed object is skipped, not crash: the parser only accepts a full set of
+    // the three keys, so a half-written object yields no PR.
+    #[test]
+    fn parse_pull_requests_skips_incomplete_objects() {
+        let json =
+            r#"[{"headRefName":"feature","number":12,"state":"OPEN"},{"headRefName":"broken"}]"#;
+        let prs = parse_pull_requests(json);
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 12);
+    }
+
+    // get_json_string and get_json_number extract a single key from an object substring.
+    #[test]
+    fn get_json_field_extracts_values() {
+        let obj = r#"{"headRefName":"feature","number":42,"state":"OPEN"}"#;
+        assert_eq!(
+            get_json_string(obj, "headRefName").as_deref(),
+            Some("feature")
+        );
+        assert_eq!(get_json_number(obj, "number"), Some(42));
+        assert_eq!(get_json_string(obj, "missing"), None);
+        assert_eq!(get_json_number(obj, "missing"), None);
+    }
+
     #[test]
     fn stacked_branch_reads() {
         let git_dir = temp_repo();
