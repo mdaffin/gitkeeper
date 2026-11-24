@@ -263,7 +263,10 @@ fn cherry_pick_stacked(
             .cloned()
             .collect();
         if !existing.is_empty() {
-            eprintln!("Branches already exist: {}. Use --force to recreate them", existing.join(", "));
+            eprintln!(
+                "Branches already exist: {}. Use --force to recreate them",
+                existing.join(", ")
+            );
             return;
         }
     }
