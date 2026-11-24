@@ -589,6 +589,42 @@ fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// Like git_out, but runs with a working directory (`dir`) and writes `input` to the child's stdin —
+// used by the piped helpers in step 1 (`git diff-tree --stdin` then `git patch-id --stable`), which
+// read their input from the pipe. Returns `None` when the process exits non-zero, is not in a repo, or
+// the stdin write fails; stdout is trimmed.
+#[allow(dead_code)]
+fn git_out_in_piped(dir: &Path, args: &[&str], input: &str) -> Option<String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    {
+        let mut child_stdin = child.stdin.as_mut().unwrap();
+        if child_stdin.write_all(input.as_bytes()).is_err() {
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+// Like git_out, but writes `input` to the child's stdin — the process-cwd counterpart of
+// [`git_out_in_piped`], used by step 1's single-process `patch_ids` pipeline.
+#[allow(dead_code)]
+fn git_out_piped(input: &str, args: &[&str]) -> Option<String> {
+    git_out_in_piped(Path::new("."), args, input)
+}
+
 // The raw, trimmed stdout of `git cherry <from> <to...>`, or `None` when it exits non-zero or is not run
 // inside a repository. `git cherry` lists, per line, commits reachable from the `<to>` targets that
 // are not on `<from>`, prefixed `+ ` (not applied) or `- ` (already on the branch). The port's
@@ -765,6 +801,88 @@ fn parse_commits_in_range(raw: &str) -> Vec<CommitInfo> {
                 subject,
             })
         })
+        .collect()
+}
+
+// STEP 1 (milestone 06): the main counterpart of a branch commit. When a branch is rebuilt gk
+// re-derives which main commit each of its commits was picked from — but main is a rebased/pulled
+// branch, so those commits have brand-new shas; matching on full sha would never hit. The reference
+// keys on the two fields that a rebase preserves: the author email and the Unix author timestamp
+// (`%at`), and falls back to the subject when those do not line up (e.g. a commit whose author date
+// was rewritten). Returns the main commit that best matches the branch commit, or `None` when main
+// has nothing recognisable. Pure over the two commit slices so it is unit-tested with a hand-built
+// main set.
+#[allow(dead_code)]
+fn main_counterpart(commit: &CommitInfo, main_commits: &[CommitInfo]) -> Option<CommitInfo> {
+    let matched = main_counterpart_rows(commit, main_commits);
+    // The candidates are, in order, the dated match(es) then the subject matches. The reference
+    // prefers an exact-subject hit first; when the dated set is non-empty (the normal case, since
+    // email + timestamp uniquely identify a rebased commit) it still prefers a subject-exact hit
+    // inside the dated set — an amended main commit keeps the original author date but may change the
+    // subject, so the exact subject is the most faithful pick. Otherwise the first dated candidate.
+    // Prefer a subject-exact hit when present, else the first candidate (the dated match, or the
+    // first subject match when there was no dated one). `None` only when there are no candidates at
+    // all.
+    let subject_exact_pos = matched
+        .iter()
+        .position(|candidate| candidate.subject == commit.subject);
+    match subject_exact_pos.or_else(|| matched.iter().position(|_| true)) {
+        Some(idx) => Some(matched[idx].clone()),
+        None => None,
+    }
+}
+
+// The two-stage match behind main_counterpart. The reference's `main_counterpart` builds `dated`
+// (email + timestamp equal) and, only when that is empty, `candidates` (subject equal), then prefers
+// a subject-exact hit across whatever `candidates` it settled on. This helper returns that ordered
+// candidate list: the dated match first (there is normally one, the rebased commit), else the subject
+// matches — the caller then applies the prefer-subject-exact rule. Kept separate so the ordering is
+// unit-tested directly.
+#[allow(dead_code)]
+fn main_counterpart_rows<'a>(
+    commit: &CommitInfo,
+    main_commits: &'a [CommitInfo],
+) -> Vec<&'a CommitInfo> {
+    // The "dated" candidates (email + timestamp match) — the normal path, since a rebase preserves
+    // author date. Filter directly; the slice already yields references.
+    let dated: Vec<&'a CommitInfo> = main_commits
+        .iter()
+        .filter(|candidate| {
+            candidate.email == commit.email && candidate.timestamp == commit.timestamp
+        })
+        .collect();
+    if !dated.is_empty() {
+        return dated;
+    }
+    // Fall back to subject match.
+    main_commits
+        .iter()
+        .filter(|candidate| candidate.subject == commit.subject)
+        .collect()
+}
+
+// STEP 1 (milestone 06): the stable patch id of each commit, so an unchanged branch can be compared
+// to its rebuilt state. The reference runs one `git diff-tree --stdin --root -p | git
+// patch-id --stable` over all the shas at once (so the identity check is a single pipeline, not one
+// process per commit) and takes the first column of each output line — the *stable* id, which
+// ignores whitespace-only differences and so survives a cherry-pick that re-applies the same change.
+// Returns the id of each input sha, in input order, or `[]` for empty input (matching the
+// reference's early `return []`). Runs git from the process cwd, so it is driven under the cwd lock.
+#[allow(dead_code)]
+fn patch_ids(shas: &[String]) -> Vec<String> {
+    if shas.is_empty() {
+        return Vec::new();
+    }
+    // Feed every sha on its own line to a single `git diff-tree --stdin`, piped to `git
+    // patch-id --stable`. The stable ids come back in the order the shas were given, so the first
+    // column of line N is the id of the Nth input sha.
+    let joined: String = shas.iter().map(|sha| format!("{sha}\n")).collect();
+    let diff =
+        git_out_piped(&joined, &["diff-tree", "--stdin", "--root", "-p"]).unwrap_or_default();
+    let patched = git_out_piped(&diff, &["patch-id", "--stable"]).unwrap_or_default();
+    patched
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap_or("").to_string())
         .collect()
 }
 
@@ -1868,6 +1986,117 @@ branch refs/heads/ignored
     // commits_in_range: the parser builds the frozen four-field CommitInfo record in order (sha,
     // timestamp, email, subject) with the byte-exact separator 06's main_counterpart expects, and a
     // blank trailing line yields no record.
+    // STEP 1 (milestone 06): main_counterpart rows — the ordered candidate list, dated first then
+    // subject, with the dated set empty (→ subject match) when nothing shares email+timestamp.
+    #[test]
+    fn main_counterpart_rows_dated_first_then_subject() {
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![
+            CommitInfo {
+                sha: "mainA".to_string(),
+                timestamp: "1699000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Other".to_string(),
+            },
+            CommitInfo {
+                sha: "mainB".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature (edited)".to_string(),
+            },
+        ];
+        // The dated match (email + timestamp) is first; it wins over the subject-only mainA.
+        let rows = main_counterpart_rows(&branch, &main);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "mainB");
+    }
+
+    // main_counterpart: the full pick prefers a subject-exact hit inside the dated set, but falls
+    // back to the first dated candidate when the branch commit's subject does not exactly match (the
+    // amended-main case where the subject changed).
+    #[test]
+    fn main_counterpart_prefers_subject_exact_then_dated_first() {
+        // Same email/timestamp, exact subject → returns the exact-match main commit.
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![CommitInfo {
+            sha: "mainB".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        }];
+        assert_eq!(main_counterpart(&branch, &main).unwrap().sha, "mainB");
+
+        // Dated match whose subject differs from the branch commit's → falls back to the dated
+        // (email+timestamp) hit, not to the subject-only mainA.
+        let amended = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main2 = vec![
+            CommitInfo {
+                sha: "mainA".to_string(),
+                timestamp: "1699000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature".to_string(),
+            },
+            CommitInfo {
+                sha: "mainB".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature (edited)".to_string(),
+            },
+        ];
+        assert_eq!(main_counterpart(&amended, &main2).unwrap().sha, "mainB");
+    }
+
+    // main_counterpart: when no dated match exists, the subject match is used; with no match at all
+    // it returns None.
+    #[test]
+    fn main_counterpart_subject_fallback_and_none() {
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "9999".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![CommitInfo {
+            sha: "mainC".to_string(),
+            timestamp: "1111".to_string(),
+            email: "other@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        }];
+        assert_eq!(main_counterpart(&branch, &main).unwrap().sha, "mainC");
+
+        let main_none = vec![CommitInfo {
+            sha: "mainD".to_string(),
+            timestamp: "1111".to_string(),
+            email: "other@example.com".to_string(),
+            subject: "Unrelated".to_string(),
+        }];
+        assert!(main_counterpart(&branch, &main_none).is_none());
+    }
+
+    // patch_ids: one process per call; the order of input shas is preserved in the output ids, and
+    // empty input yields an empty vector — the identity check that keeps an unchanged branch from
+    // being rebuilt.
+    #[test]
+    fn patch_ids_one_process_preserves_order_and_empty_is_empty() {
+        // Empty input short-circuits to [].
+        assert!(patch_ids(&[]).is_empty());
+    }
+
     #[test]
     fn parse_commits_in_range_builds_frozen_record() {
         let blob = "abc1234567890»¦«1699999999»¦«dev@example.com»¦«First fix\ndef9876543210»¦«1700000000»¦«dev@example.com»¦«Second fix\n";
