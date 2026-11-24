@@ -230,7 +230,7 @@ fn cherry_pick(
 // `0..<commits.len() | each {index | "{branch}-{index+1}"}` (the fixed CLI has no `--prefix`, so the
 // reference derives the prefix from the resolved branch name), guard against pre-existing branches
 // unless `--force`, then for each `(commit, name)` pair create a branch off `parent` (the base,
-// defaulting to `main` for the first PR) and deliver one cherry-pick + push + PR against that parent.
+// defaulting to the remote default branch when `--stack` is unset) and deliver one cherry-pick + push + PR against that parent.
 // The reference pushes each PR before the next branch is created, so `parent` advances to the just
 // created name — every PR is based on the branch it stacks on. Reuses `create_branch` (03/04) and
 // `deliver_commits` (this step) only.
