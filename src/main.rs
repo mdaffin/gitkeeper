@@ -10,9 +10,17 @@
 use defcmd::command;
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+mod multi_select;
 
 /// The one error this milestone surfaces: a branch that no managed worktree could be found for.
 /// Small and growable — later milestones add variants here rather than around the port.
@@ -141,7 +149,39 @@ fn push(
     #[flag(-f)]
     force: bool,
 ) {
-    unimplemented!()
+    let branch = match prompt_branch(false) {
+        Ok(name) => name,
+        Err(err) => {
+            eprintln!("{err}");
+            return;
+        }
+    };
+    get_worktree_for(&branch, None).expect("push: prompt_branch only returns a managed branch");
+    push_branch(&branch, force);
+}
+
+// Push a gk-managed branch to origin with `--set-upstream`, mirroring the reference
+// `git push [--force-with-lease] --set-upstream origin <branch>`. `--force-with-lease` is only
+// added with `--force`, so a plain push is a normal fast-forward.
+fn push_branch(branch: &str, force: bool) {
+    let mut args: Vec<String> = vec!["push".into(), "--set-upstream".into(), "origin".into()];
+    if force {
+        args.push("--force-with-lease".into());
+    }
+    args.push(branch.to_string());
+    let out = Command::new("git").args(&args).output();
+    match out {
+        Ok(out) if out.status.success() => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        Ok(out) => {
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        }
+        Err(err) => eprintln!("could not push: {err}"),
+    }
 }
 
 /// Push a branch that is managed by gitkeeper and create a github pr for it
@@ -163,7 +203,75 @@ fn pr(
     #[flag]
     no_web: bool,
 ) {
-    unimplemented!()
+    let branch = match prompt_branch(false) {
+        Ok(name) => name,
+        Err(err) => {
+            eprintln!("{err}");
+            return;
+        }
+    };
+    get_worktree_for(&branch, None).expect("pr: prompt_branch only returns a managed branch");
+    push_branch(&branch, force);
+    create_pr(&branch, base.as_deref(), draft, no_web);
+}
+
+// The arg list for `gh pr create`, built with the reference's exact ordering: `--base` first (only
+// when the caller supplies one), then `--draft` (only when set), then exactly one of `--web` /
+// `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None simply drops
+// that flag while always leaving a web flag. Pure helper so the ordering is unit-tested without a
+// live `gh` call.
+fn create_pr_args(base: Option<&str>, draft: bool, no_web: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(base) = base {
+        args.push("--base".to_string());
+        args.push(base.to_string());
+    }
+    if draft {
+        args.push("--draft".to_string());
+    }
+    if no_web {
+        args.push("--no-web".to_string());
+    } else {
+        args.push("--web".to_string());
+    }
+    args
+}
+
+// Create a github PR for an already-pushed branch, mirroring the reference
+// `gh pr create --fill-first --head <branch> ...(<base>/<draft>/<web|no-web> | compact)`. Builds the
+// arg list via [`create_pr_args`] (base only when set, draft only when set, exactly one web flag),
+// then runs `gh pr create --fill-first --head <branch> <args>`. Uses the `gh` CLI via `std::process`
+// (no `gh` crate dependency): unauthenticated `gh` is an error here, matching the reference where
+// `pr` fails but `status` only degrades.
+fn create_pr(branch: &str, base: Option<&str>, draft: bool, no_web: bool) {
+    let args = create_pr_args(base, draft, no_web);
+    let full_args = [
+        "--fill-first".to_string(),
+        "--head".to_string(),
+        branch.to_string(),
+    ];
+
+    let out = Command::new("gh")
+        .args(&["pr", "create"])
+        .args(&full_args)
+        .args(&args)
+        .output();
+
+    match out {
+        Ok(out) if out.status.success() => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+        }
+        Err(err) => eprintln!("could not create PR: {err}"),
+    }
 }
 
 /// Add a new branch and worktree that is managed by gitkeeper
@@ -629,17 +737,14 @@ fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
     }
 }
 
-// Pick a branch to act on: a multi-select fuzzy picker when there are managed branches to choose
-// from (milestone 04), or the CLI escape hatch below. The escape hatch matches the reference: an
-// empty (or whitespace-only) trimmed name is an error, and the returned name is trimmed. The `new`
-// flag only matters to the picker (skip the list when creating a fresh branch); the escape hatch
-// reads a name either way.
-#[allow(dead_code)]
-fn prompt_branch(_new: bool) -> Result<String, GitKeeperError> {
-    // The escape hatch: read a name from stdin, trim it, and reject an empty one — mirroring the
-    // reference's `if ($name | default "" | str trim | is-empty) { error ... } $name | str trim`.
+// The escape hatch for `prompt_branch`: read a branch name from stdin, trim it, and reject an empty
+// (or whitespace-only) one — mirroring the reference's `if ($name | default "" | str trim |
+// is-empty) { error ... } $name | str trim`. Kept separate from the picker so it is unit-testable
+// without an interactive terminal; the picker calls this verbatim when the user types a name. Generic
+// over the source so tests can feed it a buffer.
+fn escape_hatch_branch_name<R: std::io::BufRead>(stdin: &mut R) -> Result<String, GitKeeperError> {
     let mut name = String::new();
-    std::io::stdin()
+    stdin
         .read_line(&mut name)
         .map_err(|e| GitKeeperError::NotFound(format!("could not read branch name: {e}")))?;
     let name = name.trim().to_string();
@@ -647,6 +752,137 @@ fn prompt_branch(_new: bool) -> Result<String, GitKeeperError> {
         return Err(GitKeeperError::Empty("No branch given".to_string()));
     }
     Ok(name)
+}
+
+// Pick a branch to act on: a fuzzy single-select over the gk-managed branches (a thin layer over the
+// tested [`MultiSelect`] widget in `multi_select`) with a "type a name" escape hatch — mirroring the
+// reference's `input list --fuzzy` + the `(type a branch name)` sentinel. The `new` flag skips the
+// list entirely when creating a fresh branch (the escape hatch reads a name either way). It runs
+// interactively only when stdin is a TTY with managed branches to show; otherwise it degrades to the
+// escape hatch so the command still works non-interactively.
+fn prompt_branch(new: bool) -> Result<String, GitKeeperError> {
+    if new {
+        return escape_hatch_branch_name_interactive();
+    }
+    let branches = worktree_list();
+    if !is_tty() {
+        return escape_hatch_branch_name_interactive();
+    }
+    if branches.is_empty() {
+        return escape_hatch_branch_name_interactive();
+    }
+    match pick_branch_interactive(&branches) {
+        Some(name) => Ok(name),
+        // The user canceled the picker (Escape/ctrl-c): fall back to typing a name, matching the
+        // reference where the picker is one path to choosing a branch, not the only one.
+        None => escape_hatch_branch_name_interactive(),
+    }
+}
+
+// Whether the process's stdin is a terminal. The interactive picker only draws when there is a TTY;
+// otherwise (piped input, CI, tests) it falls back to the escape hatch so the command still works.
+fn is_tty() -> bool {
+    use std::io::IsTerminal;
+    io::stdin().is_terminal()
+}
+
+// Read a branch name from stdin — the non-interactive escape hatch used by `prompt_branch` when
+// there is no TTY, a fresh `new` branch, or the user canceled the picker. Delegates to the tested
+// `escape_hatch_branch_name`, with a `BufReader` wrapper (a bare `Stdin` does not implement
+// `BufRead`, which `read_line` requires).
+fn escape_hatch_branch_name_interactive() -> Result<String, GitKeeperError> {
+    let mut reader = BufReader::new(io::stdin());
+    escape_hatch_branch_name(&mut reader)
+}
+
+// Draw the fuzzy single-select widget over `branches` and return the chosen branch name, or `None`
+// if the user cancels. Runs the ratatui event loop: `$`-prefixed query, one line per match, with the
+// active match highlighted; Enter accepts the active match (unless it is the escape hatch row),
+// Escape/ctrl-c cancels back to the escape hatch, and typing filters the list.
+fn pick_branch_interactive(branches: &[Worktree]) -> Option<String> {
+    use multi_select::{MultiSelect, Selected};
+
+    let options: Vec<Selected<String>> = branches
+        .iter()
+        .map(|wt| Selected {
+            label: wt.branch.clone(),
+            value: wt.branch.clone(),
+        })
+        .collect();
+
+    // Set up the alternate screen and a crossterm-backed terminal for the loop below.
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))
+        .and_then(|mut t| {
+            execute!(io::stderr(), EnterAlternateScreen)?;
+            Ok(t)
+        })
+        .ok()?;
+
+    let mut picker = MultiSelect::new(&options);
+    // The query line is the escape hatch: when it is empty there is nothing to match, so Enter
+    // prompts for a name (the reference's `(type a branch name)` sentinel); when it has content,
+    // Enter accepts the top-ranked match. No row is appended to `render()`, so there is no
+    // escape-hatch index to compare against here.
+
+    let mut accepted: Option<String> = None;
+
+    loop {
+        // Draw the widget: query line, then one line per match.
+        let rendered = picker.render();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(rendered.clone(), area);
+            })
+            .ok()?;
+
+        // Read and dispatch a single event.
+        let Some(Event::Key(ev)) = event::read().ok() else {
+            break;
+        };
+        match ev.code {
+            KeyCode::Esc => {
+                // Cancel: leave the alternate screen and let the caller fall back to the escape
+                // hatch. Do not render the exit.
+                let _ = execute!(io::stderr(), LeaveAlternateScreen);
+                break;
+            }
+            KeyCode::Char('c') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Cancel: leave the alternate screen and let the caller fall back to the escape
+                // hatch. Do not render the exit.
+                let _ = execute!(io::stderr(), LeaveAlternateScreen);
+                break;
+            }
+            KeyCode::Enter => {
+                // The query line is the escape hatch: when it is empty, accept it by prompting for a
+                // name and stop (the reference's `(type a branch name)` sentinel). When it has
+                // content, there is at least one match to pick.
+                let matches = picker.matches();
+                if picker.query().trim().is_empty() {
+                    accepted = escape_hatch_branch_name_interactive().ok();
+                    break;
+                } else if matches.is_empty() {
+                    // Nothing matched the query; ignore the Enter until there is something to pick.
+                    continue;
+                } else {
+                    // Accept the top-ranked match: map its index back to the option's value.
+                    let idx = matches[0].0;
+                    accepted = Some(options[idx].value.clone());
+                    break;
+                }
+            }
+            KeyCode::Char(c) => {
+                picker.push_query(c);
+            }
+            KeyCode::Backspace => {
+                picker.pop_query();
+            }
+            _ => {}
+        }
+    }
+
+    let _ = execute!(io::stderr(), LeaveAlternateScreen);
+    accepted
 }
 
 // Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
@@ -1490,5 +1726,42 @@ branch refs/heads/ignored
             "with no token, the non-force guard must degrade to not-merged, not panic"
         );
         drop(restore);
+    }
+
+    // create_pr_args builds the `gh pr create` args in the reference's exact order: `--base` first
+    // (only when the caller supplies one), then `--draft` (only when set), then exactly one of
+    // `--web` / `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None
+    // simply drops that flag while always leaving a web flag.
+    #[test]
+    fn create_pr_args_orders_base_then_draft_then_web() {
+        // No base, no draft, default web.
+        assert_eq!(
+            create_pr_args(None, false, false),
+            vec!["--web".to_string()]
+        );
+        // A base comes first, then draft, then no-web when requested.
+        assert_eq!(
+            create_pr_args(Some("develop"), true, true),
+            vec![
+                "--base".to_string(),
+                "develop".to_string(),
+                "--draft".to_string(),
+                "--no-web".to_string(),
+            ]
+        );
+        // A base without draft still ends with exactly one web flag.
+        assert_eq!(
+            create_pr_args(Some("main"), false, false),
+            vec![
+                "--base".to_string(),
+                "main".to_string(),
+                "--web".to_string()
+            ]
+        );
+        // Draft without base has no --base, still exactly one web flag.
+        assert_eq!(
+            create_pr_args(None, true, false),
+            vec!["--draft".to_string(), "--web".to_string()]
+        );
     }
 }

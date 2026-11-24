@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crossterm = "0.29.0"
 defcmd = "0.1.1"
 octocrab = "0.54.9"
+ratatui = "0.30.2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
