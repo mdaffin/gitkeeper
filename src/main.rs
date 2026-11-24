@@ -21,6 +21,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 mod multi_select;
+use multi_select::Selected;
 
 /// The frozen field separator for `git log` pretty output shared across the commit-matching helpers
 // (commits_on_branch, commits_in_range). It must stay byte-for-byte: commits_in_range feeds 06's
@@ -1079,6 +1080,107 @@ fn pick_branch_interactive(branches: &[Worktree]) -> Option<String> {
     accepted
 }
 
+// The pure mapping behind interactive commit selection: turn the git-ordered candidate rows into the
+// `Selected` list the picker draws, label `"<short-sha> <subject>"`, value the full sha. Shown
+// oldest-first (the reverse of `git log`'s newest-first), matching the reference's
+// `| reverse | input list --multi` so the accepted shas come back oldest-first — the order cherry-pick
+// must apply them. Kept separate from the TUI loop so the mapping is unit-tested with a synthetic
+// candidate slice, the way `multi_select.rs` tests the pure matcher.
+#[allow(dead_code)]
+fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
+    candidates
+        .iter()
+        .rev()
+        .map(|c| Selected {
+            label: format!("{} {}", c.short_sha, c.subject),
+            value: c.short_sha.clone(),
+        })
+        .collect()
+}
+
+// The interactive commit list behind `cherry-pick`. Build the candidate set exactly as the reference:
+// when `allow_missing` (`--create-branch` / `--stacked-prs`) it is `commits_missing_from_branch(branch)`,
+// otherwise `commits_on_branch(main_default_branch)`. An empty candidate set prints the reference's
+// `"No commits to select. They might already be on the branch '<branch>'."` and returns `None`, so the
+// body can bail; otherwise it maps the candidates into the picker, reverses to display oldest-first,
+// and returns the accepted shas in display (oldest-first) order. A cancel (Esc/ctrl-c) returns `None`.
+#[allow(dead_code)]
+fn select_commits(branch: &str, allow_missing: bool) -> Option<Vec<String>> {
+    let candidates = if allow_missing {
+        commits_missing_from_branch(branch)
+    } else {
+        commits_on_branch(&main_default_branch(), None)
+    };
+    if candidates.is_empty() {
+        println!("No commits to select. They might already be on the branch '{branch}'.");
+        return None;
+    }
+    pick_commits_interactive(&commit_selection(&candidates))
+}
+
+// Draw the commit multi-select over the given candidates and return the chosen shas (oldest-first, the
+// display order), or `None` if the user cancels. Reuses the proven `pick_branch_interactive` harness:
+// alternate screen, Escape/ctrl-c cancel, Enter accept — the differences are multi-select (toggle the
+// highlighted row with Space, navigate with Up/Down) and the short-sha/subject label. Runs only when
+// there is a TTY; the empty-query case lists every candidate up front, mirroring the reference's
+// `input list --multi`.
+#[allow(dead_code)]
+fn pick_commits_interactive(candidates: &[Selected<String>]) -> Option<Vec<String>> {
+    use multi_select::MultiSelect;
+
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))
+        .and_then(|mut t| {
+            execute!(io::stderr(), EnterAlternateScreen)?;
+            Ok(t)
+        })
+        .ok()?;
+
+    let mut picker = MultiSelect::new(candidates);
+
+    loop {
+        let rendered = picker.render();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(rendered.clone(), area);
+            })
+            .ok();
+
+        let Some(Event::Key(ev)) = event::read().ok() else {
+            break;
+        };
+        match ev.code {
+            KeyCode::Esc => {
+                let _ = execute!(io::stderr(), LeaveAlternateScreen);
+                return None;
+            }
+            KeyCode::Char('c') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                let _ = execute!(io::stderr(), LeaveAlternateScreen);
+                return None;
+            }
+            KeyCode::Enter => {
+                break;
+            }
+            KeyCode::Char(' ') => {
+                // Toggle the highlighted row: the reference's Space-in-a-multi-select.
+                picker.toggle_active();
+            }
+            KeyCode::Up => picker.move_up(),
+            KeyCode::Down => picker.move_down(),
+            KeyCode::Char(c) => {
+                picker.push_query(c);
+            }
+            KeyCode::Backspace => {
+                picker.pop_query();
+            }
+            _ => {}
+        }
+    }
+
+    let _ = execute!(io::stderr(), LeaveAlternateScreen);
+    Some(picker.accepted())
+}
+
 // Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
 // `worktree_list`, so several lookups still hit git only once). Returns the first match, or a
 // `GitKeeperError::NotFound` that points the user at `gk list` — the same help the reference gives.
@@ -1662,6 +1764,36 @@ branch refs/heads/ignored
         let prs = parse_pull_requests(json);
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 12);
+    }
+
+    // commit_selection labels each candidate as "<short-sha> <subject>" with the full sha as value,
+    // in the reversed (oldest-first) order the picker shows and cherry-pick applies — matching the
+    // reference's `| reverse` after the multi-select, so accepted shas come back oldest-first.
+    #[test]
+    fn commit_selection_labels_and_reverses_to_oldest_first() {
+        let candidates = vec![
+            CommitRef {
+                short_sha: "aaa1111".to_string(),
+                subject: "Third".to_string(),
+            },
+            CommitRef {
+                short_sha: "bbb2222".to_string(),
+                subject: "Second".to_string(),
+            },
+            CommitRef {
+                short_sha: "ccc3333".to_string(),
+                subject: "First".to_string(),
+            },
+        ];
+        let selected = commit_selection(&candidates);
+        // Reversed: oldest-first — the display order the picker shows and applies in.
+        assert_eq!(
+            selected.iter().map(|s| s.value.clone()).collect::<Vec<_>>(),
+            vec!["ccc3333", "bbb2222", "aaa1111"]
+        );
+        assert_eq!(selected[0].label, format!("ccc3333 First"));
+        assert_eq!(selected[1].label, format!("bbb2222 Second"));
+        assert_eq!(selected[2].label, format!("aaa1111 Third"));
     }
 
     // get_json_string and get_json_number extract a single key from an object substring.

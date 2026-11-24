@@ -26,16 +26,22 @@ pub struct Match {
 /// Mirrors the reference's nushell `--fuzzy`: an item matches when the query's characters appear as
 /// a subsequence of the item (not necessarily contiguous, case-insensitive). The score rewards
 /// contiguous runs and early / word-boundary starts, so tighter matches sort first, matching how a
-/// fuzzy picker ranks candidates. Returns `None` when the query is not a subsequence.
+/// fuzzy picker ranks candidates. An empty query matches every item (score 0), so a picker lists
+/// everything before the user types. Returns `None` when the query is not a subsequence.
 ///
 /// Pure and stateless, so it can be unit-tested without a terminal — the fuzzy core that the whole
 /// widget builds on.
 pub fn fuzzy_match(query: &str, item: &str) -> Option<Match> {
     let query: Vec<char> = query.chars().collect();
     if query.is_empty() {
-        // Empty query matches nothing here; the caller falls back to the escape hatch. Keeps the
-        // returned range meaningful for the non-empty case (the only one that highlights anything).
-        return None;
+        // An empty query matches every item (a whole-item match at score 0), so a picker lists all
+        // items before the user types — mirroring the reference's `input list` which shows
+        // everything up front. The whole-item range keeps the returned highlight meaningful.
+        let len = item.len();
+        return Some(Match {
+            score: 0,
+            range: 0..len,
+        });
     }
     let item: Vec<char> = item.chars().collect();
     let item_lower: Vec<char> = item.iter().map(|c| c.to_ascii_lowercase()).collect();
@@ -116,7 +122,9 @@ impl<'a, T> MultiSelect<'a, T> {
     }
 
     /// The currently matched options, best match first. [`Match::score`] is "lower is better", so
-    /// the sort is ascending.
+    /// the sort is ascending. An empty query matches every item, so this is every option, all at the
+    /// same score and thus in their original (top-to-bottom) order — exactly the list the reference
+    /// `input list --multi` opens with.
     pub fn matches(&self) -> Vec<(usize, Match)> {
         let mut scored: Vec<(usize, Match)> = self
             .options
@@ -124,22 +132,56 @@ impl<'a, T> MultiSelect<'a, T> {
             .enumerate()
             .filter_map(|(i, opt)| fuzzy_match(&self.query, &opt.label).map(|m| (i, m)))
             .collect();
+        // A stable sort keeps equal-score items (every option with an empty query) in option order.
         scored.sort_by(|a, b| a.1.score.cmp(&b.1.score));
         scored
     }
 
-    /// Toggle the currently active match in the selection set, returning whether it is now
-    /// selected.
+    /// The number of currently matched options, for clamping the cursor at the edges.
+    pub fn match_count(&self) -> usize {
+        self.matches().len()
+    }
+
+    /// Move the cursor up by one match, wrapping to the bottom when already at the top — matching
+    /// the reference's up-arrow behaviour in a multi-select list.
+    pub fn move_up(&mut self) {
+        let n = self.match_count();
+        if n == 0 {
+            return;
+        }
+        self.active_index = (self.active_index + n - 1) % n;
+    }
+
+    /// Move the cursor down by one match, wrapping to the top when already at the bottom.
+    pub fn move_down(&mut self) {
+        let n = self.match_count();
+        if n == 0 {
+            return;
+        }
+        self.active_index = (self.active_index + 1) % n;
+    }
+
+    /// The index of the active (highlighted) matched option, or `None` when nothing matches. The
+    /// event loop maps `active_index` back into the option list to render the highlight and to
+    /// know which row `toggle_active` operates on.
+    pub fn active(&self) -> Option<usize> {
+        self.matches().get(self.active_index).map(|(i, _)| *i)
+    }
+
+    /// Toggle the active match in the selection set, returning whether it is now selected. Toggles
+    /// whatever row the cursor is on (the reference's Space-in-a-multi-select), not necessarily the
+    /// top match, so the cursor position drives the toggle.
     pub fn toggle_active(&mut self) -> bool {
-        let Some(&(idx, _)) = self.matches().first() else {
-            return self.selected.contains(&self.active_index);
-        };
-        if self.selected.contains(&idx) {
-            self.selected.retain(|&s| s != idx);
-            false
-        } else {
-            self.selected.push(idx);
-            true
+        match self.active() {
+            Some(idx) if self.selected.contains(&idx) => {
+                self.selected.retain(|&s| s != idx);
+                false
+            }
+            Some(idx) => {
+                self.selected.push(idx);
+                true
+            }
+            None => false,
         }
     }
 
@@ -189,6 +231,7 @@ impl<'a, T> MultiSelect<'a, T> {
         ]);
         lines.push(query_line);
 
+        let active = self.matches().get(self.active_index).map(|(i, _)| *i);
         for (orig_idx, _match) in self.matches() {
             let opt = &self.options[orig_idx];
             let marker = if self.selected.contains(&orig_idx) {
@@ -196,11 +239,15 @@ impl<'a, T> MultiSelect<'a, T> {
             } else {
                 " "
             };
+            // The active (highlighted) row gets the reverse style, so the running cursor is visible;
+            // the marker column is styled bold for every row.
+            let style = if active == Some(orig_idx) {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
+            };
             let line = Line::from(vec![
-                Span::styled(
-                    format!("{} ", marker),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!("{} ", marker), style),
                 Span::raw(opt.label.clone()),
             ]);
             lines.push(line);
@@ -214,11 +261,14 @@ impl<'a, T> MultiSelect<'a, T> {
 mod tests {
     use super::*;
 
-    // An empty query matches nothing (the caller falls back); a non-empty query that is a
-    // subsequence of the item matches.
+    // An empty query matches every item (score 0, whole-item range), so a picker lists everything
+    // up front — this is what lets `pick_commits_interactive` show the candidates before the user
+    // types, mirroring the reference's `input list --multi`. A non-empty query is a subsequence test.
     #[test]
-    fn empty_query_matches_nothing() {
-        assert!(fuzzy_match("", "feature").is_none());
+    fn empty_query_matches_all() {
+        let all = fuzzy_match("", "feature").unwrap();
+        assert_eq!(all.score, 0);
+        assert_eq!(all.range, 0.."feature".len());
     }
 
     // A whole-string match beats a subsequence match: `ftr` is a subsequence of `feature`, and a
@@ -274,8 +324,70 @@ mod tests {
         assert_eq!(picker.accepted(), vec!["main", "other"]);
     }
 
-    // The widget renders a query line followed by one line per matched option — the structure the
-    // running TUI draws. Empty options render just the (empty) query line.
+    // An empty query matches every option in option order (all score 0, stable sort), so `matches`
+    // returns the whole list, `active()` is the first, and navigation starts at index 0.
+    #[test]
+    fn empty_query_lists_all_in_option_order() {
+        let options: Vec<Selected<&str>> = vec![
+            Selected {
+                label: "main".into(),
+                value: "main",
+            },
+            Selected {
+                label: "feature".into(),
+                value: "feature",
+            },
+            Selected {
+                label: "other".into(),
+                value: "other",
+            },
+        ];
+        let mut picker = MultiSelect::new(&options);
+        let matched: Vec<usize> = picker.matches().iter().map(|(i, _)| *i).collect();
+        assert_eq!(matched, vec![0, 1, 2]);
+        assert_eq!(picker.active(), Some(0));
+        assert_eq!(picker.match_count(), 3);
+    }
+
+    // Up/down wrap at the edges and drive `active()`, and `toggle_active` toggles whatever row the
+    // cursor is on (not necessarily the top match) — the Space-in-a-multi-select behaviour.
+    #[test]
+    fn navigation_wraps_and_toggle_targets_active_row() {
+        let options: Vec<Selected<&str>> = vec![
+            Selected {
+                label: "main".into(),
+                value: "main",
+            },
+            Selected {
+                label: "feature".into(),
+                value: "feature",
+            },
+            Selected {
+                label: "other".into(),
+                value: "other",
+            },
+        ];
+        let mut picker = MultiSelect::new(&options);
+        picker.move_down();
+        assert_eq!(picker.active(), Some(1));
+        picker.move_down();
+        assert_eq!(picker.active(), Some(2));
+        picker.move_up();
+        picker.move_up();
+        // Wrap from the top back to the bottom.
+        picker.move_up();
+        assert_eq!(picker.active(), Some(2));
+        // Toggling the active row selects/unselects it.
+        assert!(picker.toggle_active());
+        assert!(!picker.toggle_active());
+        // Toggling a different row (index 1) toggles that one.
+        picker.active_index = 1;
+        assert!(picker.toggle_active());
+        assert_eq!(picker.active(), Some(1));
+    }
+
+    // render draws a query line plus one line per matched option, and the active row is the one the
+    // cursor is on (the last rendered line, which the TUI draws with the reverse style).
     #[test]
     fn render_draws_query_and_matches() {
         let options: Vec<Selected<&str>> = vec![
