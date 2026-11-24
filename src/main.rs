@@ -413,8 +413,29 @@ fn is_branch_merged(branch: &str) -> bool {
     }
 }
 
-// STEP 5 (milestone 03): reparent_children — see plan/03-create-and-remove.md step 5.
-// STEP 6 (milestone 03): parent_entries — see plan/03-create-and-remove.md step 6.
+// STEP 6 (milestone 03): parent_entries — see plan/03-create-and-remove.md step 6. Reads every
+// stacked-branch edge via `git config --get-regexp '^branch\..*\.gk-parent$'` and splits each
+// `branch.<name>.gk-parent <parent>` line into a `(branch, parent)` pair. The single source of
+// truth for the stacked graph: `reparent_children` (step 5) reads it, and `branch_descendants` in
+// M07 reads it the same way. Branch names cannot contain spaces, so the split is as robust as gk's
+// regex (a space would break it, exactly as it breaks the reference).
+#[allow(dead_code)]
+fn parent_entries() -> Vec<(String, String)> {
+    let out = git_out(&["config", "--get-regexp", r"^branch\..*\.gk-parent$"]);
+    let Some(out) = out else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("branch.")?;
+            let (name, parent) = rest.split_once(".gk-parent ")?;
+            if name.is_empty() || parent.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), parent.to_string()))
+        })
+        .collect()
+}
 
 // STEP 5 (milestone 03): reparent_children — see plan/03-create-and-remove.md step 5. Repoint every
 // branch stacked on `removed` at `removed`'s own parent (`gk-parent`), or clear it when `removed`
