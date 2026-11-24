@@ -438,6 +438,27 @@ fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// The raw, trimmed stdout of `git cherry <from> <to>`, or `None` when it exits non-zero or is not run
+// inside a repository. `git cherry` lists, per line, commits on `<to>` that are not in `<from>` as
+// `+ <sha> <subject>` and those already present on `<from>` as `- <sha> <subject>` — the selection
+// path reads both signs. Thin wrapper so the port's `commits_missing_from_branch` mirrors the
+// reference's `git cherry` exactly, run from the process cwd (no `-C`).
+#[allow(dead_code)]
+fn git_cherry(from: &str, to: &str) -> Option<String> {
+    git_out(&["cherry", from, to])
+}
+
+// The remote's default branch *as a ref*, e.g. `origin/main` — exactly
+// `git symbolic-ref refs/remotes/origin/HEAD --short`. Distinct from `resolve_default_branch`, which
+// takes the remote name and falls back to `remote/remote`: the interactive-selection path feeds this
+// bare `origin/main` shape into `git cherry <branch> <main-default> <remote-default>`, so it is its
+// own helper (the only 05 addition touching the remote-default shape).
+#[allow(dead_code)]
+fn remote_default_branch() -> String {
+    git_out(&["symbolic-ref", "refs/remotes/origin/HEAD", "--short"])
+        .expect("remote_default_branch: not inside a repository with an origin remote")
+}
+
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
 /// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
 /// its own worktrees.
