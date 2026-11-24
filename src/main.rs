@@ -398,19 +398,27 @@ fn parent_ref(branch: &str) -> Option<String> {
     }
 }
 
-// Whether `branch` is merged into `remote_default_branch`, checked via the gh crate (octocrab) —
-// matching the gh call the reference shells — `gh pr list --head <branch> --state merged
-// --json headRefOid`, then reporting whether one exists whose head ref is this branch tip. The port
-// deliberately uses the crate for this rather than shelling out, and does not fall back to
-// `git cherry`: the gh crate is the single source of the merge answer for `remove`.
+// Whether `branch` is merged into `remote_default_branch`. The reference (gk) answers this two ways:
+// first `git cherry (remote_default_branch) <branch>` — if there are no commits of the branch that
+// are not already on the default, it is merged and the question is settled locally; only when such
+// commits *do* exist does it fall back to a merged-PR lookup (to catch squash merges, which leave no
+// equivalent commit). The port mirrors that order: the `git cherry` fast-path is the common case and
+// needs no token, so `remove -e` can prune genuinely empty branches even on a bare worker with no
+// `GH_TOKEN`. The squash-merge fallback is the read-only gh crate (octocrab) call — matching the gh
+// invocation `gh pr list --head <branch> --state merged --json headRefOid`, reporting whether one
+// exists whose head ref is this branch tip. The port deliberately uses the crate for this rather
+// than shelling out.
 //
 // This handles every branch the reference checks, not just those stacked on the default: a normal
 // merge is seen as any merged PR, and a deep-stack branch is seen by matching its head ref, so the
-// guard must not reject it up front. Octocrab's client build never panics: a missing token yields a
-// valid client that degrades to an anonymous public-token request, so `.send()` failing is the only
-// failure path, and it is an `Err` we treat as "not merged" — read-only, never a write. Kept
-// separate from the #[command] wrapper so it is only ever reached by `remove`, which enforces the
-// merge state before deleting.
+// fast-path is only a true "no unmerged commits of its own" gate. The octocrab client MUST be built
+// on an ambient tokio runtime: octocrab's builder internally creates a `tower::Buffer`, and
+// `Buffer::new` does a `tokio::spawn(worker)` that panics without a runtime, so the build was
+// reordered to live inside the `block_on` (building it before the runtime was the panic this fixed).
+// A missing token still yields a valid client that degrades to an anonymous public-token request, so
+// `.send()` failing is the only remaining failure path, and it is an `Err` we treat as "not merged" —
+// read-only, never a write. Kept separate from the #[command] wrapper so it is only ever reached by
+// `remove`, which enforces the merge state before deleting.
 #[allow(dead_code)]
 fn is_branch_merged(branch: &str) -> bool {
     let Some(url) = git_out(&["config", "get", "remote.origin.url"]) else {
@@ -421,28 +429,45 @@ fn is_branch_merged(branch: &str) -> bool {
         _ => return false,
     };
 
-    let octocrab = match octocrab::Octocrab::builder().build() {
-        Ok(client) => client,
-        Err(_) => return false,
-    };
+    // The fast path mirrors gk's `git cherry ...`: a branch whose commits all sit on the default owns
+    // no commits of its own, so it is merged with no remote lookup at all. This is what lets `remove
+    // -e` drop genuinely empty branches on a bare worker with no token; a non-empty fast-path only
+    // reaches the gh lookup below for the squash-merge case. `remote_default_branch` resolves to
+    // `origin/main` (or a local parent when present) exactly as the reference does, so the range is
+    // always well-formed.
+    if git_out(&["cherry", &resolve_default_branch("origin"), branch])
+        .map(|out| out.lines().all(|line| !line.starts_with('+')))
+        .unwrap_or(false)
+    {
+        return true;
+    }
 
-    // List merged PRs whose head is this branch tip, via a minimal tokio runtime; the request never
-    // blocks the caller's thread state in a way the rest of the CLI depends on.
+    // Build the client and run the request inside a single minimal tokio runtime. The client must be
+    // constructed on an ambient tokio runtime — octocrab's builder internally creates a
+    // `tower::Buffer`, and `Buffer::new` does a `tokio::spawn(worker)` that panics without one.
+    // Building it before the runtime (the old layout) is the bug this reorders; degrading to "not
+    // merged" on either the build error or the `.send()` error keeps this read-only, never a crash.
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(_) => return false,
     };
-    match runtime.block_on(
-        octocrab
+    runtime.block_on(async {
+        let octocrab = match octocrab::Octocrab::builder().build() {
+            Ok(client) => client,
+            Err(_) => return false,
+        };
+        match octocrab
             .pulls(owner.clone(), repo.clone())
             .list()
             .state(octocrab::params::State::Closed)
             .head(format!("{owner}:{branch}"))
-            .send(),
-    ) {
-        Ok(page) => page.into_iter().any(|pr| pr.head.ref_field == branch),
-        Err(_) => false,
-    }
+            .send()
+            .await
+        {
+            Ok(page) => page.into_iter().any(|pr| pr.head.ref_field == branch),
+            Err(_) => false,
+        }
+    })
 }
 
 // STEP 6 (milestone 03): parent_entries — see plan/03-create-and-remove.md step 6. Reads every
@@ -1358,6 +1383,112 @@ branch refs/heads/ignored
         create_branch("feature", None, true);
         assert!(dir.exists());
         assert!(git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/feature"]).is_some());
+        drop(restore);
+    }
+
+    // branch_is_empty: a branch that equals its stacked parent's tip owns no commits of its own, so it
+    // is empty; the same branch with a commit of its own is not. This is the --empty path behind
+    // `remove -e`, so it is exercised directly here since the remove command itself shells the runtime.
+    #[test]
+    fn branch_is_empty_reflects_own_commits() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // A branch created from the default and left at the default tip has no commits of its own.
+        create_branch("feature", None, false);
+        assert!(
+            branch_is_empty("feature"),
+            "feature at the default tip should be empty"
+        );
+        // Commit into the feature worktree so feature owns a commit the default does not; now it is
+        // not empty. (Checking out feature in the main dir is impossible while its worktree is live.)
+        let feature_wt = branch_worktree_dir("feature");
+        git_config(
+            &feature_wt.join(".git"),
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "own commit",
+            ],
+        );
+        assert!(
+            !branch_is_empty("feature"),
+            "feature with an own commit should not be empty"
+        );
+        drop(restore);
+    }
+
+    // The fast path: an empty branch (its commits all sit on the default) is "merged" with no remote
+    // lookup at all, exactly the case `remove -e` relies on so it can prune empty branches on a bare
+    // worker with no token. This reaches the `git cherry` short-circuit and never touches octocrab.
+    #[test]
+    fn is_branch_merged_empty_short_circuits_without_remote() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // A GitHub origin URL (so the octocrab branch is even reachable) plus an empty branch: the
+        // fast-path fast-returns `true` before any network call.
+        git_config(
+            &git_dir,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/someowner/somerepo.git",
+            ],
+        );
+        create_branch("feature", None, false);
+        assert!(
+            is_branch_merged("feature"),
+            "an empty branch is merged with no remote lookup"
+        );
+        drop(restore);
+    }
+
+    // A non-empty branch reaches the octocrab slow path, and there (no token) it must degrade to
+    // `false` rather than panic — the non-force `remove` path the tokio-reorder fix protects.
+    #[test]
+    fn is_branch_merged_degrades_without_panic() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // Point origin at a real-looking GitHub URL so split_github_owner/repo succeed.
+        git_config(
+            &git_dir,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/someowner/somerepo.git",
+            ],
+        );
+        // A branch that owns a commit of its own: `git cherry` shows it as unmerged, so the octocrab
+        // call is required (and fails offline, degrading to false rather than panicking).
+        create_branch("feature", None, false);
+        let feature_wt = branch_worktree_dir("feature");
+        git_config(
+            &feature_wt.join(".git"),
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "own commit",
+            ],
+        );
+        let merged = is_branch_merged("feature");
+        assert_eq!(
+            merged, false,
+            "with no token, the non-force guard must degrade to not-merged, not panic"
+        );
         drop(restore);
     }
 }
