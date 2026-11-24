@@ -184,8 +184,40 @@ fn remove(
     /// Specific branches to remove
     #[rest]
     branch: Vec<String>,
-) {
-    unimplemented!()
+) -> Result<(), String> {
+    let default_name = resolve_default_branch("origin");
+    let worktrees = worktree_list();
+
+    // Branches that own no commits of their own — the same set gk computes from its worktrees, minus
+    // the ones the user named explicitly (you cannot remove one you asked for by name via --empty).
+    let empty_branches = if empty {
+        worktrees
+            .iter()
+            .filter(|wt| branch_is_empty(&wt.branch))
+            .map(|wt| wt.branch.clone())
+            .filter(|name| !branch.contains(name))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    // Keep going when a branch fails so a single problem does not block the rest, and report them all
+    // together at the end — matching gk's `each { try { ... } catch { ... } } | compact` followed by
+    // a single error if anything failed.
+    let candidates: Vec<String> = branch.clone().into_iter().chain(empty_branches).collect();
+    let mut failed: Vec<String> = Vec::new();
+    for name in &candidates {
+        if let Err(msg) = remove_branch(name, &worktrees, force, &default_name) {
+            eprintln!("Failed to remove ({name}): ({msg})");
+            failed.push(name.clone());
+        }
+    }
+
+    if !failed.is_empty() {
+        eprintln!("Failed to remove: {}", failed.join(", "));
+        return Err(format!("Failed to remove: {}", failed.join(", ")));
+    }
+    Ok(())
 }
 
 /// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
@@ -463,6 +495,55 @@ fn reparent_children(removed: &str) {
         let base = new_parent.clone().unwrap_or_else(|| default_name.clone());
         println!("{child} is now based on {base}");
     }
+}
+
+// STEP 4 (milestone 03): branch_is_empty — the pure `--empty` test behind `remove`. A branch is
+// "empty" when it owns no commits of its own, i.e. none that are not already in the ref it was
+// stacked on. `parent_ref` resolves to the local parent when it exists, else `origin/<parent>`; a
+// branch with no parent (based on the default) falls back to that default, exactly as gk does
+// (`commits-on-branch ... --base (parent_ref ... | default remote_default)`), so the range always
+// resolves and a non-stacked branch is only empty if it equals its default-branch tip.
+#[allow(dead_code)]
+fn branch_is_empty(branch: &str) -> bool {
+    let base = parent_ref(branch).unwrap_or_else(|| resolve_default_branch("origin"));
+    git_out(&["log", "--oneline", &format!("{base}..{branch}")])
+        .map(|out| out.is_empty())
+        .unwrap_or(false)
+}
+
+// STEP 4 (milestone 03): remove_branch — the per-branch deletion behind `remove`. Look up the gk
+// worktree, enforce the merged check unless --force (via `is_branch_merged`), then `git worktree
+// remove [--force]`, `git branch -D`, and reparent any children. Returns Ok(()) on success or a
+// human-readable Err(msg) the caller reports per branch — matching gk's `try { ... } catch { ... }`,
+// which reports a failure, keeps going through the rest, and never raises until the whole list has
+// been attempted. The worktree set is passed in so the whole list hits git only once.
+#[allow(dead_code)]
+fn remove_branch(
+    name: &str,
+    worktrees: &Vec<Worktree>,
+    force: bool,
+    default_name: &str,
+) -> Result<(), String> {
+    let worktree = get_worktree_for(name, Some(worktrees)).map_err(|e| e.to_string())?;
+    if !(force || is_branch_merged(name)) {
+        return Err(format!(
+            "Branch {name} has commits that are not in {default_name}, use --force to remove it anyway"
+        ));
+    }
+    let wt_path = worktree.worktree.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&wt_path);
+    if git_out(&args).is_none() {
+        return Err(format!("could not remove the worktree for {name}"));
+    }
+    if git_out(&["branch", "-D", name]).is_none() {
+        return Err(format!("could not delete the branch {name}"));
+    }
+    reparent_children(name);
+    Ok(())
 }
 
 // The owner segment of a git remote URL — the part before the last slash in `owner/repo`. Handles the
