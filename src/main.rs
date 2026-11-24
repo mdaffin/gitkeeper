@@ -22,8 +22,23 @@ use ratatui::backend::CrosstermBackend;
 
 mod multi_select;
 
-/// The one error this milestone surfaces: a branch that no managed worktree could be found for.
-/// Small and growable — later milestones add variants here rather than around the port.
+/// The frozen field separator for `git log` pretty output shared across the commit-matching helpers
+// (commits_on_branch, commits_in_range). It must stay byte-for-byte: commits_in_range feeds 06's
+// main_counterpart author/date match, so the separator and field order are locked now. Kept as a
+// named constant so every parser shares the exact bytes rather than repeating the literal.
+const SEPARATOR: &str = "»¦«";
+
+// A single short-sha + subject row, the display shape returned by commits_on_branch and the
+// interactive candidate shape both `cherry-pick` (05) and `remove -e` (03) consume. Kept as a plain
+// struct so the parser can hand rows straight to a caller instead of a display string — the
+// interactive step maps these into the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+struct CommitRef {
+    short_sha: String,
+    subject: String,
+}
+
 #[derive(Debug)]
 #[allow(dead_code)]
 enum GitKeeperError {
@@ -457,6 +472,42 @@ fn git_cherry(from: &str, to: &str) -> Option<String> {
 fn remote_default_branch() -> String {
     git_out(&["symbolic-ref", "refs/remotes/origin/HEAD", "--short"])
         .expect("remote_default_branch: not inside a repository with an origin remote")
+}
+
+// Commits on the local `<branch>` relative to a base: the short sha + subject shown in the picker
+// and consumed by `remove --empty`. Runs `git log --pretty=<sha>»¦«<subject> <base>..<branch>` and
+// splits each line on the frozen separator. `base` defaults to the remote default branch when
+// `None`, exactly the script's `$base | default (remote_default_branch)`. Newest-first by default
+// (git log's natural order); callers that want oldest-first call `commits_in_range` or reverse.
+// The pure split is kept separate so it is unit-tested with a hand-built blob, and `git_out` is
+// reused so missing-repo handling stays uniform.
+#[allow(dead_code)]
+fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<CommitRef> {
+    let range = match base {
+        Some(base) => format!("{base}..{branch}"),
+        None => format!("{}..{}", remote_default_branch(), branch),
+    };
+    let raw = git_out(&["log", "--pretty=%h", SEPARATOR, "%s", &range]).unwrap_or_default();
+    parse_commits_on_branch(&raw)
+}
+
+// The pure split behind commits_on_branch: turn the raw `git log` output into CommitRef rows,
+// splitting each line on the frozen separator. A blank line (the empty-input case the script's
+// `lines` iteration would produce) yields no row. Kept separate from the git-running caller so it is
+// unit-tested with a hand-built blob.
+#[allow(dead_code)]
+fn parse_commits_on_branch(raw: &str) -> Vec<CommitRef> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(2, SEPARATOR);
+            let short_sha = it.next()?.to_string();
+            let subject = it.next().unwrap_or("").to_string();
+            if short_sha.is_empty() {
+                return None;
+            }
+            Some(CommitRef { short_sha, subject })
+        })
+        .collect()
 }
 
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
@@ -1345,6 +1396,23 @@ HEAD fedcba0987654
         assert_eq!(parsed[0].commit, "abc1234");
         assert!(parsed[1].branch.is_empty());
     }
+
+    // commits_on_branch: the parser preserves git log's newest-first order (it does not reverse —
+    // callers that want oldest-first use commits_in_range), each line splits on the frozen separator,
+    // and a blank trailing line yields no extra record.
+    #[test]
+    fn parse_commits_on_branch_splits_and_skips_blank_lines() {
+        let rows = parse_commits_on_branch("abc1234»¦«Add feature\n\ndef5678»¦«Remove noise\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].short_sha, "abc1234");
+        assert_eq!(rows[0].subject, "Add feature");
+        assert_eq!(rows[1].short_sha, "def5678");
+        assert_eq!(rows[1].subject, "Remove noise");
+    }
+
+    // The frozen separator is shared by the commit parsers, so the parser tests build their blobs
+    // with it too rather than hard-coding the bytes.
+    const SEP: &str = "»¦«";
 
     // A non-gk worktree (outside data_dir) is dropped; the managed branch keeps its name; the
     // detached block is given its synthetic branch — the path relative to data_dir.
