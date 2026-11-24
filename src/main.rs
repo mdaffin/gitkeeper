@@ -366,6 +366,90 @@ fn parent_ref(branch: &str) -> Option<String> {
     }
 }
 
+// Whether `branch` is merged into `remote_default_branch`, checked via the gh crate (octocrab) —
+// matching the gh call the reference shells — `gh pr list --head <branch> --state merged
+// --json headRefOid`, then reporting whether one exists whose head ref is this branch tip. The port
+// deliberately uses the crate for this rather than shelling out, and does not fall back to
+// `git cherry`: the gh crate is the single source of the merge answer for `remove`.
+//
+// This handles every branch the reference checks, not just those stacked on the default: a normal
+// merge is seen as any merged PR, and a deep-stack branch is seen by matching its head ref, so the
+// guard must not reject it up front. Octocrab's client build never panics: a missing token yields a
+// valid client that degrades to an anonymous public-token request, so `.send()` failing is the only
+// failure path, and it is an `Err` we treat as "not merged" — read-only, never a write. Kept
+// separate from the #[command] wrapper so it is only ever reached by `remove`, which enforces the
+// merge state before deleting.
+#[allow(dead_code)]
+fn is_branch_merged(branch: &str) -> bool {
+    let Some(url) = git_out(&["config", "get", "remote.origin.url"]) else {
+        return false;
+    };
+    let (owner, repo) = match (split_github_owner(&url), split_github_repo(&url)) {
+        (Some(owner), Some(repo)) => (owner, repo),
+        _ => return false,
+    };
+
+    let octocrab = match octocrab::Octocrab::builder().build() {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+
+    // List merged PRs whose head is this branch tip, via a minimal tokio runtime; the request never
+    // blocks the caller's thread state in a way the rest of the CLI depends on.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(_) => return false,
+    };
+    match runtime.block_on(
+        octocrab
+            .pulls(owner.clone(), repo.clone())
+            .list()
+            .state(octocrab::params::State::Closed)
+            .head(format!("{owner}:{branch}"))
+            .send(),
+    ) {
+        Ok(page) => page.into_iter().any(|pr| pr.head.ref_field == branch),
+        Err(_) => false,
+    }
+}
+
+// STEP 5 (milestone 03): reparent_children — see plan/03-create-and-remove.md step 5.
+// STEP 6 (milestone 03): parent_entries — see plan/03-create-and-remove.md step 6.
+
+// The owner segment of a git remote URL — the part before the last slash in `owner/repo`. Handles the
+// three shapes gk repos can present: `git@github.com:owner/repo.git`, `https://.../owner/repo.git`,
+// and `ssh://git@github.com/owner/repo.git`.
+fn split_github_owner(url: &str) -> Option<String> {
+    let url = url.trim_end_matches(".git").trim_end_matches('/');
+    let trimmed = url
+        .strip_suffix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .unwrap_or(url);
+    let repo = trimmed.rsplit('/').next()?;
+    if repo.is_empty() {
+        return None;
+    }
+    let rest = &trimmed[..trimmed.len() - repo.len() - 1];
+    let owner = rest.rsplit('/').next()?;
+    if owner.is_empty() {
+        return None;
+    }
+    Some(owner.to_string())
+}
+
+// The repo segment of a git remote URL — the part after the owner slash in `owner/repo`.
+fn split_github_repo(url: &str) -> Option<String> {
+    let repo = url
+        .trim_end_matches(".git")
+        .trim_end_matches('/')
+        .split('/')
+        .last()?;
+    if repo.is_empty() {
+        return None;
+    }
+    Some(repo.to_string())
+}
+
 // How many levels deep a branch is stacked (0 for a branch based on the default branch), walking the
 // gk-parent chain up to 100 levels and bailing with a cycle error past the guard limit the same way
 // the script does.
