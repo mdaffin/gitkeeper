@@ -416,6 +416,34 @@ fn is_branch_merged(branch: &str) -> bool {
 // STEP 5 (milestone 03): reparent_children — see plan/03-create-and-remove.md step 5.
 // STEP 6 (milestone 03): parent_entries — see plan/03-create-and-remove.md step 6.
 
+// STEP 5 (milestone 03): reparent_children — see plan/03-create-and-remove.md step 5. Repoint every
+// branch stacked on `removed` at `removed`'s own parent (`gk-parent`), or clear it when `removed`
+// had none — so nothing is left dangling. The `gk-parent-base` of each child is kept, so the child
+// still knows exactly which of its own commits to carry over after the rebuild, matching gk.
+#[allow(dead_code)]
+fn reparent_children(removed: &str) {
+    let new_parent = branch_parent(removed);
+    let default_name = resolve_default_branch("origin");
+    for (child, _removed_parent) in parent_entries()
+        .into_iter()
+        .filter(|(_, parent)| parent.as_str() == removed)
+    {
+        let config_key = format!("branch.{child}.gk-parent");
+        match &new_parent {
+            Some(parent) => {
+                git_out(&["config", &config_key, parent]);
+            }
+            None => {
+                git_out(&["config", "--unset", &config_key]);
+            }
+        }
+        // gk prints "child is now based on <new_parent>" (falling back to the default branch name
+        // when `removed` had no parent of its own).
+        let base = new_parent.clone().unwrap_or_else(|| default_name.clone());
+        println!("{child} is now based on {base}");
+    }
+}
+
 // The owner segment of a git remote URL — the part before the last slash in `owner/repo`. Handles the
 // three shapes gk repos can present: `git@github.com:owner/repo.git`, `https://.../owner/repo.git`,
 // and `ssh://git@github.com/owner/repo.git`.
