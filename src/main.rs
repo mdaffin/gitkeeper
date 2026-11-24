@@ -510,6 +510,67 @@ fn parse_commits_on_branch(raw: &str) -> Vec<CommitRef> {
         .collect()
 }
 
+// The fuller commit record the rebuild path keys on: full sha, Unix author timestamp, author email,
+// and subject. This is exactly what commits_in_range emits (the reference's `git log --reverse
+// --pretty=%H»¦«%at»¦«%ae»¦«%s <range>` fields). The field order and the frozen separator are locked:
+// 06's main_counterpart parses this output to match a branch commit to its amended-main counterpart
+// by author email + timestamp, so the shape must not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+struct CommitInfo {
+    sha: String,
+    timestamp: String,
+    email: String,
+    subject: String,
+}
+
+// The commits in a range as CommitInfo records, oldest first (the `--reverse` flag, which 06 relies on
+// to rebuild parents before children). Runs `git log --reverse --pretty=%H»¦«%at»¦«%ae»¦«%s <range>`
+// and splits each line on the frozen separator via `parse_commits_in_range` — the same byte-exact
+// field order gk uses, feeding main_counterpart. The pure split is kept separate for unit testing.
+#[allow(dead_code)]
+fn commits_in_range(range: &str) -> Vec<CommitInfo> {
+    let raw = git_out(&[
+        "log",
+        "--reverse",
+        "--pretty=%H",
+        SEPARATOR,
+        "%at",
+        SEPARATOR,
+        "%ae",
+        SEPARATOR,
+        "%s",
+        range,
+    ])
+    .unwrap_or_default();
+    parse_commits_in_range(&raw)
+}
+
+// The pure split behind commits_in_range: turn the raw `git log --reverse` output into CommitInfo
+// rows, splitting each line on the frozen separator into (sha, timestamp, email, subject). A blank
+// trailing line yields no record. Kept separate so it is unit-tested with a hand-built blob.
+#[allow(dead_code)]
+fn parse_commits_in_range(raw: &str) -> Vec<CommitInfo> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(5, SEPARATOR);
+            let sha = it.next()?.to_string();
+            let timestamp = it.next()?.to_string();
+            let email = it.next()?.to_string();
+            let subject = it.next().unwrap_or("").to_string();
+            if sha.is_empty() {
+                return None;
+            }
+            Some(CommitInfo {
+                sha,
+                timestamp,
+                email,
+                subject,
+            })
+        })
+        .collect()
+}
+
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
 /// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
 /// its own worktrees.
@@ -1506,8 +1567,33 @@ branch refs/heads/ignored
         assert_eq!(prs[1].state, "CLOSED");
     }
 
-    // A missing key or malformed object is skipped, not crash: the parser only accepts a full set of
-    // the three keys, so a half-written object yields no PR.
+    // commits_in_range: the parser builds the frozen four-field CommitInfo record in order (sha,
+    // timestamp, email, subject) with the byte-exact separator 06's main_counterpart expects, and a
+    // blank trailing line yields no record.
+    #[test]
+    fn parse_commits_in_range_builds_frozen_record() {
+        let blob = "abc1234567890»¦«1699999999»¦«dev@example.com»¦«First fix\ndef9876543210»¦«1700000000»¦«dev@example.com»¦«Second fix\n";
+        let rows = parse_commits_in_range(blob);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            CommitInfo {
+                sha: "abc1234567890".to_string(),
+                timestamp: "1699999999".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "First fix".to_string(),
+            }
+        );
+        assert_eq!(
+            rows[1],
+            CommitInfo {
+                sha: "def9876543210".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Second fix".to_string(),
+            }
+        );
+    }
     #[test]
     fn parse_pull_requests_skips_incomplete_objects() {
         let json =
