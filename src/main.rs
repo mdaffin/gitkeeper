@@ -271,7 +271,9 @@ fn cherry_pick_stacked(
         }
     }
 
-    let mut parent = stack.unwrap_or("main").to_string();
+    let mut parent = stack
+        .map(|s| s.to_string())
+        .unwrap_or_else(remote_default_branch);
     for (commit, name) in commits.iter().zip(names.iter()) {
         crate::create_branch(name, Some(parent.as_str()), force);
         deliver_commits(
