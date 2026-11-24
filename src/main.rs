@@ -118,6 +118,43 @@ fn default_branch(
     println!("{}", resolve_default_branch(&remote));
 }
 
+// Cherry-pick the commits onto the branch, then optionally push it and open a PR against the base.
+// Mirrors the reference `deliver_commits`: look up the branch worktree, run `git cherry-pick <commit>`
+// inside it via the cwd-aware `git_out_in` (the reference's `git -C $worktree cherry-pick $commit`),
+// catching a failure with the helpful resolve-and-continue message, then `push_branch` (when
+// `push || pr`) and `create_pr` (when `pr`) with `base` defaulting to the remote default branch.
+#[allow(dead_code)]
+fn deliver_commits(
+    branch: &str,
+    commits: &[String],
+    base: Option<&str>,
+    push: bool,
+    pr: bool,
+    force: bool,
+    draft: bool,
+    no_web: bool,
+) {
+    let dir = worktree_for_branch_name(branch);
+    for commit in commits {
+        match git_out_in(&dir, &["cherry-pick", commit.as_str()]) {
+            Some(_) => {}
+            None => {
+                eprintln!(
+                    "Cherry-pick of {commit} onto {branch} failed. Resolve it in {} and run `git cherry-pick --continue`, then push manually.",
+                    dir.to_string_lossy()
+                );
+                return;
+            }
+        }
+    }
+    if push || pr {
+        push_branch(branch, force);
+    }
+    if pr {
+        create_pr(branch, base, draft, no_web);
+    }
+}
+
 /// Pick commits from master and apply them on a branch
 #[command]
 fn cherry_pick(
@@ -152,7 +189,100 @@ fn cherry_pick(
     #[rest]
     commits: Vec<String>,
 ) {
-    unimplemented!()
+    let branch = match branch {
+        Some(name) => name,
+        None => match prompt_branch(create_branch || stacked_prs) {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                return;
+            }
+        },
+    };
+    let commits = if commits.is_empty() {
+        match select_commits(&branch, create_branch || stacked_prs) {
+            Some(commits) => commits,
+            None => return,
+        }
+    } else {
+        commits
+    };
+    if stacked_prs {
+        cherry_pick_stacked(&branch, &commits, stack.as_deref(), force, draft, no_web);
+        return;
+    }
+    if create_branch {
+        crate::create_branch(&branch, stack.as_deref(), force);
+    }
+    deliver_commits(
+        &branch,
+        &commits,
+        stack.as_deref(),
+        push,
+        pr,
+        force,
+        draft,
+        no_web,
+    );
+}
+
+// The per-commit branch/PR loop behind `cherry-pick --stacked-prs`: build the branch names
+// `0..<commits.len() | each {index | "{branch}-{index+1}"}` (the fixed CLI has no `--prefix`, so the
+// reference derives the prefix from the resolved branch name), guard against pre-existing branches
+// unless `--force`, then for each `(commit, name)` pair create a branch off `parent` (the base,
+// defaulting to `main` for the first PR) and deliver one cherry-pick + push + PR against that parent.
+// The reference pushes each PR before the next branch is created, so `parent` advances to the just
+// created name — every PR is based on the branch it stacks on. Reuses `create_branch` (03/04) and
+// `deliver_commits` (this step) only.
+#[allow(dead_code)]
+fn cherry_pick_stacked(
+    branch: &str,
+    commits: &[String],
+    stack: Option<&str>,
+    force: bool,
+    draft: bool,
+    no_web: bool,
+) {
+    let prefix = branch;
+    let names: Vec<String> = (0..commits.len())
+        .map(|index| format!("{prefix}-{}", index + 1))
+        .collect();
+
+    if !force {
+        let existing: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                git_out(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{name}"),
+                ])
+                .is_some()
+            })
+            .cloned()
+            .collect();
+        if !existing.is_empty() {
+            eprintln!("Branches already exist: {}. Use --force to recreate them", existing.join(", "));
+            return;
+        }
+    }
+
+    let mut parent = stack.unwrap_or("main").to_string();
+    for (commit, name) in commits.iter().zip(names.iter()) {
+        crate::create_branch(name, Some(parent.as_str()), force);
+        deliver_commits(
+            name,
+            std::slice::from_ref(commit),
+            Some(parent.as_str()),
+            true,
+            true,
+            force,
+            draft,
+            no_web,
+        );
+        parent = name.clone();
+    }
 }
 
 /// Push a branch that is managed by gitkeeper to the remote
