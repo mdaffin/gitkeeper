@@ -453,14 +453,75 @@ fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-// The raw, trimmed stdout of `git cherry <from> <to>`, or `None` when it exits non-zero or is not run
-// inside a repository. `git cherry` lists, per line, commits on `<to>` that are not in `<from>` as
-// `+ <sha> <subject>` and those already present on `<from>` as `- <sha> <subject>` — the selection
-// path reads both signs. Thin wrapper so the port's `commits_missing_from_branch` mirrors the
-// reference's `git cherry` exactly, run from the process cwd (no `-C`).
+// The raw, trimmed stdout of `git cherry <from> <to...>`, or `None` when it exits non-zero or is not run
+// inside a repository. `git cherry` lists, per line, commits reachable from the `<to>` targets that
+// are not on `<from>`, prefixed `+ ` (not applied) or `- ` (already on the branch). The port's
+// `commits_missing_from_branch` mirrors the reference's `git cherry <branch> <main-default>
+// <remote-default>` exactly: the bare default and the remote default are both passed to a single call
+// (from the process cwd, no `-C`). Thin wrapper around `git_out`.
 #[allow(dead_code)]
-fn git_cherry(from: &str, to: &str) -> Option<String> {
-    git_out(&["cherry", from, to])
+fn git_cherry(from: &str, to: &[&str]) -> Option<String> {
+    let mut args: Vec<&str> = Vec::with_capacity(to.len() + 2);
+    args.push("cherry");
+    args.push(from);
+    args.extend_from_slice(to);
+    git_out(&args)
+}
+
+// The bare name of the repo's default branch (e.g. `main`), the *local* counterpart of
+// `remote_default_branch`. Derived from `refs/remotes/origin/HEAD` so the two always agree; this is
+// the bare `main` the reference's `git cherry <branch> <main-default> <remote-default>` passes as its
+// second argument, and it is the range source (`commits_on_branch(main_default_branch())`) for the
+// interactive candidate set.
+#[allow(dead_code)]
+fn main_default_branch() -> String {
+    let head = git_out(&["symbolic-ref", "refs/remotes/origin/HEAD"])
+        .expect("main_default_branch: not inside a repository with an origin remote");
+    head.trim_start_matches("refs/remotes/origin/").to_string()
+}
+
+// The default-branch commits that are not yet applied to `<branch>`, as short-sha+subject rows. This
+// is the reference's `commits-missing-from-branch`, the correctness heart of interactive selection.
+// It does *not* simply diff `<default>..<branch>` (which would miss commits already cherry-picked
+// onto the branch, or the local-vs-remote split). Instead it runs `git cherry <branch> <main-default>
+// <remote-default>` from the process cwd — the `-` lines are commits of the default branch already
+// present on the branch, so the `-` sha is an "applied" set, and the candidate set is the
+// default-branch commits whose short sha is a prefix of none of the applied full shas. When `<branch>`
+// does not exist yet (about to be created) nothing is applied and every default-branch commit is a
+// candidate. `main_default_branch()` (bare) and `remote_default_branch()` (`origin/main`) both feed
+// the single `git cherry` range, or it would be malformed.
+#[allow(dead_code)]
+fn commits_missing_from_branch(branch: &str) -> Vec<CommitRef> {
+    let exists = git_out(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("refs/heads/{branch}"),
+    ])
+    .is_some();
+
+    let applied: Vec<String> = if exists {
+        git_cherry(branch, &[&main_default_branch(), &remote_default_branch()])
+            .map(|cherry| {
+                cherry
+                    .lines()
+                    .filter(|line| line.starts_with('-'))
+                    .filter_map(|line| {
+                        // Reference strips `substring 2..` (the "- " marker), leaving the full sha
+                        // (then subject). Take the sha token; the prefix match below is equivalent.
+                        line[2..].split_whitespace().next().map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    commits_on_branch(&main_default_branch(), None)
+        .into_iter()
+        .filter(|row| !applied.iter().any(|sha| sha.starts_with(&row.short_sha)))
+        .collect()
 }
 
 // The remote's default branch *as a ref*, e.g. `origin/main` — exactly
