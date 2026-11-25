@@ -11,7 +11,7 @@ use defcmd::command;
 
 use std::fmt;
 use std::io::{self, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -26,8 +26,10 @@ pub use git::*;
 mod multi_select;
 use multi_select::Selected;
 
+/// Errors reported by the branch helpers: no worktree for the branch, an empty branch name, or a
+/// `gk-parent` cycle in the stacked-branch chain.
 #[derive(Debug)]
-enum GitKeeperError {
+pub enum GitKeeperError {
     /// The requested branch has no matching gk-managed worktree.
     NotFound(String),
     /// The user provided no branch name (an empty or whitespace-only trimmed input).
@@ -1663,41 +1665,6 @@ fn pick_commits_interactive(candidates: &[Selected<String>]) -> Option<Vec<Strin
     Some(picker.accepted())
 }
 
-// Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
-// `worktree_list`, so several lookups still hit git only once). Returns the first match, or a
-// `GitKeeperError::NotFound` that points the user at `gk list` — the same help the reference gives.
-fn get_worktree_for(
-    branch: &str,
-    worktrees: Option<&Vec<Worktree>>,
-) -> Result<Worktree, GitKeeperError> {
-    let set = worktrees.cloned().unwrap_or_else(worktree_list);
-    set.into_iter()
-        .find(|wt| wt.branch == branch)
-        .ok_or_else(|| {
-            GitKeeperError::NotFound(format!(
-                "no worktree for branch '{}'; run `gk list` to see managed branches",
-                branch
-            ))
-        })
-}
-
-// The worktree for a branch: the thin `(get_worktree_for(branch)).worktree` the reference shells out
-// to with `git -C`.
-fn worktree_for_branch_name(branch: &str) -> PathBuf {
-    get_worktree_for(branch, None)
-        .expect("worktree_for_branch_name: unmanaged branch has no worktree")
-        .worktree
-}
-
-// A single row of `git worktree list --porcelain`: the worktree's path, the short SHA of its HEAD,
-// and the branch name gk assigns it (empty for a detached worktree, filled in from its path in
-// worktree_list).
-#[derive(Debug, Clone)]
-struct Worktree {
-    worktree: PathBuf,
-    branch: String,
-}
-
 // A single GitHub pull request as returned by `gh pr list --json headRefName,number,state`. State is
 // kept as gh reports it (e.g. "OPEN"); callers lowercase it for display. Kept separate from gh so
 // the parser can be unit-tested with a hand-built JSON blob instead of a live `gh` call.
@@ -1706,37 +1673,6 @@ struct PullRequest {
     head_ref_name: String,
     number: u64,
     state: String,
-}
-
-// The first 7 characters of a full commit hash, matching `gk`'s `str substring 0..<7`.
-fn take_short_hash(full: &str) -> String {
-    let len = 7.min(full.len());
-    full[..len].to_string()
-}
-
-// The pure parser behind worktree_list: turn the porcelain output of
-// `git worktree list --porcelain` into Worktrees. No git is run here so it can be unit-tested with a
-// hand-built string. A detached worktree (no `branch` line) has an empty branch, left to be filled
-// in — from its path within the data dir — by worktree_list.
-fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
-    input
-        .split("\n\n")
-        .map(|block| block.trim())
-        .filter(|block| !block.is_empty())
-        .filter_map(|block| {
-            let mut worktree: Option<PathBuf> = None;
-            let mut branch = String::new();
-            for line in block.lines() {
-                if let Some(rest) = line.strip_prefix("worktree ") {
-                    worktree = Some(PathBuf::from(rest));
-                } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
-                    branch = rest.to_string();
-                }
-            }
-            let worktree = worktree?;
-            Some(Worktree { worktree, branch })
-        })
-        .collect()
 }
 
 // The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
@@ -1888,16 +1824,6 @@ fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
     }
 }
 
-// The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
-// whose path is inside data_dir (exactly how `gk` finds its own worktrees). A detached worktree's
-// branch is empty after parsing, so it is named after its path relative to data_dir.
-fn worktree_list() -> Vec<Worktree> {
-    let data_dir = data_dir();
-    let data_dir_path = Path::new(&data_dir);
-    let raw = git_out(&["worktree", "list", "--porcelain"]).unwrap_or_default();
-    filter_and_name(&raw, data_dir_path)
-}
-
 // Add a branch + worktree under the data dir, and record the stacked-branch metadata on create.
 // The worktree is created from `origin/<from>` when `--from` is given (the remote-tracking ref, so
 // the worktree starts at the base rather than the tip of a stale local branch), while `gk-parent`
@@ -1937,31 +1863,10 @@ fn create_branch(branch: &str, from: Option<&str>, force: bool) {
     }
 }
 
-// The pure filter+name step behind worktree_list: drop every block whose worktree path is not under
-// data_dir, then give each detached worktree its synthetic branch (its path relative to data_dir).
-// Kept separate from worktree_list so it can be unit-tested with a hand-built porcelain string.
-fn filter_and_name(porcelain: &str, data_dir: &Path) -> Vec<Worktree> {
-    parse_worktree_porcelain(porcelain)
-        .into_iter()
-        .filter(|wt| wt.worktree.starts_with(data_dir))
-        .map(|wt| {
-            let branch = if wt.branch.is_empty() {
-                wt.worktree
-                    .strip_prefix(data_dir)
-                    .map(|rel| rel.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            } else {
-                wt.branch
-            };
-            Worktree { branch, ..wt }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
 
     // Unique per-test counter, so each temp repo gets its own directory and parallel tests never
@@ -2192,50 +2097,6 @@ HEAD fedcba0987654
     // The frozen separator is shared by the commit parsers, so the parser tests build their blobs
     // with it too rather than hard-coding the bytes.
     const SEP: &str = "»¦«";
-
-    // A non-gk worktree (outside data_dir) is dropped; the managed branch keeps its name; the
-    // detached block is given its synthetic branch — the path relative to data_dir.
-    #[test]
-    fn filter_and_name_keeps_managed_fills_detached_drops_foreign() {
-        let data_dir = "/tmp/gktest/gitkeeper";
-        let porcelain = "\
-worktree /tmp/gktest/gitkeeper/feature
-HEAD abc1234567890
-branch refs/heads/feature
-
-worktree /tmp/gktest/gitkeeper/detached1
-HEAD fedcba0987654
-
-worktree /tmp/other/foo
-HEAD 1111111111111
-branch refs/heads/ignored
-";
-        let result = filter_and_name(porcelain, Path::new(data_dir));
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].branch, "feature");
-        assert_eq!(result[1].branch, "detached1");
-    }
-
-    // get_worktree_for finds a managed branch and errors on one outside the set (defaulting to a
-    // live worktree_list).
-    #[test]
-    fn get_worktree_for_finds_and_errors() {
-        let built = vec![
-            Worktree {
-                worktree: PathBuf::from("/tmp/x/gitkeeper/feature"),
-                branch: "feature".to_string(),
-            },
-            Worktree {
-                worktree: PathBuf::from("/tmp/x/gitkeeper/detached1"),
-                branch: "detached1".to_string(),
-            },
-        ];
-        let found = get_worktree_for("feature", Some(&built)).unwrap();
-        assert!(matches!(
-            get_worktree_for("ghost", Some(&built)),
-            Err(GitKeeperError::NotFound(_))
-        ));
-    }
 
     // These primitives shell out to git, so the tests drive real config through a throwaway
     // `git init` repo rather than faking the runner.
