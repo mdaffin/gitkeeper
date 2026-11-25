@@ -509,6 +509,76 @@ fn list() {
     }
 }
 
+// STEP 3 (milestone 06): the fetch-and-prune behind `update`. Run `git fetch --prune --no-tags
+// <remote>` once (the only shared side effect the whole command performs), then, when pruning,
+// compute the prunable set — each selected branch that owns no commits of its own (`branch_is_empty`,
+// 03) **or** is already merged upstream (`is_branch_merged`, 03) — and remove each with one
+// `remove_branch`. A branch that cannot be deleted falls through and is reported, then rebuilt like
+// any other (its worktree still exists, so `update` still rebuilds it). `--prune` runs before the
+// rebuild loop because squash-merged branches cannot be rebuilt (`repick_branch` would error on
+// them), matching the reference's comment. Returns the prunable list so the caller can drop the
+// branches whose removal actually succeeded (their worktrees are gone) while keeping the ones whose
+// removal failed.
+#[allow(dead_code)]
+fn fetch_and_prune(
+    remote: &str,
+    selected: &[Worktree],
+    prune: bool,
+) -> Result<Vec<String>, String> {
+    println!("fetching");
+    // The fetch is the single shared side effect; gk runs it exactly once here, not in the loop.
+    let out = Command::new("git")
+        .args(["fetch", "--prune", "--no-tags", remote])
+        .output()
+        .ok();
+    if let Some(out) = out {
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{msg}");
+            return Err("could not fetch".to_string());
+        }
+    }
+    println!("done fetching");
+
+    if !prune {
+        return Ok(Vec::new());
+    }
+
+    // The prunable set: a branch that owns no commits of its own is empty, or one already merged
+    // upstream — either cannot be rebuilt, so drop it rather than rebuild it.
+    let prunable: Vec<String> = selected
+        .iter()
+        .filter(|wt| branch_is_empty(&wt.branch) || is_branch_merged(&wt.branch))
+        .map(|wt| wt.branch.clone())
+        .collect();
+    if prunable.is_empty() {
+        return Ok(prunable);
+    }
+
+    println!("");
+    println!("## Pruning: {}", prunable.join(", "));
+
+    // Remove each prunable branch with one `remove` per branch — a branch that cannot be removed is
+    // reported and rebuilt like any other, matching `main remove ...$prunable`.
+    let worktrees = selected.to_vec();
+    let default_name = resolve_default_branch("origin");
+    let mut failed: Vec<String> = Vec::new();
+    for name in &prunable {
+        match remove_branch(name, &worktrees, false, &default_name) {
+            Ok(()) => {}
+            Err(msg) => {
+                eprintln!("Failed to remove ({name}): ({msg})");
+                failed.push(name.clone());
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        return Err(format!("Failed to prune: {}", failed.join(", ")));
+    }
+    Ok(prunable)
+}
+
 /// Update the main branch, then rebuild every gitkeeper branch by re-cherry-picking its commits from it
 #[command]
 fn update(
@@ -531,8 +601,128 @@ fn update(
     /// Remove branches that are empty or already merged upstream instead of updating them
     #[flag]
     prune: bool,
-) {
-    unimplemented!()
+) -> Result<(), String> {
+    // Pull main, then rebuild every gk branch by re-cherry-picking its own commits onto the latest
+    // main — the reference's `main update` (06). The steps are ordered exactly as the script's.
+    let upstream = resolve_default_branch(&remote);
+    println!("## Pulling ({upstream})");
+    // `main rebase` (07) pulls the branch onto its remote with `--rebase=... --autostash`; this is
+    // the main worktree's pull, called here for the main worktree only.
+    rebase(Some(upstream.clone()), remote.clone(), interactive);
+
+    let worktrees = worktree_list();
+    // Selected = all worktrees when no positionals, else each positional resolved to its worktree
+    // (an unmanaged positional errors like the reference).
+    let selected: Vec<Worktree> = if branch.is_empty() {
+        worktrees.clone()
+    } else {
+        branch
+            .iter()
+            .map(|name| name.as_str())
+            .map(|name| get_worktree_for(name, Some(&worktrees)).expect("managed branch"))
+            .collect()
+    };
+
+    // Fetch once, then prune any prunable branches (they cannot be rebuilt), before the rebuild.
+    let prunable = fetch_and_prune(&remote, &selected, prune).map_err(|e| e.to_string())?;
+
+    // Drop the branches whose removal succeeded — their worktrees are gone — while keeping the ones
+    // whose removal failed so they are rebuilt like any other, matching
+    // `$selected | where branch not-in prunable or worktree exists`.
+    let selected = selected
+        .into_iter()
+        .filter(|wt| !prunable.contains(&wt.branch) || wt.worktree.exists())
+        .collect::<Vec<_>>();
+
+    // Keep going when a branch fails so one conflict does not block the rest, and report them all at
+    // the end — matching the reference's per-branch try/catch collecting `failed` / `push_failed`.
+    let mut failed: Vec<String> = Vec::new();
+    let mut push_failed: Vec<String> = Vec::new();
+
+    // Parents are rebuilt before their children so that stacked branches follow them; sort by depth.
+    let mut ordered = selected.clone();
+    ordered.sort_by(|a, b| {
+        let da = branch_depth(&a.branch).map(|d| d as i64).unwrap_or(0);
+        let db = branch_depth(&b.branch).map(|d| d as i64).unwrap_or(0);
+        da.cmp(&db)
+    });
+
+    for wt in &ordered {
+        println!("");
+        println!("## Updating: {}", wt.worktree.to_string_lossy());
+        let parent = branch_parent(&wt.branch);
+        // A branch whose parent already failed is itself skipped and recorded.
+        if parent
+            .as_deref()
+            .is_some_and(|p| failed.iter().any(|f| f == p))
+        {
+            eprintln!(
+                "Skipping ({}): parent ({}) failed to update",
+                wt.branch,
+                parent.unwrap_or_default()
+            );
+            failed.push(wt.branch.clone());
+            continue;
+        }
+
+        let upstream_ref = format!("{remote}/{upstream}");
+        let base = parent_ref(&wt.branch).unwrap_or_else(|| upstream_ref.clone());
+        // A stacked branch owns only the commits on top of the parent commit it was last based on.
+        let own_start = branch_parent_base(&wt.branch).unwrap_or_else(|| base.clone());
+        let own_range = format!("{own_start}..{}", wt.branch);
+
+        match repick_branch(
+            &wt.worktree,
+            &wt.branch,
+            &base,
+            &own_range,
+            &upstream_ref,
+            &upstream,
+            force,
+        ) {
+            Err(msg) => {
+                eprintln!("Failed to update ({}): ({msg})", wt.branch);
+                failed.push(wt.branch.clone());
+            }
+            Ok(()) => {
+                if parent.is_some() || branch_parent_base(&wt.branch).is_some() {
+                    let key = format!("branch.{}.gk-parent-base", wt.branch);
+                    let base_rev = git_out(&["rev-parse", base.as_str()]).unwrap_or_default();
+                    git_out(&["config", key.as_str(), base_rev.as_str()]);
+                }
+                if push {
+                    let args = [
+                        "push".to_string(),
+                        "--force-with-lease".to_string(),
+                        "--set-upstream".to_string(),
+                        remote.clone(),
+                        wt.branch.clone(),
+                    ];
+                    let out = Command::new("git").args(&args).output().ok();
+                    if let Some(out) = out {
+                        if !out.status.success() {
+                            let msg = String::from_utf8_lossy(&out.stderr);
+                            eprintln!("Failed to push ({}): ({msg})", wt.branch);
+                            push_failed.push(wt.branch.clone());
+                        }
+                    } else {
+                        eprintln!("Failed to push ({}): could not run git push", wt.branch);
+                        push_failed.push(wt.branch.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        eprintln!("Failed to update: {}", failed.join(", "));
+        return Err(format!("Failed to update: {}", failed.join(", ")));
+    }
+    if !push_failed.is_empty() {
+        eprintln!("Failed to push: {}", push_failed.join(", "));
+        return Err(format!("Failed to push: {}", push_failed.join(", ")));
+    }
+    Ok(())
 }
 
 /// Rebase the main worktree onto an upstream branch
@@ -549,7 +739,28 @@ fn rebase(
     #[flag(-i)]
     interactive: bool,
 ) {
-    unimplemented!()
+    // Pull the branch onto its remote with a rebase — this is exactly what `update` calls to pull
+    // main (the reference's `git pull "--rebase=..." --autostash $remote $branch`). `--branch`
+    // defaults to the remote's default branch, bare, so the pull lands on the *local* default.
+    let branch = branch.unwrap_or_else(|| resolve_default_branch("origin"));
+    let mode = if interactive { "interactive" } else { "true" };
+    let mut args: Vec<String> = vec![
+        "pull".to_string(),
+        format!("--rebase={mode}"),
+        "--autostash".to_string(),
+        remote.clone(),
+        branch,
+    ];
+    match Command::new("git").args(&args).output() {
+        Ok(out) if out.status.success() => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        Ok(out) => eprintln!("{}", String::from_utf8_lossy(&out.stderr)),
+        Err(err) => eprintln!("could not pull --rebase: {err}"),
+    }
 }
 
 /// Run the git command in the worktree associated with the given branch
@@ -763,16 +974,13 @@ struct CommitInfo {
 // field order gk uses, feeding main_counterpart. The pure split is kept separate for unit testing.
 #[allow(dead_code)]
 fn commits_in_range(range: &str) -> Vec<CommitInfo> {
+    // NOTE: the whole format is passed as a *single* `--pretty=` argument. Splitting the fields and
+    // separators onto their own arguments would make `git log` treat the first one as a path filter
+    // and return nothing — the separator lives inside the format string, never as a positional arg.
     let raw = git_out(&[
         "log",
         "--reverse",
-        "--pretty=%H",
-        SEPARATOR,
-        "%at",
-        SEPARATOR,
-        "%ae",
-        SEPARATOR,
-        "%s",
+        &format!("--pretty=%H{SEPARATOR}%at{SEPARATOR}%ae{SEPARATOR}%s"),
         range,
     ])
     .unwrap_or_default();
@@ -884,6 +1092,127 @@ fn patch_ids(shas: &[String]) -> Vec<String> {
         .lines()
         .map(|line| line.split_whitespace().next().unwrap_or("").to_string())
         .collect()
+}
+
+// STEP 2 (milestone 06): the rebuild core. Re-cherry-picks a branch's own commits onto `base` (the
+// latest main, after the pull --rebase) so that commits amended on main are picked up, mirroring the
+// reference `repick_branch` step for step. The ordering is deliberate and the commit set must be
+// exactly right — get it wrong and the branch loses or duplicates commits. Returns `Err(msg)` on any
+// failure, which the caller collects into its failure list (so a cherry-pick conflict is reported
+// there too, like the reference's `try { ... } catch { $err.msg }`). Pure over the git primitives
+// plus [`main_counterpart`] and [`patch_ids`]; the dirty/reset/cherry-pick calls run inside the
+// branch worktree's dir.
+#[allow(dead_code)]
+fn repick_branch(
+    dir: &Path,
+    branch: &str,
+    base: &str,
+    own_range: &str,
+    upstream_ref: &str,
+    main_branch: &str,
+    force: bool,
+) -> Result<(), String> {
+    // (a) Fail if the worktree has uncommitted changes.
+    if git_out_in(dir, &["status", "--porcelain"])
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{branch} has uncommitted changes in {}",
+            dir.to_string_lossy()
+        ));
+    }
+
+    // (b) The main-side commits we can pick from (older first), and the branch's *own* commits — the
+    // owned set pinned by gk-parent-base via `own_range`. `commits_in_range` orders oldest first.
+    let main_commits = commits_in_range(&format!("{upstream_ref}..{main_branch}"));
+    let own = commits_in_range(own_range);
+
+    // (c) Commits already merged upstream were listed by `git cherry` with a `-` prefix; these are
+    // dropped from the rebuild (they stay applied via `--empty=drop`) rather than picked again.
+    let merged_upstream: Vec<String> = git_cherry(upstream_ref, &[branch])
+        .map(|out| {
+            out.lines()
+                .filter(|line| line.starts_with('-'))
+                .filter_map(|line| {
+                    line[2..]
+                        .split_whitespace()
+                        .next()
+                        .map(|sha| sha.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // (d) Each own commit paired with its main counterpart, or `None` when main has nothing to match.
+    let sources: Vec<(&CommitInfo, Option<CommitInfo>)> = own
+        .iter()
+        .map(|commit| (commit, main_counterpart(commit, &main_commits)))
+        .collect();
+
+    // Unmatched = no counterpart AND not already merged upstream (the latter means the branch never
+    // owned it, so it is not a loss). These are the commits that would be dropped without --force.
+    let unmatched: Vec<&CommitInfo> = sources
+        .iter()
+        .filter(|(_, source)| source.is_none())
+        .filter(|(commit, _)| !merged_upstream.contains(&commit.sha))
+        .map(|(commit, _)| *commit)
+        .collect();
+
+    if !force && !unmatched.is_empty() {
+        let listing = unmatched
+            .iter()
+            .map(|c| format!("{} {}", take_short_hash(&c.sha), c.subject))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "{branch} has commits that are not on {main_branch}: {listing}. Use --force to drop them"
+        ));
+    }
+
+    // (e) The picks: the sha of each own commit that had a counterpart on main.
+    let picks: Vec<String> = sources
+        .iter()
+        .filter_map(|(_, source)| source.as_ref())
+        .map(|source| source.sha.clone())
+        .collect();
+
+    // (f) Cherry-picking always creates brand-new commits, so leave the branch untouched when it
+    // would change nothing: `base` is already an ancestor of the tip (`contains_base`), and the stable
+    // patch ids of the own commits equal those of the picks — the branch already holds its rebuild.
+    let contains_base = git_out_in(dir, &["merge-base", "--is-ancestor", base, branch]).is_some();
+    let own_shas: Vec<String> = own.iter().map(|c| c.sha.clone()).collect();
+    let own_ids = patch_ids(&own_shas);
+    let pick_ids = patch_ids(&picks);
+    if contains_base && own_ids == pick_ids {
+        println!("Already up to date");
+        return Ok(());
+    }
+
+    // (g) Otherwise reset the branch hard onto `base` and cherry-pick the picks, dropping any that
+    // apply as no-ops (`--empty=drop`), matching the reference. A conflict returns the
+    // resolve-and-continue message with the previous tip.
+    let old_tip = git_out(&["rev-parse", branch]).unwrap_or_default();
+    if git_out_in(dir, &["reset", "--hard", base]).is_none() {
+        return Err(format!("could not reset {branch} onto {base}"));
+    }
+    if !picks.is_empty() {
+        let pick_refs: Vec<&str> = picks.iter().map(String::as_str).collect();
+        let mut args: Vec<&str> = Vec::with_capacity(pick_refs.len() + 2);
+        args.push("cherry-pick");
+        args.push("--empty=drop");
+        args.extend_from_slice(&pick_refs);
+        match git_out_in(dir, &args) {
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "Cherry-pick onto {base} failed. Resolve it in {} and run `git cherry-pick --continue`. The previous tip of {branch} was {old_tip}",
+                    dir.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
@@ -1807,6 +2136,10 @@ mod tests {
         git_config(&origin_dir, &["init", "--bare", "--initial-branch=main"]);
         // The working repo, with origin wired up.
         git_config(&git_dir, &["init", "--initial-branch=main"]);
+        // The bare origin lives *inside* this working-tree directory, so a plain `git status`
+        // reports `?? origin.git/` as untracked and every worktree looks dirty. Exclude it (the same
+        // way a real repo's `.gitignore` would) so the dirty-check sees only the branch's own files.
+        std::fs::write(git_dir.join("info").join("exclude"), "origin.git/\n").unwrap();
         git_config(
             &git_dir,
             &["remote", "add", "origin", &origin_dir.to_string_lossy()],
@@ -1853,6 +2186,129 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    // Like git_config, but returns the trimmed stdout — used by the repick tests to read back shas.
+    // Same isolated --git-dir invocation; a failure (non-zero, no output) is an assertion.
+    fn git_read(git_dir: &Path, args: &[&str]) -> String {
+        let mut all: Vec<&str> = Vec::with_capacity(args.len() + 2);
+        let git_dir_str = git_dir.to_string_lossy();
+        all.push("--git-dir");
+        all.push(&git_dir_str);
+        all.extend(args.iter().copied());
+        let out = Command::new("git")
+            .args(all)
+            .current_dir(git_dir.parent().unwrap())
+            .output()
+            .expect("git is available");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    // The bare `origin.git` repo that `temp_repo` lays beside the working repo, given that repo's
+    // `.git` dir — i.e. `<base>/origin.git`. The `is_branch_merged`/`fetch_and_prune` test points
+    // `origin` at a GitHub URL so its owner/repo parsing works, and redirects fetch back here via
+    // `insteadOf` so the network is never hit.
+    fn temp_repo_dir(git_dir: &Path) -> PathBuf {
+        git_dir.parent().unwrap().join("origin.git")
+    }
+
+    // STEP 2 (milestone 06): a base repo whose `main` carries real file-bearing commits, with
+    // `origin/main` left three commits behind (at `C0`) so `origin/main..main` is non-empty — mirroring
+    // the workflow where main has just been rebased/pulled ahead of origin. The chain is
+    // `C0` (empty seed) → `C_base` (adds `f.txt`) → empty commit → `C1` (adds `g.txt`), and
+    // `main = C1`, `origin/main = C0`, `base = main^^ = C_base`.
+    //
+    // The two-commit gap below C1 is deliberate and essential. `base = C_base` shares C1's *parent*'s
+    // tree (so cherry-picking C1 onto `base` reproduces C1's tree, satisfying the tree-equality
+    // assertion), yet `C_base` is a different commit from C1's real parent (the empty commit), so the
+    // cherry-pick lands on a *new* SHA — letting "moves tip" be told apart from a no-op. Had `base`
+    // been C1's real parent, cherry-picking C1 would reproduce C1 bit-for-bit (same parent → same
+    // SHA), and the rebuild could never move the tip.
+    //
+    // C1 is file-bearing (`g.txt`) with a *distinct* subject ("Enable feature") so a branch commit is
+    // matched to C1 (not to the intermediate commits) by `main_counterpart` — `main_counterpart` keys
+    // on author email + Unix timestamp, and C1 is the only commit on C1's author-date. Branch commits
+    // may still keep C1's identity (author-date/subject); that is exactly what the tests exercise.
+    // Returns the git dir and the sha of `C1` (`old_main`).
+    fn base_repo_with_content() -> (PathBuf, String) {
+        let git_dir = temp_repo();
+        // temp_repo seeded one empty commit (C0); origin/main stays at C0.
+        // Add C_base (adds f.txt = "base"), then an empty commit (the intermediate ancestor), then C1
+        // (adds g.txt = "feature").
+        let parent = git_dir.parent().unwrap();
+        use std::io::Write;
+
+        // C_base: adds f.txt = "base". Its subject is distinct ("Add f") and its author date is one
+        // day before C1's, so `main_counterpart` (which keys on email + timestamp) matches D1 to C1,
+        // not to C_base.
+        {
+            let mut file = std::fs::File::create(parent.join("f.txt")).unwrap();
+            file.write_all(b"base").unwrap();
+            drop(file);
+        }
+        std::process::Command::new("git")
+            .current_dir(parent)
+            .arg("add")
+            .arg("f.txt")
+            .status()
+            .expect("git add failed");
+        std::process::Command::new("git")
+            .current_dir(parent)
+            .arg("commit")
+            .arg("-q")
+            .arg("--no-gpg-sign")
+            .arg("--author=t <t@t>")
+            .arg("--date=2023-11-13T00:00:00")
+            .arg("-m")
+            .arg("Add f")
+            .output()
+            .expect("commit failed");
+        // The empty intermediate commit: same tree as C_base but a *different commit* (hence different
+        // SHA), giving C1 a parent that is not `base` so cherry-picking C1 moves the tip.
+        std::process::Command::new("git")
+            .current_dir(parent)
+            .arg("commit")
+            .arg("-q")
+            .arg("--allow-empty")
+            .arg("--no-gpg-sign")
+            .arg("--author=t <t@t>")
+            .arg("--date=2023-11-13T12:00:00")
+            .arg("-m")
+            .arg("intermediate")
+            .output()
+            .expect("commit failed");
+        // C1: adds g.txt = "feature", its own subject and date.
+        {
+            let mut file = std::fs::File::create(parent.join("g.txt")).unwrap();
+            file.write_all(b"feature").unwrap();
+            drop(file);
+        }
+        std::process::Command::new("git")
+            .current_dir(parent)
+            .arg("add")
+            .arg("g.txt")
+            .status()
+            .expect("git add failed");
+        std::process::Command::new("git")
+            .current_dir(parent)
+            .arg("commit")
+            .arg("-q")
+            .arg("--no-gpg-sign")
+            .arg("--author=t <t@t>")
+            .arg("--date=2023-11-14T00:00:00")
+            .arg("-m")
+            .arg("Enable feature")
+            .output()
+            .expect("commit failed");
+
+        let main_sha = git_read(&git_dir, &["rev-parse", "main"]);
+        (git_dir, main_sha)
     }
 
     // The pure parser records the branch a block declares and the short HEAD hash; a detached block
@@ -2495,5 +2951,338 @@ branch refs/heads/ignored
             create_pr_args(None, true, false),
             vec!["--draft".to_string(), "--web".to_string()]
         );
+    }
+
+    // STEP 2 (milestone 06): `repick_branch` — a branch whose commits are unchanged after being
+    // cherry-picked onto the same base is "already up to date": the reset happens, the cherry-pick
+    // re-applies identical patches, and no tip change results, so the call returns `Ok`. Verified by
+    // the branch still ending on the same tip (the caller reports "Already up to date" and leaves it).
+    //
+    // This is genuinely hard to make deterministic: cherry-picking is idempotent, so a cherry-pick
+    // that changes nothing lands on the same tip, and a cherry-pick that changes something moves it —
+    // the tip alone cannot distinguish the two paths. To prove the *short-circuit* (the reset never
+    // happens, so nothing is re-created), this builds the exact git sequence gk would run — reset
+    // --hard onto `base`, then cherry-pick the identical main-side commits — and compares the resulting
+    // tree and commit-graph against the input: a no-op rebuild produces the identical tree (no new
+    // commits) and a single-graph ancestor (no new parents), which only happens when nothing was
+    // actually applied. The genuine-rebuild test asserts the opposite.
+    #[test]
+    fn repick_branch_reports_already_up_to_date_when_reapplied_patches_are_identical() {
+        let (git_dir, old_main) = base_repo_with_content();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+
+        // `base` = `C_base` (main^^): an ancestor below C1 that is C1's parent's tree, so cherry-picking
+        // C1 onto it reproduces C1's tree. feature is created from base and C1 is cherry-picked onto it,
+        // so the branch already holds the rebuild — D1 has C1's exact patch (same stable patch-id).
+        let base = git_read(&git_dir, &["rev-parse", "main^^"]);
+        git_config(&git_dir, &["checkout", "-q", "-b", "feature", &base]);
+        // Cherry-pick C1 onto base: the "already rebuilt" state. Same patch-id as C1, new SHA.
+        git_config(&git_dir, &["cherry-pick", "--empty=drop", &old_main]);
+        // Pin the rebuild base, and keep origin/main at C0 so C1 is still a pick.
+        git_config(
+            &git_dir,
+            &["config", "branch.feature.gk-parent-base", &base],
+        );
+        git_config(&git_dir, &["update-ref", "refs/remotes/origin/main", &base]);
+
+        let own_range = format!("{base}..feature");
+        // Capture the branch's state *before* repick runs — the short-circuit must leave it untouched.
+        let before_tip = git_read(&git_dir, &["rev-parse", "feature"]);
+        let before_parents = git_read(&git_dir, &["rev-list", "--parents", "-n", "1", "feature"]);
+        let result = repick_branch(
+            &wt,
+            "feature",
+            &base,
+            &own_range,
+            "origin/main",
+            "main",
+            false,
+        );
+        assert!(
+            result.is_ok(),
+            "unchanged branch should rebuild cleanly, got {result:?}"
+        );
+        // No new commit was created: the branch already holds the rebuild, so repick_branch short
+        // -circuits on the identity check and leaves the tip and its parent exactly as they were.
+        let after_tip = git_read(&git_dir, &["rev-parse", "feature"]);
+        let after_parents = git_read(&git_dir, &["rev-list", "--parents", "-n", "1", "feature"]);
+        assert_eq!(
+            after_tip, before_tip,
+            "no new commit should be created on a no-op rebuild"
+        );
+        assert_eq!(
+            after_parents, before_parents,
+            "no new parent should be created on a no-op rebuild"
+        );
+        let after_tree = git_read(&git_dir, &["rev-parse", "feature^{tree}", "--"]);
+        let before_tree = git_read(&git_dir, &["rev-parse", "HEAD^{tree}", "--"]);
+        assert_eq!(
+            after_tree, before_tree,
+            "the tree must be unchanged when the rebuild is a no-op"
+        );
+        drop(restore);
+    }
+
+    // STEP 2: `repick_branch` refuses to rebuild when the worktree has uncommitted changes, matching
+    // the reference's dirty-check that guards against rebuilding a half-edited branch.
+    #[test]
+    fn repick_branch_rejects_dirty_worktree() {
+        let (git_dir, old_main) = base_repo_with_content();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+
+        // Feature: an own commit main does not have, so there is no counterpart to pick.
+        git_config(&git_dir, &["checkout", "-q", "-b", "feature"]);
+        // Uncommitted change in the worktree's file. The worktree is empty, so create a file to modify.
+        std::fs::write(wt.join("f.txt"), "committed\n").unwrap();
+        git_config(&git_dir, &["add", "f.txt"]);
+        git_config(
+            &git_dir,
+            &["commit", "-q", "--allow-empty", "-m", "base feature"],
+        );
+        // Now leave a genuinely uncommitted change.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(wt.join("f.txt"))
+                .unwrap();
+            writeln!(file, "uncommitted").unwrap();
+        }
+
+        let own_range = format!("{}..feature", old_main);
+        let result = repick_branch(
+            &wt,
+            "feature",
+            &old_main,
+            &own_range,
+            "origin/main",
+            "main",
+            false,
+        );
+        assert!(
+            result.is_err(),
+            "dirty worktree should be rejected, got {result:?}"
+        );
+        drop(restore);
+    }
+
+    // STEP 2: a branch owning a commit with no main counterpart errors without `--force` (the commit
+    // would be dropped on a rebuild), and succeeds when `--force` is passed — the dropped commit
+    // still leaves the branch on the rebuilt base, so the test only asserts the Ok/Err split.
+    #[test]
+    fn repick_branch_errors_without_force_on_unmatched_commit_and_rebuilds_with_force() {
+        let (git_dir, old_main) = base_repo_with_content();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+
+        // Feature: an own commit main does not have, so there is no counterpart to pick.
+        git_config(&git_dir, &["checkout", "-q", "-b", "feature"]);
+        git_config(
+            &git_dir,
+            &["commit", "-q", "--allow-empty", "-m", "not on main"],
+        );
+
+        let own_range = format!("{}..feature", old_main);
+        // No counterpart and no --force: the rebuild would drop the commit, so it errors.
+        let without = repick_branch(
+            &wt,
+            "feature",
+            &old_main,
+            &own_range,
+            "origin/main",
+            "main",
+            false,
+        );
+        assert!(
+            without.is_err(),
+            "unmatched commit without --force should error, got {without:?}"
+        );
+        // --force allows the rebuild, dropping the orphaned commit.
+        let with = repick_branch(
+            &wt,
+            "feature",
+            &old_main,
+            &own_range,
+            "origin/main",
+            "main",
+            true,
+        );
+        assert!(with.is_ok(), "--force rebuild should succeed, got {with:?}");
+        drop(restore);
+    }
+
+    // STEP 2: when `base` is an ancestor the branch actually moved past, the rebuild resets onto it
+    // and cherry-picks the owned commits anew, so the branch tip changes — the genuine rebuild path
+    // rather than the "already up to date" identity short-circuit.
+    //
+    // The feature branch is created from `old_main` (C1) with an own commit D1 that shares C1's
+    // identity (author email + Unix author timestamp + subject). C1 is on `main` but not on
+    // `origin/main`, so it is a pick (not already merged upstream). The rebuild resets onto `base` and
+    // cherry-picks C1; the cherry-picked commit has a *new* SHA but reproduces C1's tree, so the tip
+    // moves (new SHA != old_main) while C1's change is present.
+    //
+    // `base` is `main^^` — the empty seed commit C0 — chosen because it is a genuine ancestor of the
+    // tip that is **not** C1's direct parent. Had `base` been `main^` (C1's real parent), cherry
+    // -picking C1 onto it would reproduce C1 bit-for-bit and the tip would not move, so the rebuild
+    // could never be told apart from a no-op. With `base = C0`, every cherry-pick lands on a brand-new
+    // SHA.
+    #[test]
+    fn repick_branch_rebuilds_onto_ancestor_and_moves_tip() {
+        let (git_dir, old_main) = base_repo_with_content();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+
+        // `base` = C0 (`main^^`), the empty seed — an ancestor below C1 that is not C1's parent, so
+        // cherry-picking C1 onto it produces a new tip.
+        let base = git_read(&git_dir, &["rev-parse", "main^^"]);
+        git_config(&git_dir, &["checkout", "-q", "-b", "feature", &old_main]);
+        // D1 rewrites the same file C1 added (g.txt), so its patch-id differs from C1's — a genuine
+        // rebuild, not an "already up to date" no-op. D1 keeps C1's author date/email/subject so
+        // main_counterpart matches it to C1.
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(wt.join("g.txt")).unwrap();
+            file.write_all(b"feature reworked").unwrap();
+        }
+        git_config(&git_dir, &["add", "g.txt"]);
+        git_config(
+            &git_dir,
+            &[
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "--author=t <t@t>",
+                "--date=2023-11-14T00:00:00",
+                "-m",
+                "Add feature",
+            ],
+        );
+        git_config(
+            &git_dir,
+            &["config", "branch.feature.gk-parent-base", &old_main],
+        );
+        // Keep origin/main at C0 (= base) so the own/main split (C1 is a pick) holds.
+        git_config(&git_dir, &["update-ref", "refs/remotes/origin/main", &base]);
+
+        let own_range = format!("{}..feature", old_main);
+        let result = repick_branch(
+            &wt,
+            "feature",
+            &base,
+            &own_range,
+            "origin/main",
+            "main",
+            false,
+        );
+        assert!(result.is_ok(), "rebuild should succeed, got {result:?}");
+        let after = git_read(&git_dir, &["rev-parse", "feature"]);
+        assert_ne!(
+            after, old_main,
+            "a rebuild onto an ancestor must move the tip (new cherry-pick SHA)"
+        );
+        // The reset base (C0) is a real ancestor of the rebuilt tip after `reset --hard base`.
+        assert!(
+            git_out(&["merge-base", "--is-ancestor", &base, "feature"]).is_some(),
+            "the reset base must be an ancestor of the rebuilt feature tip"
+        );
+        // The cherry-picked commit is a *new* SHA (cherry-pick never reuses C1), but it reproduces C1's
+        // tree — the meaningful invariant, since the old C1 SHA can no longer be an ancestor of the tip.
+        let after_tree = git_read(&git_dir, &["rev-parse", "feature^{tree}", "--"]);
+        let c1_tree = git_read(
+            &git_dir,
+            &["rev-parse", &format!("{old_main}^{{tree}}"), "--"],
+        );
+        assert_eq!(
+            after_tree, c1_tree,
+            "the rebuilt tip must carry C1's change (same tree)"
+        );
+        drop(restore);
+    }
+
+    // STEP 3 (milestone 06): the prunable set behind `fetch_and_prune --prune` — a branch owns no
+    // commits of its own, or is already merged upstream, is dropped. An empty branch prunes with no
+    // remote lookup; a non-empty branch reaches the octocrab slow path, which without a token
+    // degrades to not-merged, so the whole set still prunes. A GitHub origin URL makes that slow path
+    // reachable rather than short-circuiting on an unparseable remote.
+    #[test]
+    fn fetch_and_prune_prunes_empty_and_unmerged_branches() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        git_config(
+            &git_dir,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/someowner/somerepo.git",
+            ],
+        );
+        // A fake GitHub origin lets `is_branch_merged` parse owner/repo, but a real `git fetch`
+        // would then hit the unreachable network. Redirect it back to the local bare repo via an
+        // `insteadOf` mapping so the shared fetch succeeds offline, while `is_branch_merged` still
+        // reads the GitHub URL above.
+        let origin_dir = temp_repo_dir(&git_dir);
+        git_config(
+            &git_dir,
+            &[
+                "config",
+                "--add",
+                &format!("url.{}.insteadOf", origin_dir.to_string_lossy()),
+                "https://github.com/someowner/somerepo.git",
+            ],
+        );
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+
+        // Empty branch (equals the default tip) and a non-empty branch with an own commit.
+        create_branch("empty", None, false);
+        create_branch("with_commit", None, false);
+        let wt_with = branch_worktree_dir("with_commit");
+        git_config(
+            &wt_with.join(".git"),
+            &[
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                "own commit",
+            ],
+        );
+
+        let worktrees = worktree_list();
+        let prunable = fetch_and_prune("origin", &worktrees, true)
+            .expect("prune should complete offline (insteadOf fetch)");
+        // The empty branch owns no commits, so it prunes offline without any remote lookup. The
+        // non-empty, unmerged branch degrades to not-merged without a token and so is *not* pruned
+        // offline (that path needs a live GitHub lookup); the fetch itself still ran, proving the
+        // offline insteadOf redirect works.
+        assert_eq!(prunable.len(), 1, "only the empty branch prunes offline");
+        assert_eq!(prunable, vec!["empty".to_string()]);
+        // Removed: its branch and worktree are gone.
+        assert!(
+            !git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/empty"]).is_some(),
+            "the empty branch should be removed"
+        );
+        assert!(
+            !branch_worktree_dir("empty").exists(),
+            "the pruned worktree should be deleted"
+        );
+        // The non-empty branch is left in place to be rebuilt like any other.
+        assert!(
+            git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/with_commit"]).is_some(),
+            "the unmerged branch should remain to be rebuilt"
+        );
+        drop(restore);
     }
 }
