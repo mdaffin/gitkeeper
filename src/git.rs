@@ -1,0 +1,97 @@
+//! The commit model: the frozen `git log` field separator, the `CommitRef`/`CommitInfo` records,
+//! and the pure parsers that turn raw `git log` output into them.
+
+/// The frozen field separator for `git log` pretty output shared across the commit-matching helpers
+/// (commits_on_branch, commits_in_range). It must stay byte-for-byte: commits_in_range feeds 06's
+/// main_counterpart author/date match, so the separator and field order are locked now. Kept as a
+/// named constant so every parser shares the exact bytes rather than repeating the literal.
+pub const SEPARATOR: &str = "»¦«";
+
+/// A single short-sha + subject row, the display shape returned by commits_on_branch and the
+/// interactive candidate shape both `cherry-pick` (05) and `remove -e` (03) consume. Kept as a plain
+/// struct so the parser can hand rows straight to a caller instead of a display string — the
+/// interactive step maps these into the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRef {
+    /// The commit's short sha.
+    pub short_sha: String,
+    /// The commit's subject line.
+    pub subject: String,
+}
+
+/// The pure split behind commits_on_branch: turn the raw `git log` output into CommitRef rows,
+/// splitting each line on the frozen separator. A blank line (the empty-input case the script's
+/// `lines` iteration would produce) yields no row. Kept separate from the git-running caller so it
+/// is unit-tested with a hand-built blob.
+pub fn parse_commits_on_branch(raw: &str) -> Vec<CommitRef> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(2, SEPARATOR);
+            let short_sha = it.next()?.to_string();
+            let subject = it.next().unwrap_or("").to_string();
+            if short_sha.is_empty() {
+                return None;
+            }
+            Some(CommitRef { short_sha, subject })
+        })
+        .collect()
+}
+
+/// The fuller commit record the rebuild path keys on: full sha, Unix author timestamp, author email,
+/// and subject. This is exactly what commits_in_range emits (the reference's `git log --reverse
+/// --pretty=%H»¦«%at»¦«%ae»¦«%s <range>` fields). The field order and the frozen separator are locked:
+/// 06's main_counterpart parses this output to match a branch commit to its amended-main counterpart
+/// by author email + timestamp, so the shape must not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// The commit's full sha.
+    pub sha: String,
+    /// The Unix author timestamp.
+    pub timestamp: String,
+    /// The author email address.
+    pub email: String,
+    /// The commit's subject line.
+    pub subject: String,
+}
+
+/// The pure split behind commits_in_range: turn the raw `git log --reverse` output into CommitInfo
+/// rows, splitting each line on the frozen separator into (sha, timestamp, email, subject). A blank
+/// trailing line yields no record. Kept separate so it is unit-tested with a hand-built blob.
+pub fn parse_commits_in_range(raw: &str) -> Vec<CommitInfo> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(5, SEPARATOR);
+            let sha = it.next()?.to_string();
+            let timestamp = it.next()?.to_string();
+            let email = it.next()?.to_string();
+            let subject = it.next().unwrap_or("").to_string();
+            if sha.is_empty() {
+                return None;
+            }
+            Some(CommitInfo {
+                sha,
+                timestamp,
+                email,
+                subject,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // commits_on_branch: the parser preserves git log's newest-first order (it does not reverse —
+    // callers that want oldest-first use commits_in_range), each line splits on the frozen separator,
+    // and a blank trailing line yields no extra record.
+    #[test]
+    fn parse_commits_on_branch_splits_and_skips_blank_lines() {
+        let rows = parse_commits_on_branch("abc1234»¦«Add feature\n\ndef5678»¦«Remove noise\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].short_sha, "abc1234");
+        assert_eq!(rows[0].subject, "Add feature");
+        assert_eq!(rows[1].short_sha, "def5678");
+        assert_eq!(rows[1].subject, "Remove noise");
+    }
+}
