@@ -34,19 +34,19 @@ const SEPARATOR: &str = "»¦«";
 // struct so the parser can hand rows straight to a caller instead of a display string — the
 // interactive step maps these into the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 struct CommitRef {
     short_sha: String,
     subject: String,
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 enum GitKeeperError {
     /// The requested branch has no matching gk-managed worktree.
     NotFound(String),
     /// The user provided no branch name (an empty or whitespace-only trimmed input).
     Empty(String),
+    /// A branch's `gk-parent` chain contains a cycle.
+    Cycle(String),
 }
 
 impl fmt::Display for GitKeeperError {
@@ -54,6 +54,7 @@ impl fmt::Display for GitKeeperError {
         match self {
             GitKeeperError::NotFound(msg) => write!(f, "{}", msg),
             GitKeeperError::Empty(msg) => write!(f, "{}", msg),
+            GitKeeperError::Cycle(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -89,13 +90,6 @@ fn status() {
         // Compare against the stacked parent when present, else the default branch.
         let base_ref = parent_ref(branch).unwrap_or_else(|| default_branch_name.clone());
 
-        // Skip branches with no commits in their range (matches the reference, which prints only
-        // worktrees that actually have commits beyond their base).
-        let log = git_out(&["log", "--oneline", &format!("{base_ref}..{branch}")]);
-        if log.as_deref().unwrap_or("").is_empty() {
-            continue;
-        }
-
         println!();
         println!(
             "==== {}{}{} ====",
@@ -103,7 +97,7 @@ fn status() {
             based_on,
             branch_notes_for(worktree, &prs)
         );
-        println!("{}", log.unwrap_or_default());
+        println!("{}", git_out(&["log", "--oneline", &format!("{base_ref}..{branch}")]).unwrap_or_default());
     }
 }
 
@@ -123,7 +117,6 @@ fn default_branch(
 // inside it via the cwd-aware `git_out_in` (the reference's `git -C $worktree cherry-pick $commit`),
 // catching a failure with the helpful resolve-and-continue message, then `push_branch` (when
 // `push || pr`) and `create_pr` (when `pr`) with `base` defaulting to the remote default branch.
-#[allow(dead_code)]
 fn deliver_commits(
     branch: &str,
     commits: &[String],
@@ -234,7 +227,6 @@ fn cherry_pick(
 // The reference pushes each PR before the next branch is created, so `parent` advances to the just
 // created name — every PR is based on the branch it stacks on. Reuses `create_branch` (03/04) and
 // `deliver_commits` (this step) only.
-#[allow(dead_code)]
 fn cherry_pick_stacked(
     branch: &str,
     commits: &[String],
@@ -489,7 +481,6 @@ fn remove(
 // reference `branch_descendants` walks the `gk-parent` edges (via [`parent_entries`]) breadth-first.
 // Shared by `reparent`: the rebuild list (parents before children, which `update` also sorts) and the
 // highest-fidelity part of the cycle guard.
-#[allow(dead_code)]
 fn branch_descendants(branch: &str) -> Vec<String> {
     let entries = parent_entries();
     let mut found: Vec<String> = Vec::new();
@@ -607,7 +598,6 @@ fn list() {
 // them), matching the reference's comment. Returns the prunable list so the caller can drop the
 // branches whose removal actually succeeded (their worktrees are gone) while keeping the ones whose
 // removal failed.
-#[allow(dead_code)]
 fn fetch_and_prune(
     remote: &str,
     selected: &[Worktree],
@@ -865,7 +855,6 @@ fn run_in(branch: String, #[rest] args: Vec<String>) {
 /// Run `git <args>` and return the trimmed stdout, or `None` if it exits non-zero or is not run
 /// inside a repository. Every primitive below shares this so missing-repo / failure handling stays
 /// uniform — a `None` here is a normal, non-panic outcome.
-#[allow(dead_code)]
 fn git_out(args: &[&str]) -> Option<String> {
     Command::new("git")
         .args(args)
@@ -877,7 +866,6 @@ fn git_out(args: &[&str]) -> Option<String> {
 
 // Like git_out, but run with a specific working directory (used for the per-worktree dirty check),
 // or `None` on failure.
-#[allow(dead_code)]
 fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
     Command::new("git")
         .current_dir(dir)
@@ -892,7 +880,6 @@ fn git_out_in(dir: &Path, args: &[&str]) -> Option<String> {
 // used by the piped helpers in step 1 (`git diff-tree --stdin` then `git patch-id --stable`), which
 // read their input from the pipe. Returns `None` when the process exits non-zero, is not in a repo, or
 // the stdin write fails; stdout is trimmed.
-#[allow(dead_code)]
 fn git_out_in_piped(dir: &Path, args: &[&str], input: &str) -> Option<String> {
     use std::io::Write;
     let mut child = Command::new("git")
@@ -919,7 +906,6 @@ fn git_out_in_piped(dir: &Path, args: &[&str], input: &str) -> Option<String> {
 
 // Like git_out, but writes `input` to the child's stdin — the process-cwd counterpart of
 // [`git_out_in_piped`], used by step 1's single-process `patch_ids` pipeline.
-#[allow(dead_code)]
 fn git_out_piped(input: &str, args: &[&str]) -> Option<String> {
     git_out_in_piped(Path::new("."), args, input)
 }
@@ -930,7 +916,6 @@ fn git_out_piped(input: &str, args: &[&str]) -> Option<String> {
 // `commits_missing_from_branch` mirrors the reference's `git cherry <branch> <main-default>
 // <remote-default>` exactly: the bare default and the remote default are both passed to a single call
 // (from the process cwd, no `-C`). Thin wrapper around `git_out`.
-#[allow(dead_code)]
 fn git_cherry(from: &str, to: &[&str]) -> Option<String> {
     let mut args: Vec<&str> = Vec::with_capacity(to.len() + 2);
     args.push("cherry");
@@ -944,7 +929,6 @@ fn git_cherry(from: &str, to: &[&str]) -> Option<String> {
 // the bare `main` the reference's `git cherry <branch> <main-default> <remote-default>` passes as its
 // second argument, and it is the range source (`commits_on_branch(main_default_branch())`) for the
 // interactive candidate set.
-#[allow(dead_code)]
 fn main_default_branch() -> String {
     let head = git_out(&["symbolic-ref", "refs/remotes/origin/HEAD"])
         .expect("main_default_branch: not inside a repository with an origin remote");
@@ -961,7 +945,6 @@ fn main_default_branch() -> String {
 // does not exist yet (about to be created) nothing is applied and every default-branch commit is a
 // candidate. `main_default_branch()` (bare) and `remote_default_branch()` (`origin/main`) both feed
 // the single `git cherry` range, or it would be malformed.
-#[allow(dead_code)]
 fn commits_missing_from_branch(branch: &str) -> Vec<CommitRef> {
     let exists = git_out(&[
         "rev-parse",
@@ -1000,7 +983,6 @@ fn commits_missing_from_branch(branch: &str) -> Vec<CommitRef> {
 // takes the remote name and falls back to `remote/remote`: the interactive-selection path feeds this
 // bare `origin/main` shape into `git cherry <branch> <main-default> <remote-default>`, so it is its
 // own helper (the only 05 addition touching the remote-default shape).
-#[allow(dead_code)]
 fn remote_default_branch() -> String {
     git_out(&["symbolic-ref", "refs/remotes/origin/HEAD", "--short"])
         .expect("remote_default_branch: not inside a repository with an origin remote")
@@ -1013,7 +995,6 @@ fn remote_default_branch() -> String {
 // (git log's natural order); callers that want oldest-first call `commits_in_range` or reverse.
 // The pure split is kept separate so it is unit-tested with a hand-built blob, and `git_out` is
 // reused so missing-repo handling stays uniform.
-#[allow(dead_code)]
 fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<CommitRef> {
     let range = match base {
         Some(base) => format!("{base}..{branch}"),
@@ -1027,7 +1008,6 @@ fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<CommitRef> {
 // splitting each line on the frozen separator. A blank line (the empty-input case the script's
 // `lines` iteration would produce) yields no row. Kept separate from the git-running caller so it is
 // unit-tested with a hand-built blob.
-#[allow(dead_code)]
 fn parse_commits_on_branch(raw: &str) -> Vec<CommitRef> {
     raw.lines()
         .filter_map(|line| {
@@ -1048,7 +1028,6 @@ fn parse_commits_on_branch(raw: &str) -> Vec<CommitRef> {
 // 06's main_counterpart parses this output to match a branch commit to its amended-main counterpart
 // by author email + timestamp, so the shape must not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 struct CommitInfo {
     sha: String,
     timestamp: String,
@@ -1060,7 +1039,6 @@ struct CommitInfo {
 // to rebuild parents before children). Runs `git log --reverse --pretty=%H»¦«%at»¦«%ae»¦«%s <range>`
 // and splits each line on the frozen separator via `parse_commits_in_range` — the same byte-exact
 // field order gk uses, feeding main_counterpart. The pure split is kept separate for unit testing.
-#[allow(dead_code)]
 fn commits_in_range(range: &str) -> Vec<CommitInfo> {
     // NOTE: the whole format is passed as a *single* `--pretty=` argument. Splitting the fields and
     // separators onto their own arguments would make `git log` treat the first one as a path filter
@@ -1078,7 +1056,6 @@ fn commits_in_range(range: &str) -> Vec<CommitInfo> {
 // The pure split behind commits_in_range: turn the raw `git log --reverse` output into CommitInfo
 // rows, splitting each line on the frozen separator into (sha, timestamp, email, subject). A blank
 // trailing line yields no record. Kept separate so it is unit-tested with a hand-built blob.
-#[allow(dead_code)]
 fn parse_commits_in_range(raw: &str) -> Vec<CommitInfo> {
     raw.lines()
         .filter_map(|line| {
@@ -1108,7 +1085,6 @@ fn parse_commits_in_range(raw: &str) -> Vec<CommitInfo> {
 // was rewritten). Returns the main commit that best matches the branch commit, or `None` when main
 // has nothing recognisable. Pure over the two commit slices so it is unit-tested with a hand-built
 // main set.
-#[allow(dead_code)]
 fn main_counterpart(commit: &CommitInfo, main_commits: &[CommitInfo]) -> Option<CommitInfo> {
     let matched = main_counterpart_rows(commit, main_commits);
     // The candidates are, in order, the dated match(es) then the subject matches. The reference
@@ -1134,7 +1110,6 @@ fn main_counterpart(commit: &CommitInfo, main_commits: &[CommitInfo]) -> Option<
 // candidate list: the dated match first (there is normally one, the rebased commit), else the subject
 // matches — the caller then applies the prefer-subject-exact rule. Kept separate so the ordering is
 // unit-tested directly.
-#[allow(dead_code)]
 fn main_counterpart_rows<'a>(
     commit: &CommitInfo,
     main_commits: &'a [CommitInfo],
@@ -1164,7 +1139,6 @@ fn main_counterpart_rows<'a>(
 // ignores whitespace-only differences and so survives a cherry-pick that re-applies the same change.
 // Returns the id of each input sha, in input order, or `[]` for empty input (matching the
 // reference's early `return []`). Runs git from the process cwd, so it is driven under the cwd lock.
-#[allow(dead_code)]
 fn patch_ids(shas: &[String]) -> Vec<String> {
     if shas.is_empty() {
         return Vec::new();
@@ -1190,7 +1164,6 @@ fn patch_ids(shas: &[String]) -> Vec<String> {
 // there too, like the reference's `try { ... } catch { $err.msg }`). Pure over the git primitives
 // plus [`main_counterpart`] and [`patch_ids`]; the dirty/reset/cherry-pick calls run inside the
 // branch worktree's dir.
-#[allow(dead_code)]
 fn repick_branch(
     dir: &Path,
     branch: &str,
@@ -1306,7 +1279,6 @@ fn repick_branch(
 /// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
 /// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
 /// its own worktrees.
-#[allow(dead_code)]
 fn data_dir() -> String {
     let git_common_dir = git_out(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .expect("data_dir: not inside a git repository");
@@ -1317,12 +1289,10 @@ fn data_dir() -> String {
 }
 
 // Where the worktree for `branch` lives: `<data_dir>/<branch>`, exactly how gk lays its branches out.
-#[allow(dead_code)]
 fn branch_worktree_dir(branch: &str) -> PathBuf {
     PathBuf::from(data_dir()).join(branch)
 }
 
-#[allow(dead_code)]
 fn git_config_get(key: &str) -> Option<String> {
     // A git config --get for an unset key fails, so keep it non-panicking: None on failure, Some of
     // the trimmed stdout otherwise. That is the resilient read the invariants insist on.
@@ -1333,45 +1303,39 @@ fn git_config_get(key: &str) -> Option<String> {
 // e.g. `origin/main` — exactly `git symbolic-ref "refs/remotes/<remote>/HEAD" --short`. Kept separate
 // from the #[command] wrapper so it can be unit-tested against a hand-built symbolic-ref value
 // (returns whatever that call would print, no git run here).
-#[allow(dead_code)]
 fn resolve_default_branch(remote: &str) -> String {
     // The bare tracking name of the remote's default branch — e.g. `main`, not `origin/main` — the
-    // exact output of gk's `main default-branch`
-    // (`git symbolic-ref refs/remotes/remote/HEAD` with the `refs/remotes/remote/` prefix stripped,
-    // no `--short`). This is a display/label value: the `status` header, the `default-branch`
-    // command output, `update`'s `upstream` name (re-prefixed to `remote/{upstream}` = `origin/main`
-    // before its range is built — so keeping it bare here is what stops that path
-    // double-prefixing to `origin/origin/main`), and `rebase`'s default pull ref. A stack-based
-    // range, a `git cherry`/`git log` base, or a `git worktree add` base needs the `origin/main`
-    // shape instead; those callers use `remote_default_branch`, not this.
+    // exact output of gk's `main default-branch` (`git symbolic-ref refs/remotes/remote/HEAD` with
+    // the `refs/remotes/remote/` prefix stripped). This is a display/label value: the `status`
+    // header, the `default-branch` command output, `update`'s `upstream` name (re-prefixed to
+    // `remote/{upstream}` = `origin/main` before its range is built), and `rebase`'s default pull
+    // ref. A stack-based range, a `git cherry`/`git log` base, or a `git worktree add` base needs the
+    // `origin/main` shape instead; those callers use `remote_default_branch`, not this.
+    // The empty-string fallback only fires when no remote HEAD is configured; anything else would
+    // re-prefix to a bogus `origin/origin` ref, so it fails loudly instead of masking the misconfig.
     let head_ref = format!("refs/remotes/{remote}/HEAD");
     match git_out(&["symbolic-ref", &head_ref]) {
         Some(full) => {
             let prefix = format!("refs/remotes/{remote}/");
-            full.trim_start_matches(&prefix)
-                .trim()
-                .to_string()
+            full.trim_start_matches(&prefix).trim().to_string()
         }
-        None => format!("{remote}/{remote}"),
+        None => String::new(),
     }
 }
 
 // The branch a stacked branch was created from, or `None` if it is based on the default branch.
-#[allow(dead_code)]
 fn branch_parent(branch: &str) -> Option<String> {
     git_config_get(&format!("branch.{}.gk-parent", branch))
 }
 
 // The commit the stacked branch was last rebuilt against (the branch's own commits start here), or
 // `None` if unset.
-#[allow(dead_code)]
 fn branch_parent_base(branch: &str) -> Option<String> {
     git_config_get(&format!("branch.{}.gk-parent-base", branch))
 }
 
 // The ref to compare/rebase a stacked branch against: the local parent if it exists as a branch,
 // else `origin/<parent>` — mirrors the script exactly. `None` if the branch is not stacked.
-#[allow(dead_code)]
 fn parent_ref(branch: &str) -> Option<String> {
     let parent = branch_parent(branch)?;
     if git_out(&[
@@ -1409,7 +1373,6 @@ fn parent_ref(branch: &str) -> Option<String> {
 // `.send()` failing is the only remaining failure path, and it is an `Err` we treat as "not merged" —
 // read-only, never a write. Kept separate from the #[command] wrapper so it is only ever reached by
 // `remove`, which enforces the merge state before deleting.
-#[allow(dead_code)]
 fn is_branch_merged(branch: &str) -> bool {
     let Some(url) = git_out(&["config", "get", "remote.origin.url"]) else {
         return false;
@@ -1466,7 +1429,6 @@ fn is_branch_merged(branch: &str) -> bool {
 // truth for the stacked graph: `reparent_children` (step 5) reads it, and `branch_descendants` in
 // M07 reads it the same way. Branch names cannot contain spaces, so the split is as robust as gk's
 // regex (a space would break it, exactly as it breaks the reference).
-#[allow(dead_code)]
 fn parent_entries() -> Vec<(String, String)> {
     let out = git_out(&["config", "--get-regexp", r"^branch\..*\.gk-parent$"]);
     let Some(out) = out else {
@@ -1488,7 +1450,6 @@ fn parent_entries() -> Vec<(String, String)> {
 // branch stacked on `removed` at `removed`'s own parent (`gk-parent`), or clear it when `removed`
 // had none — so nothing is left dangling. The `gk-parent-base` of each child is kept, so the child
 // still knows exactly which of its own commits to carry over after the rebuild, matching gk.
-#[allow(dead_code)]
 fn reparent_children(removed: &str) {
     let new_parent = branch_parent(removed);
     let default_name = resolve_default_branch("origin");
@@ -1518,7 +1479,6 @@ fn reparent_children(removed: &str) {
 // branch with no parent (based on the default) falls back to that default, exactly as gk does
 // (`commits-on-branch ... --base (parent_ref ... | default remote_default)`), so the range always
 // resolves and a non-stacked branch is only empty if it equals its default-branch tip.
-#[allow(dead_code)]
 fn branch_is_empty(branch: &str) -> bool {
     let base = parent_ref(branch).unwrap_or_else(|| remote_default_branch());
     git_out(&["log", "--oneline", &format!("{base}..{branch}")])
@@ -1532,7 +1492,6 @@ fn branch_is_empty(branch: &str) -> bool {
 // human-readable Err(msg) the caller reports per branch — matching gk's `try { ... } catch { ... }`,
 // which reports a failure, keeps going through the rest, and never raises until the whole list has
 // been attempted. The worktree set is passed in so the whole list hits git only once.
-#[allow(dead_code)]
 fn remove_branch(
     name: &str,
     worktrees: &Vec<Worktree>,
@@ -1598,7 +1557,6 @@ fn split_github_repo(url: &str) -> Option<String> {
 // How many levels deep a branch is stacked (0 for a branch based on the default branch), walking the
 // gk-parent chain up to 100 levels and bailing with a cycle error past the guard limit the same way
 // the script does.
-#[allow(dead_code)]
 fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
     let mut current = branch.to_string();
     let mut depth = 0;
@@ -1608,7 +1566,7 @@ fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
             Some(parent) => {
                 depth += 1;
                 if depth >= 100 {
-                    return Err(GitKeeperError::NotFound(format!(
+                    return Err(GitKeeperError::Cycle(format!(
                         "Branch ({}) has a cycle in its gk-parent chain. Fix it with `git config branch.<name>.gk-parent <parent>` or `git config --unset branch.<name>.gk-parent`.",
                         branch
                     )));
@@ -1773,7 +1731,6 @@ fn pick_branch_interactive(branches: &[Worktree]) -> Option<String> {
 // `| reverse | input list --multi` so the accepted shas come back oldest-first — the order cherry-pick
 // must apply them. Kept separate from the TUI loop so the mapping is unit-tested with a synthetic
 // candidate slice, the way `multi_select.rs` tests the pure matcher.
-#[allow(dead_code)]
 fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
     candidates
         .iter()
@@ -1791,7 +1748,6 @@ fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
 // `"No commits to select. They might already be on the branch '<branch>'."` and returns `None`, so the
 // body can bail; otherwise it maps the candidates into the picker, reverses to display oldest-first,
 // and returns the accepted shas in display (oldest-first) order. A cancel (Esc/ctrl-c) returns `None`.
-#[allow(dead_code)]
 fn select_commits(branch: &str, allow_missing: bool) -> Option<Vec<String>> {
     let candidates = if allow_missing {
         commits_missing_from_branch(branch)
@@ -1811,7 +1767,6 @@ fn select_commits(branch: &str, allow_missing: bool) -> Option<Vec<String>> {
 // highlighted row with Space, navigate with Up/Down) and the short-sha/subject label. Runs only when
 // there is a TTY; the empty-query case lists every candidate up front, mirroring the reference's
 // `input list --multi`.
-#[allow(dead_code)]
 fn pick_commits_interactive(candidates: &[Selected<String>]) -> Option<Vec<String>> {
     use multi_select::MultiSelect;
 
@@ -1871,7 +1826,6 @@ fn pick_commits_interactive(candidates: &[Selected<String>]) -> Option<Vec<Strin
 // Find the gk-managed worktree for `branch` inside a pre-fetched set (defaulting to a fresh
 // `worktree_list`, so several lookups still hit git only once). Returns the first match, or a
 // `GitKeeperError::NotFound` that points the user at `gk list` — the same help the reference gives.
-#[allow(dead_code)]
 fn get_worktree_for(
     branch: &str,
     worktrees: Option<&Vec<Worktree>>,
@@ -1889,7 +1843,6 @@ fn get_worktree_for(
 
 // The worktree for a branch: the thin `(get_worktree_for(branch)).worktree` the reference shells out
 // to with `git -C`.
-#[allow(dead_code)]
 fn worktree_for_branch_name(branch: &str) -> PathBuf {
     get_worktree_for(branch, None)
         .expect("worktree_for_branch_name: unmanaged branch has no worktree")
@@ -1900,10 +1853,8 @@ fn worktree_for_branch_name(branch: &str) -> PathBuf {
 // and the branch name gk assigns it (empty for a detached worktree, filled in from its path in
 // worktree_list).
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct Worktree {
     worktree: PathBuf,
-    commit: String,
     branch: String,
 }
 
@@ -1911,7 +1862,6 @@ struct Worktree {
 // kept as gh reports it (e.g. "OPEN"); callers lowercase it for display. Kept separate from gh so
 // the parser can be unit-tested with a hand-built JSON blob instead of a live `gh` call.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct PullRequest {
     head_ref_name: String,
     number: u64,
@@ -1928,7 +1878,6 @@ fn take_short_hash(full: &str) -> String {
 // `git worktree list --porcelain` into Worktrees. No git is run here so it can be unit-tested with a
 // hand-built string. A detached worktree (no `branch` line) has an empty branch, left to be filled
 // in — from its path within the data dir — by worktree_list.
-#[allow(dead_code)]
 fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
     input
         .split("\n\n")
@@ -1936,23 +1885,16 @@ fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
         .filter(|block| !block.is_empty())
         .filter_map(|block| {
             let mut worktree: Option<PathBuf> = None;
-            let mut commit = String::new();
             let mut branch = String::new();
             for line in block.lines() {
                 if let Some(rest) = line.strip_prefix("worktree ") {
                     worktree = Some(PathBuf::from(rest));
-                } else if let Some(rest) = line.strip_prefix("HEAD ") {
-                    commit = take_short_hash(rest);
                 } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
                     branch = rest.to_string();
                 }
             }
             let worktree = worktree?;
-            Some(Worktree {
-                worktree,
-                commit,
-                branch,
-            })
+            Some(Worktree { worktree, branch })
         })
         .collect()
 }
@@ -1960,7 +1902,6 @@ fn parse_worktree_porcelain(input: &str) -> Vec<Worktree> {
 // The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
 // whose path is inside data_dir (exactly how `gk` finds its own worktrees). A detached worktree's
 // branch is empty after parsing, so it is named after its path relative to data_dir.
-#[allow(dead_code)]
 fn pull_requests() -> Vec<PullRequest> {
     // One read-only `gh pr list`, reused for every branch's PR note in `status`. Any failure — gh
     // not installed, not authenticated, a non-zero exit, invalid JSON — degrades to "no PRs"
@@ -1985,7 +1926,6 @@ fn pull_requests() -> Vec<PullRequest> {
 // from its remote branch, and whether it has an outstanding PR. Mirrors the reference `branch_notes`
 // exactly — dirty first, then sync (pushed / ahead N, behind M / not pushed), then a PR note when
 // one exists — and returns them bracketed and joined with ", ". Pure helper, never a #[command].
-#[allow(dead_code)]
 fn branch_notes_for(worktree: &Worktree, prs: &[PullRequest]) -> String {
     let branch = worktree.branch.clone();
     let remote_ref = format!("refs/remotes/origin/{branch}");
@@ -2003,7 +1943,6 @@ fn branch_notes_for(worktree: &Worktree, prs: &[PullRequest]) -> String {
 // The pure parser behind pull_requests: turn gh's `--json` array of objects into PullRequests. This
 // is a deliberately lenient grab for three specific keys — no serde_json dependency, just enough to
 // read the object gh emits. Anything malformed falls through to an empty vector (no PRs).
-#[allow(dead_code)]
 fn parse_pull_requests(json: &str) -> Vec<PullRequest> {
     let mut prs = Vec::new();
     for obj in json.split('}') {
@@ -2025,7 +1964,6 @@ fn parse_pull_requests(json: &str) -> Vec<PullRequest> {
 
 // Extract the string value for a key from a single JSON object substring, e.g. headRefName. Returns
 // None if the key is absent or its value is not a quoted string.
-#[allow(dead_code)]
 fn get_json_string(obj: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let idx = obj.find(&pat)?;
@@ -2039,7 +1977,6 @@ fn get_json_string(obj: &str, key: &str) -> Option<String> {
 
 // Extract the numeric value for a key from a single JSON object substring. Returns None if the key is
 // absent or not a bare number.
-#[allow(dead_code)]
 fn get_json_number(obj: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{key}\"");
     let idx = obj.find(&pat)?;
@@ -2054,7 +1991,6 @@ fn get_json_number(obj: &str, key: &str) -> Option<u64> {
 // bracketed note the reference produces, e.g. `[pushed]`, `[not pushed]`,
 // `[dirty, ahead 2, behind 1]`, `[PR #12 open]`. A note is only shown when it has content, and the
 // parts are joined with ", " inside brackets.
-#[allow(dead_code)]
 fn format_branch_notes(dirty: bool, sync: SyncState, pr: Option<(u64, &str)>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if dirty {
@@ -2086,7 +2022,6 @@ enum SyncState {
 
 // The sync state of `branch` against `origin/<branch>`. `None` when the branch has never been
 // pushed (no remote branch yet), matching the reference's ["not pushed"] branch.
-#[allow(dead_code)]
 fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
     if git_out(&["rev-parse", "--verify", "--quiet", remote_ref]).is_some() {
         let counts = git_out(&[
@@ -2116,7 +2051,6 @@ fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
 // The gk-managed worktrees: run `git worktree list --porcelain`, parse it, and keep only the blocks
 // whose path is inside data_dir (exactly how `gk` finds its own worktrees). A detached worktree's
 // branch is empty after parsing, so it is named after its path relative to data_dir.
-#[allow(dead_code)]
 fn worktree_list() -> Vec<Worktree> {
     let data_dir = data_dir();
     let data_dir_path = Path::new(&data_dir);
@@ -2129,7 +2063,6 @@ fn worktree_list() -> Vec<Worktree> {
 // the worktree starts at the base rather than the tip of a stale local branch), while `gk-parent`
 // records the local base name; without `--from` it is created from the default branch and left
 // unstacked (`gk-parent` unset). `--force` first wipes any existing branch + worktree for the name.
-#[allow(dead_code)]
 fn create_branch(branch: &str, from: Option<&str>, force: bool) {
     if force {
         if worktree_list().iter().any(|it| it.branch == branch) {
@@ -2167,7 +2100,6 @@ fn create_branch(branch: &str, from: Option<&str>, force: bool) {
 // The pure filter+name step behind worktree_list: drop every block whose worktree path is not under
 // data_dir, then give each detached worktree its synthetic branch (its path relative to data_dir).
 // Kept separate from worktree_list so it can be unit-tested with a hand-built porcelain string.
-#[allow(dead_code)]
 fn filter_and_name(porcelain: &str, data_dir: &Path) -> Vec<Worktree> {
     parse_worktree_porcelain(porcelain)
         .into_iter()
@@ -2431,7 +2363,6 @@ HEAD fedcba0987654
         let parsed = parse_worktree_porcelain(porcelain);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].branch, "feature");
-        assert_eq!(parsed[0].commit, "abc1234");
         assert!(parsed[1].branch.is_empty());
     }
 
@@ -2495,17 +2426,14 @@ branch refs/heads/ignored
         let built = vec![
             Worktree {
                 worktree: PathBuf::from("/tmp/x/gitkeeper/feature"),
-                commit: "abc1234".to_string(),
                 branch: "feature".to_string(),
             },
             Worktree {
                 worktree: PathBuf::from("/tmp/x/gitkeeper/detached1"),
-                commit: "fedcba0".to_string(),
                 branch: "detached1".to_string(),
             },
         ];
         let found = get_worktree_for("feature", Some(&built)).unwrap();
-        assert_eq!(found.commit, "abc1234");
         assert!(matches!(
             get_worktree_for("ghost", Some(&built)),
             Err(GitKeeperError::NotFound(_))
@@ -2835,7 +2763,7 @@ branch refs/heads/ignored
         git_config(&git_dir, &["config", "branch.main.gk-parent", "feature"]);
         assert!(matches!(
             branch_depth("feature"),
-            Err(GitKeeperError::NotFound(_))
+            Err(GitKeeperError::Cycle(_))
         ));
         drop(restore);
     }

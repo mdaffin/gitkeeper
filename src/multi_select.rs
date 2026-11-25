@@ -342,7 +342,7 @@ mod tests {
                 value: "other",
             },
         ];
-        let mut picker = MultiSelect::new(&options);
+        let picker = MultiSelect::new(&options);
         let matched: Vec<usize> = picker.matches().iter().map(|(i, _)| *i).collect();
         assert_eq!(matched, vec![0, 1, 2]);
         assert_eq!(picker.active(), Some(0));
