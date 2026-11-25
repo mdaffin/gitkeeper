@@ -10,7 +10,7 @@
 use defcmd::command;
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -300,14 +300,17 @@ fn push(
     #[flag(-f)]
     force: bool,
 ) {
-    let branch = match prompt_branch(false) {
-        Ok(name) => name,
-        Err(err) => {
-            eprintln!("{err}");
-            return;
-        }
+    let branch = match branch {
+        Some(name) => name,
+        None => match prompt_branch(false) {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                return;
+            }
+        },
     };
-    get_worktree_for(&branch, None).expect("push: prompt_branch only returns a managed branch");
+    get_worktree_for(&branch, None).expect("push: a branch is required to push");
     push_branch(&branch, force);
 }
 
@@ -354,14 +357,17 @@ fn pr(
     #[flag]
     no_web: bool,
 ) {
-    let branch = match prompt_branch(false) {
-        Ok(name) => name,
-        Err(err) => {
-            eprintln!("{err}");
-            return;
-        }
+    let branch = match branch {
+        Some(name) => name,
+        None => match prompt_branch(false) {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                return;
+            }
+        },
     };
-    get_worktree_for(&branch, None).expect("pr: prompt_branch only returns a managed branch");
+    get_worktree_for(&branch, None).expect("pr: a branch is required to push and create a PR");
     push_branch(&branch, force);
     create_pr(&branch, base.as_deref(), draft, no_web);
 }
@@ -826,7 +832,7 @@ fn rebase(
     // defaults to the remote's default branch, bare, so the pull lands on the *local* default.
     let branch = branch.unwrap_or_else(|| resolve_default_branch("origin"));
     let mode = if interactive { "interactive" } else { "true" };
-    let mut args: Vec<String> = vec![
+    let args: Vec<String> = vec![
         "pull".to_string(),
         format!("--rebase={mode}"),
         "--autostash".to_string(),
@@ -898,7 +904,7 @@ fn git_out_in_piped(dir: &Path, args: &[&str], input: &str) -> Option<String> {
         .spawn()
         .ok()?;
     {
-        let mut child_stdin = child.stdin.as_mut().unwrap();
+        let child_stdin = child.stdin.as_mut().unwrap();
         if child_stdin.write_all(input.as_bytes()).is_err() {
             return None;
         }
@@ -1329,8 +1335,25 @@ fn git_config_get(key: &str) -> Option<String> {
 // (returns whatever that call would print, no git run here).
 #[allow(dead_code)]
 fn resolve_default_branch(remote: &str) -> String {
+    // The bare tracking name of the remote's default branch — e.g. `main`, not `origin/main` — the
+    // exact output of gk's `main default-branch`
+    // (`git symbolic-ref refs/remotes/remote/HEAD` with the `refs/remotes/remote/` prefix stripped,
+    // no `--short`). This is a display/label value: the `status` header, the `default-branch`
+    // command output, `update`'s `upstream` name (re-prefixed to `remote/{upstream}` = `origin/main`
+    // before its range is built — so keeping it bare here is what stops that path
+    // double-prefixing to `origin/origin/main`), and `rebase`'s default pull ref. A stack-based
+    // range, a `git cherry`/`git log` base, or a `git worktree add` base needs the `origin/main`
+    // shape instead; those callers use `remote_default_branch`, not this.
     let head_ref = format!("refs/remotes/{remote}/HEAD");
-    git_out(&["symbolic-ref", &head_ref, "--short"]).unwrap_or_else(|| format!("{remote}/{remote}"))
+    match git_out(&["symbolic-ref", &head_ref]) {
+        Some(full) => {
+            let prefix = format!("refs/remotes/{remote}/");
+            full.trim_start_matches(&prefix)
+                .trim()
+                .to_string()
+        }
+        None => format!("{remote}/{remote}"),
+    }
 }
 
 // The branch a stacked branch was created from, or `None` if it is based on the default branch.
@@ -1402,7 +1425,7 @@ fn is_branch_merged(branch: &str) -> bool {
     // reaches the gh lookup below for the squash-merge case. `remote_default_branch` resolves to
     // `origin/main` (or a local parent when present) exactly as the reference does, so the range is
     // always well-formed.
-    if git_out(&["cherry", &resolve_default_branch("origin"), branch])
+    if git_out(&["cherry", &remote_default_branch(), branch])
         .map(|out| out.lines().all(|line| !line.starts_with('+')))
         .unwrap_or(false)
     {
@@ -1497,7 +1520,7 @@ fn reparent_children(removed: &str) {
 // resolves and a non-stacked branch is only empty if it equals its default-branch tip.
 #[allow(dead_code)]
 fn branch_is_empty(branch: &str) -> bool {
-    let base = parent_ref(branch).unwrap_or_else(|| resolve_default_branch("origin"));
+    let base = parent_ref(branch).unwrap_or_else(|| remote_default_branch());
     git_out(&["log", "--oneline", &format!("{base}..{branch}")])
         .map(|out| out.is_empty())
         .unwrap_or(false)
@@ -1671,7 +1694,7 @@ fn pick_branch_interactive(branches: &[Worktree]) -> Option<String> {
 
     // Set up the alternate screen and a crossterm-backed terminal for the loop below.
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))
-        .and_then(|mut t| {
+        .and_then(|t| {
             execute!(io::stderr(), EnterAlternateScreen)?;
             Ok(t)
         })
@@ -1793,7 +1816,7 @@ fn pick_commits_interactive(candidates: &[Selected<String>]) -> Option<Vec<Strin
     use multi_select::MultiSelect;
 
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))
-        .and_then(|mut t| {
+        .and_then(|t| {
             execute!(io::stderr(), EnterAlternateScreen)?;
             Ok(t)
         })
@@ -2121,7 +2144,7 @@ fn create_branch(branch: &str, from: Option<&str>, force: bool) {
     }
     let base_branch = match from {
         Some(base) => format!("origin/{base}"),
-        None => resolve_default_branch("origin"),
+        None => remote_default_branch(),
     };
     git_out(&[
         "worktree",
@@ -2494,14 +2517,15 @@ branch refs/heads/ignored
 
     #[test]
     fn resolve_default_branch_reads_symbolic_ref() {
-        // The real repo's remote HEAD is set, so this reads it back — no assertion on the value,
-        // just that it does not panic and returns the `remote/branch` shape (origin/main).
+        // The real repo's remote HEAD is set, so this reads it back. `resolve_default_branch`
+        // returns the *bare* name (`main`), not the `origin/main` ref — that is its contract, and it
+        // is what keeps `update`'s range from double-prefixing to `origin/origin/main`.
         let _guard = CWD_LOCK.lock().unwrap();
         let restore = CwdGuard(std::env::current_dir().unwrap());
         let branch = resolve_default_branch("origin");
         assert!(
-            branch.starts_with("origin/"),
-            "expected origin/<something>, got {branch}"
+            !branch.contains('/') && !branch.starts_with("origin/"),
+            "expected bare branch name, got {branch}"
         );
         drop(restore);
     }
