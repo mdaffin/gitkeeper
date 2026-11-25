@@ -1139,29 +1139,6 @@ fn repick_branch(
     Ok(())
 }
 
-/// Where gk keeps its worktrees: `<git-common-dir>/gitkeeper`. Uses the common git dir so it is the
-/// same path from inside any worktree, and it must be exact — `worktree_list` filters on it to find
-/// its own worktrees.
-fn data_dir() -> String {
-    let git_common_dir = git_out(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .expect("data_dir: not inside a git repository");
-    PathBuf::from(git_common_dir)
-        .join("gitkeeper")
-        .to_string_lossy()
-        .into_owned()
-}
-
-// Where the worktree for `branch` lives: `<data_dir>/<branch>`, exactly how gk lays its branches out.
-fn branch_worktree_dir(branch: &str) -> PathBuf {
-    PathBuf::from(data_dir()).join(branch)
-}
-
-fn git_config_get(key: &str) -> Option<String> {
-    // A git config --get for an unset key fails, so keep it non-panicking: None on failure, Some of
-    // the trimmed stdout otherwise. That is the resilient read the invariants insist on.
-    git_out(&["config", "--get", key]).map(|v| v.trim().to_string())
-}
-
 // The pure helper behind default_branch: resolve `refs/remotes/<remote>/HEAD` to its branch name,
 // e.g. `origin/main` — exactly `git symbolic-ref "refs/remotes/<remote>/HEAD" --short`. Kept separate
 // from the #[command] wrapper so it can be unit-tested against a hand-built symbolic-ref value
@@ -1985,24 +1962,7 @@ fn filter_and_name(porcelain: &str, data_dir: &Path) -> Vec<Worktree> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
-
-    // The read primitives in this file shell out with `Command::new("git")` and no `current_dir`, so
-    // they read whichever repo the process working directory is in. The stacked-branch test has to
-    // `set_current_dir` into its temp repo to read its config — and that is process-wide, so every
-    // test that depends on a stable working directory has to run while holding this lock.
-    static CWD_LOCK: Mutex<()> = Mutex::new(());
-
-    // RAII guard that restores the working directory on drop — including after a panic — so a test
-    // that changes CWD via `set_current_dir` cannot leave the process (and therefore a sibling test)
-    // in a broken directory. Drop it (or let it fall out of scope) to restore the original CWD.
-    struct CwdGuard(PathBuf);
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
 
     // Unique per-test counter, so each temp repo gets its own directory and parallel tests never
     // collide on the same `.git` (the shared-dir-by-pid scheme made one test's `git init` failure
@@ -2254,19 +2214,6 @@ branch refs/heads/ignored
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].branch, "feature");
         assert_eq!(result[1].branch, "detached1");
-    }
-
-    // branch_worktree_dir just joins data_dir with the branch name, so it reads the real repo's
-    // data_dir through the shell-out — run it under the cwd lock.
-    #[test]
-    fn branch_worktree_dir_is_data_dir_joined_with_branch() {
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
-        assert_eq!(
-            branch_worktree_dir("feature"),
-            PathBuf::from(data_dir()).join("feature")
-        );
-        drop(restore);
     }
 
     // get_worktree_for finds a managed branch and errors on one outside the set (defaulting to a
