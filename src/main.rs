@@ -23,6 +23,11 @@ use ratatui::backend::CrosstermBackend;
 mod git;
 pub use git::*;
 
+mod github;
+// The re-export carries no names while the module holds no items; drop this once it does.
+#[allow(unused_imports)]
+pub use github::*;
+
 mod multi_select;
 use multi_select::Selected;
 
