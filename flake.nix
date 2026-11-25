@@ -50,6 +50,7 @@
               pkg-config
               git
               gh
+              cargo-audit
               cargo-deny
               cargo-edit
               cargo-watch
