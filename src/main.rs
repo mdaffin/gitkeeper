@@ -479,6 +479,30 @@ fn remove(
     Ok(())
 }
 
+// Every branch stacked on `branch`, directly or through other branches, nearest first — the
+// reference `branch_descendants` walks the `gk-parent` edges (via [`parent_entries`]) breadth-first.
+// Shared by `reparent`: the rebuild list (parents before children, which `update` also sorts) and the
+// highest-fidelity part of the cycle guard.
+#[allow(dead_code)]
+fn branch_descendants(branch: &str) -> Vec<String> {
+    let entries = parent_entries();
+    let mut found: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = vec![branch.to_string()];
+    while !queue.is_empty() {
+        let current = queue.remove(0);
+        // Children of `current`: branches whose gk-parent points at it, minus ones already found.
+        let children: Vec<String> = entries
+            .iter()
+            .filter(|(_, parent)| parent.as_str() == current.as_str())
+            .map(|(name, _)| name.clone())
+            .filter(|name| !found.contains(name))
+            .collect();
+        found.extend(children.iter().cloned());
+        queue.extend(children);
+    }
+    found
+}
+
 /// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
 #[command]
 fn reparent(
@@ -498,7 +522,65 @@ fn reparent(
     #[flag(-f)]
     force: bool,
 ) {
-    unimplemented!()
+    // The branch to reparent — prompted for (or typed) if none given, mirroring the reference.
+    let branch = match branch {
+        Some(name) => name,
+        None => match prompt_branch(false) {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                return;
+            }
+        },
+    };
+    // It must be a managed branch; the reference errors on anything not in a worktree.
+    get_worktree_for(&branch, None)
+        .expect("reparent: a reparentable branch must be a managed branch");
+
+    // The cycle guard — the highest-fidelity part. An `--onto` that is this branch itself, or any
+    // branch stacked below it, would make the branch its own descendant. Walk the `gk-parent` edges
+    // down via `branch_descendants` and reject any hit, before any config write. If the existing
+    // `gk-parent` chain already contains a cycle, `branch_depth` would have errored on use; the guard
+    // here only needs the descendants test.
+    if let Some(onto) = onto.as_deref() {
+        get_worktree_for(onto, None).expect("reparent: --onto must be a managed branch");
+        if onto == branch || branch_descendants(&branch).iter().any(|d| d == onto) {
+            eprintln!("Cannot base {branch} on {onto} as {onto} is stacked on {branch}");
+            return;
+        }
+    }
+
+    // Pin `gk-parent-base` to the *current* base before the parent changes, so a rebuild carries over
+    // only the branch's own commits — the "only owned commits carry over" invariant. gk writes it the
+    // first time it is unset, to the merge-base of the branch against its current base
+    // (`parent_ref | default remote_default_branch`).
+    if branch_parent_base(&branch).is_none() {
+        let current_base = parent_ref(&branch).unwrap_or_else(remote_default_branch);
+        let merge_base = git_out(&["merge-base", &branch, &current_base]).unwrap_or_default();
+        let key = format!("branch.{branch}.gk-parent-base");
+        git_out(&["config", &key, &merge_base]);
+    }
+
+    // Set the new parent, or unset it entirely when no `--onto` was given (base on the default
+    // branch), mirroring the reference.
+    let parent_key = format!("branch.{branch}.gk-parent");
+    if let Some(onto) = onto.as_deref() {
+        git_out(&["config", &parent_key, onto]);
+    } else {
+        git_out(&["config", "--unset-all", &parent_key]);
+    }
+    let base_display = onto.clone().unwrap_or_else(remote_default_branch);
+    println!("{branch} is now based on {base_display}");
+
+    // Rebuild the branch and every branch stacked on it (unless --no-update), reusing `update` —
+    // the single fetch/prune/reorder/rebuild/push path. No reimplementation.
+    if !no_update {
+        let mut selected: Vec<String> = vec![branch.clone()];
+        selected.extend(branch_descendants(&branch));
+        if let Err(err) = update(selected, "origin".to_string(), false, force, push, false) {
+            eprintln!("{err}");
+        }
+    }
 }
 
 /// List gk managed branches
@@ -2731,6 +2813,74 @@ branch refs/heads/ignored
             branch_depth("feature"),
             Err(GitKeeperError::NotFound(_))
         ));
+        drop(restore);
+    }
+
+    // branch_descendants walks the gk-parent edges breadth-first, nearest first, returning every
+    // branch stacked (directly or transitively) on the given branch, and never repeats a branch
+    // (the `found` filter — a diamond in the stack is reported once). This is the input to `reparent`
+    // both for its rebuild list and its cycle guard, so the shape is exercised directly here.
+    #[test]
+    fn branch_descendants_walks_the_stacked_graph() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        // main <- feature <- feature2, and feature <- feature2b (a sibling child of feature).
+        git_config(&git_dir, &["config", "branch.feature.gk-parent", "main"]);
+        git_config(
+            &git_dir,
+            &["config", "branch.feature2.gk-parent", "feature"],
+        );
+        git_config(
+            &git_dir,
+            &["config", "branch.feature2b.gk-parent", "feature"],
+        );
+        // A leaf branch (feature2b) has no descendants.
+        assert!(branch_descendants("feature2b").is_empty());
+        // feature: direct children feature2 and feature2b, nearest first (their order between each
+        // other is the config iteration order; both are present, no repeats).
+        let kids = branch_descendants("feature");
+        assert_eq!(kids.len(), 2);
+        assert!(kids.contains(&"feature2".to_string()));
+        assert!(kids.contains(&"feature2b".to_string()));
+        // main: every branch below it, nearest first (feature, then feature2/feature2b via it).
+        let main_kids = branch_descendants("main");
+        assert_eq!(main_kids.len(), 3);
+        assert!(main_kids.contains(&"feature".to_string()));
+        assert!(main_kids.contains(&"feature2".to_string()));
+        assert!(main_kids.contains(&"feature2b".to_string()));
+        drop(restore);
+    }
+
+    // branch_descendants stays finite even when the gk-parent chain contains a cycle (e.g. feature
+    // points at feature2 and feature2 points back at feature). The `found` filter on the BFS queue
+    // stops the walk from revisiting a branch and looping forever — exactly what keeps the cycle guard
+    // in `reparent` from hanging on a broken chain. The traversal visits each branch once and returns.
+    #[test]
+    fn branch_descendants_terminates_on_a_gk_parent_cycle() {
+        let git_dir = temp_repo();
+        let wt = git_dir.parent().unwrap().to_path_buf();
+        let _guard = CWD_LOCK.lock().unwrap();
+        let restore = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&wt).unwrap();
+        git_config(
+            &git_dir,
+            &["config", "branch.feature.gk-parent", "feature2"],
+        );
+        git_config(
+            &git_dir,
+            &["config", "branch.feature2.gk-parent", "feature"],
+        );
+        let kids = branch_descendants("feature");
+        // On a 2-node cycle feature -> feature2 -> feature, the BFS visits feature2 (child of
+        // feature) then feature (child of feature2); the `found` filter stops the walk there, so the
+        // result is finite and the traversal terminates. The exact set matches the reference Nushell
+        // (which dedupes on `found` too) — both branches are "descendants" of each other here.
+        assert_eq!(kids.len(), 2);
+        assert!(kids.contains(&"feature2".to_string()));
+        assert!(kids.contains(&"feature".to_string()));
         drop(restore);
     }
 
