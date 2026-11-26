@@ -23,8 +23,9 @@ use crate::git::{CommitRef, Worktree, git_cherry, git_out};
 /// default branch already present on the branch, so the `-` sha is an "applied" set, and the
 /// candidate set is the default-branch commits whose short sha is a prefix of none of the applied
 /// full shas. When `<branch>` does not exist yet (about to be created) nothing is applied and every
-/// default-branch commit is a candidate. `main_default_branch()` (bare) and `remote_default_branch()`
-/// (`origin/main`) both feed the single `git cherry` range, or it would be malformed.
+/// default-branch commit is a candidate. Both the cherry comparison range and the candidate range
+/// are `origin/HEAD` (the remote's default branch), so the candidate set is every default-branch
+/// commit not already on `<branch>`; if it would be malformed for another reason, empty.
 pub fn commits_missing_from_branch(branch: &str) -> Vec<CommitRef> {
     let exists = git_out(&[
         "rev-parse",
@@ -35,30 +36,24 @@ pub fn commits_missing_from_branch(branch: &str) -> Vec<CommitRef> {
     .is_some();
 
     let applied: Vec<String> = if exists {
-        git_cherry(
-            branch,
-            &[
-                &crate::main_default_branch(),
-                &crate::remote_default_branch(),
-            ],
-        )
-        .map(|cherry| {
-            cherry
-                .lines()
-                .filter(|line| line.starts_with('-'))
-                .filter_map(|line| {
-                    // Reference strips `substring 2..` (the "- " marker), leaving the full sha
-                    // (then subject). Take the sha token; the prefix match below is equivalent.
-                    line[2..].split_whitespace().next().map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        git_cherry(branch, &["origin/HEAD"])
+            .map(|cherry| {
+                cherry
+                    .lines()
+                    .filter(|line| line.starts_with('-'))
+                    .filter_map(|line| {
+                        // Reference strips `substring 2..` (the "- " marker), leaving the full sha
+                        // (then subject). Take the sha token; the prefix match below is equivalent.
+                        line[2..].split_whitespace().next().map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    crate::commits_on_branch(&crate::main_default_branch(), None)
+    crate::commits_on_branch("origin/HEAD", None)
         .into_iter()
         .filter(|row| !applied.iter().any(|sha| sha.starts_with(&row.short_sha)))
         .collect()
@@ -189,7 +184,7 @@ pub fn pick_branch_interactive(branches: &[Worktree]) -> Option<String> {
 
 /// The interactive commit list behind `cherry-pick`. Build the candidate set exactly as the reference:
 /// when `allow_missing` (`--create-branch` / `--stacked-prs`) it is `commits_missing_from_branch(branch)`,
-/// otherwise `commits_on_branch(main_default_branch)`. An empty candidate set prints the reference's
+/// otherwise `commits_on_branch(origin/HEAD)`. An empty candidate set prints the reference's
 /// `"No commits to select. They might already be on the branch '<branch>'."` and returns `None`, so the
 /// body can bail; otherwise it maps the candidates into the picker, reverses to display oldest-first,
 /// and returns the accepted shas in display (oldest-first) order. A cancel (Esc/ctrl-c) returns `None`.
@@ -197,7 +192,7 @@ pub fn select_commits(branch: &str, allow_missing: bool) -> Option<Vec<String>> 
     let candidates = if allow_missing {
         commits_missing_from_branch(branch)
     } else {
-        crate::commits_on_branch(&crate::main_default_branch(), None)
+        crate::commits_on_branch("origin/HEAD", None)
     };
     if candidates.is_empty() {
         println!("No commits to select. They might already be on the branch '{branch}'.");

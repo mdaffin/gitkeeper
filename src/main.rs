@@ -81,11 +81,11 @@ fn default_branch(
 }
 
 // Cherry-pick the commits onto the branch, then optionally push it and open a PR against the base.
-// Mirrors the reference `deliver_commits`: look up the branch worktree, run `git cherry-pick <commit>`
+// Mirrors the reference `cherry_pick_commits`: look up the branch worktree, run `git cherry-pick <commit>`
 // inside it via the cwd-aware `git_out_in` (the reference's `git -C $worktree cherry-pick $commit`),
 // catching a failure with the helpful resolve-and-continue message, then `push_branch` (when
 // `push || pr`) and `create_pr` (when `pr`) with `base` defaulting to the remote default branch.
-fn deliver_commits(
+fn cherry_pick_commits(
     branch: &str,
     commits: &[String],
     base: Option<&str>,
@@ -175,7 +175,7 @@ fn cherry_pick(
     if create_branch {
         crate::create_branch(&branch, stack.as_deref(), force);
     }
-    deliver_commits(
+    cherry_pick_commits(
         &branch,
         &commits,
         stack.as_deref(),
@@ -194,7 +194,7 @@ fn cherry_pick(
 // defaulting to the remote default branch when `--stack` is unset) and deliver one cherry-pick + push + PR against that parent.
 // The reference pushes each PR before the next branch is created, so `parent` advances to the just
 // created name — every PR is based on the branch it stacks on. Reuses `create_branch` (03/04) and
-// `deliver_commits` (this step) only.
+// `cherry_pick_commits` (this step) only.
 fn cherry_pick_stacked(
     branch: &str,
     commits: &[String],
@@ -231,12 +231,16 @@ fn cherry_pick_stacked(
         }
     }
 
+    // `--stack` is unset: base on the remote's default branch. This is passed to `create_branch`,
+    // which prepends `origin/` to the `from` name (stacks.rs:211), so it must be the bare name
+    // (`main`), not the ref (`origin/main`) — passing the ref would produce the invalid
+    // `origin/origin/main`, which is the bug this replaces with `resolve_default_branch`.
     let mut parent = stack
         .map(|s| s.to_string())
-        .unwrap_or_else(remote_default_branch);
+        .unwrap_or_else(|| resolve_default_branch("origin"));
     for (commit, name) in commits.iter().zip(names.iter()) {
         crate::create_branch(name, Some(parent.as_str()), force);
-        deliver_commits(
+        cherry_pick_commits(
             name,
             std::slice::from_ref(commit),
             Some(parent.as_str()),
@@ -436,9 +440,13 @@ fn reparent(
     // Pin `gk-parent-base` to the *current* base before the parent changes, so a rebuild carries over
     // only the branch's own commits — the "only owned commits carry over" invariant. gk writes it the
     // first time it is unset, to the merge-base of the branch against its current base
-    // (`parent_ref | default remote_default_branch`).
+    // (`parent_ref | default origin/HEAD`).
     if branch_parent_base(&branch).is_none() {
-        let current_base = parent_ref(&branch).unwrap_or_else(remote_default_branch);
+        // Pin `gk-parent-base` to the *current* base before the parent changes, so a rebuild carries over
+        // only the branch's own commits — the "only owned commits carry over" invariant. gk writes it the
+        // first time it is unset, to the merge-base of the branch against its current base
+        // (`parent_ref | default origin/HEAD`).
+        let current_base = parent_ref(&branch).unwrap_or_else(|| "origin/HEAD".to_string());
         let merge_base = git_out(&["merge-base", &branch, &current_base]).unwrap_or_default();
         let key = format!("branch.{branch}.gk-parent-base");
         git_out(&["config", &key, &merge_base]);
@@ -452,7 +460,7 @@ fn reparent(
     } else {
         git_out(&["config", "--unset-all", &parent_key]);
     }
-    let base_display = onto.clone().unwrap_or_else(remote_default_branch);
+    let base_display = onto.clone().unwrap_or_else(|| "origin/HEAD".to_string());
     println!("{branch} is now based on {base_display}");
 
     // Rebuild the branch and every branch stacked on it (unless --no-update), reusing `update` —
@@ -738,38 +746,18 @@ fn run_in(branch: String, #[rest] args: Vec<String>) {
         .expect("git is available");
 }
 
-// The bare name of the repo's default branch (e.g. `main`), the *local* counterpart of
-// `remote_default_branch`. Derived from `refs/remotes/origin/HEAD` so the two always agree; this is
-// the bare `main` the reference's `git cherry <branch> <main-default> <remote-default>` passes as its
-// second argument, and it is the range source (`commits_on_branch(main_default_branch())`) for the
-// interactive candidate set.
-fn main_default_branch() -> String {
-    let head = git_out(&["symbolic-ref", "refs/remotes/origin/HEAD"])
-        .expect("main_default_branch: not inside a repository with an origin remote");
-    head.trim_start_matches("refs/remotes/origin/").to_string()
-}
-
-// The remote's default branch *as a ref*, e.g. `origin/main` — exactly
-// `git symbolic-ref refs/remotes/origin/HEAD --short`. Distinct from `resolve_default_branch`, which
-// takes the remote name and falls back to `remote/remote`: the interactive-selection path feeds this
-// bare `origin/main` shape into `git cherry <branch> <main-default> <remote-default>`, so it is its
-// own helper (the only 05 addition touching the remote-default shape).
-fn remote_default_branch() -> String {
-    git_out(&["symbolic-ref", "refs/remotes/origin/HEAD", "--short"])
-        .expect("remote_default_branch: not inside a repository with an origin remote")
-}
-
 // Commits on the local `<branch>` relative to a base: the short sha + subject shown in the picker
 // and consumed by `remove --empty`. Runs `git log --pretty=<sha>»¦«<subject> <base>..<branch>` and
-// splits each line on the frozen separator. `base` defaults to the remote default branch when
-// `None`, exactly the script's `$base | default (remote_default_branch)`. Newest-first by default
-// (git log's natural order); callers that want oldest-first call `commits_in_range` or reverse.
-// The pure split is kept separate so it is unit-tested with a hand-built blob, and `git_out` is
-// reused so missing-repo handling stays uniform.
+// splits each line on the frozen separator. `base` defaults to `origin/HEAD` when `None` — a bare
+// ref that resolves to the remote's default branch, exactly the script's `$base | default` — so
+// callers never have to resolve a branch name at all. Newest-first by default (git log's natural
+// order); callers that want oldest-first call `commits_in_range` or reverse. The pure split is kept
+// separate so it is unit-tested with a hand-built blob, and `git_out` is reused so missing-repo
+// handling stays uniform.
 fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<CommitRef> {
     let range = match base {
         Some(base) => format!("{base}..{branch}"),
-        None => format!("{}..{}", remote_default_branch(), branch),
+        None => format!("origin/HEAD..{branch}"),
     };
     let raw = git_out(&["log", "--pretty=%h", SEPARATOR, "%s", &range]).unwrap_or_default();
     parse_commits_on_branch(&raw)

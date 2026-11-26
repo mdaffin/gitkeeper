@@ -182,8 +182,8 @@ pub fn split_github_repo(url: &str) -> Option<String> {
     Some(repo.to_string())
 }
 
-/// Whether `branch` is merged into `remote_default_branch`. The reference (gk) answers this two ways:
-/// first `git cherry (remote_default_branch) <branch>` — if there are no commits of the branch that
+/// Whether `branch` is merged. The reference (gk) answers this two ways:
+/// first `git cherry origin/HEAD <branch>` — if there are no commits of the branch that
 /// are not already on the default, it is merged and the question is settled locally; only when such
 /// commits *do* exist does it fall back to a merged-PR lookup (to catch squash merges, which leave no
 /// equivalent commit). The port mirrors that order: the `git cherry` fast-path is the common case and
@@ -215,10 +215,9 @@ pub fn is_branch_merged(branch: &str) -> bool {
     // The fast path mirrors gk's `git cherry ...`: a branch whose commits all sit on the default owns
     // no commits of its own, so it is merged with no remote lookup at all. This is what lets `remove
     // -e` drop genuinely empty branches on a bare worker with no token; a non-empty fast-path only
-    // reaches the gh lookup below for the squash-merge case. `remote_default_branch` resolves to
-    // `origin/main` (or a local parent when present) exactly as the reference does, so the range is
-    // always well-formed.
-    if git_out(&["cherry", &crate::remote_default_branch(), branch])
+    // reaches the gh lookup below for the squash-merge case. `origin/HEAD` resolves to the remote's
+    // default branch, so the range is always well-formed.
+    if git_out(&["cherry", "origin/HEAD", branch])
         .map(|out| out.lines().all(|line| !line.starts_with('+')))
         .unwrap_or(false)
     {

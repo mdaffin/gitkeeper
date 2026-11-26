@@ -40,7 +40,7 @@ pub fn resolve_default_branch(remote: &str) -> String {
     // header, the `default-branch` command output, `update`'s `upstream` name (re-prefixed to
     // `remote/{upstream}` = `origin/main` before its range is built), and `rebase`'s default pull
     // ref. A stack-based range, a `git cherry`/`git log` base, or a `git worktree add` base needs the
-    // `origin/main` shape instead; those callers use `remote_default_branch`, not this.
+    // `origin/main` shape instead; those callers use `origin/HEAD`, not this.
     // The empty-string fallback only fires when no remote HEAD is configured; anything else would
     // re-prefix to a bogus `origin/origin` ref, so it fails loudly instead of masking the misconfig.
     let head_ref = format!("refs/remotes/{remote}/HEAD");
@@ -182,10 +182,10 @@ pub fn reparent_children(removed: &str) {
 /// "empty" when it owns no commits of its own, i.e. none that are not already in the ref it was
 /// stacked on. `parent_ref` resolves to the local parent when it exists, else `origin/<parent>`; a
 /// branch with no parent (based on the default) falls back to that default, exactly as gk does
-/// (`commits-on-branch ... --base (parent_ref ... | default remote_default)`), so the range always
+/// `commits-on-branch ... --base (parent_ref ... | default origin/HEAD)`) — so the range always
 /// resolves and a non-stacked branch is only empty if it equals its default-branch tip.
 pub fn branch_is_empty(branch: &str) -> bool {
-    let base = parent_ref(branch).unwrap_or_else(|| crate::remote_default_branch());
+    let base = parent_ref(branch).unwrap_or_else(|| "origin/HEAD".to_string());
     git_out(&["log", "--oneline", &format!("{base}..{branch}")])
         .map(|out| out.is_empty())
         .unwrap_or(false)
@@ -210,7 +210,7 @@ pub fn create_branch(branch: &str, from: Option<&str>, force: bool) {
     }
     let base_branch = match from {
         Some(base) => format!("origin/{base}"),
-        None => crate::remote_default_branch(),
+        None => "origin/HEAD".to_string(),
     };
     git_out(&[
         "worktree",
