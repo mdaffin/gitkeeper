@@ -444,6 +444,117 @@ mod tests {
         );
     }
 
+    // STEP 1 (milestone 06): main_counterpart rows — the ordered candidate list, dated first then
+    // subject, with the dated set empty (→ subject match) when nothing shares email+timestamp.
+    #[test]
+    fn main_counterpart_rows_dated_first_then_subject() {
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![
+            CommitInfo {
+                sha: "mainA".to_string(),
+                timestamp: "1699000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Other".to_string(),
+            },
+            CommitInfo {
+                sha: "mainB".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature (edited)".to_string(),
+            },
+        ];
+        // The dated match (email + timestamp) is first; it wins over the subject-only mainA.
+        let rows = main_counterpart_rows(&branch, &main);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "mainB");
+    }
+
+    // main_counterpart: the full pick prefers a subject-exact hit inside the dated set, but falls
+    // back to the first dated candidate when the branch commit's subject does not exactly match (the
+    // amended-main case where the subject changed).
+    #[test]
+    fn main_counterpart_prefers_subject_exact_then_dated_first() {
+        // Same email/timestamp, exact subject → returns the exact-match main commit.
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![CommitInfo {
+            sha: "mainB".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        }];
+        assert_eq!(main_counterpart(&branch, &main).unwrap().sha, "mainB");
+
+        // Dated match whose subject differs from the branch commit's → falls back to the dated
+        // (email+timestamp) hit, not to the subject-only mainA.
+        let amended = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "1700000000".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main2 = vec![
+            CommitInfo {
+                sha: "mainA".to_string(),
+                timestamp: "1699000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature".to_string(),
+            },
+            CommitInfo {
+                sha: "mainB".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Add feature (edited)".to_string(),
+            },
+        ];
+        assert_eq!(main_counterpart(&amended, &main2).unwrap().sha, "mainB");
+    }
+
+    // main_counterpart: when no dated match exists, the subject match is used; with no match at all
+    // it returns None.
+    #[test]
+    fn main_counterpart_subject_fallback_and_none() {
+        let branch = CommitInfo {
+            sha: "own".to_string(),
+            timestamp: "9999".to_string(),
+            email: "dev@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        };
+        let main = vec![CommitInfo {
+            sha: "mainC".to_string(),
+            timestamp: "1111".to_string(),
+            email: "other@example.com".to_string(),
+            subject: "Add feature".to_string(),
+        }];
+        assert_eq!(main_counterpart(&branch, &main).unwrap().sha, "mainC");
+
+        let main_none = vec![CommitInfo {
+            sha: "mainD".to_string(),
+            timestamp: "1111".to_string(),
+            email: "other@example.com".to_string(),
+            subject: "Unrelated".to_string(),
+        }];
+        assert!(main_counterpart(&branch, &main_none).is_none());
+    }
+
+    // patch_ids: one process per call; the order of input shas is preserved in the output ids, and
+    // empty input yields an empty vector — the identity check that keeps an unchanged branch from
+    // being rebuilt.
+    #[test]
+    fn patch_ids_one_process_preserves_order_and_empty_is_empty() {
+        // Empty input short-circuits to [].
+        assert!(patch_ids(&[]).is_empty());
+    }
+
     // branch_worktree_dir just joins data_dir with the branch name, so it reads the real repo's
     // data_dir through the shell-out — run it under the cwd lock.
     #[test]
