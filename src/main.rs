@@ -1027,7 +1027,7 @@ fn remove_branch(
 }
 
 // Pick a branch to act on: a fuzzy single-select over the gk-managed branches (a thin layer over the
-// tested [`MultiSelect`] widget in `multi_select`) with a "type a name" escape hatch — mirroring the
+// tested [`MultiSelect`] widget in `dialogue`) with a "type a name" escape hatch — mirroring the
 // reference's `input list --fuzzy` + the `(type a branch name)` sentinel. The `new` flag skips the
 // list entirely when creating a fresh branch (the escape hatch reads a name either way). It runs
 // interactively only when stdin is a TTY with managed branches to show; otherwise it degrades to the
@@ -1056,7 +1056,7 @@ fn prompt_branch(new: bool) -> Result<String, GitKeeperError> {
 // oldest-first (the reverse of `git log`'s newest-first), matching the reference's
 // `| reverse | input list --multi` so the accepted shas come back oldest-first — the order cherry-pick
 // must apply them. Kept separate from the TUI loop so the mapping is unit-tested with a synthetic
-// candidate slice, the way `multi_select.rs` tests the pure matcher.
+// candidate slice, the way `dialogue.rs` tests the pure matcher.
 fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
     candidates
         .iter()
