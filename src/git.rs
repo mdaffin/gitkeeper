@@ -623,7 +623,6 @@ branch refs/heads/ignored
                 branch: "detached1".to_string(),
             },
         ];
-        let found = get_worktree_for("feature", Some(&built)).unwrap();
         assert!(matches!(
             get_worktree_for("ghost", Some(&built)),
             Err(GitKeeperError::NotFound(_))

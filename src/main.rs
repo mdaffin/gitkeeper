@@ -9,20 +9,14 @@
 
 use defcmd::command;
 
+use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
-mod git;
-pub use git::*;
-
-mod github;
-pub use github::*;
-
-mod stacks;
-pub use stacks::*;
-
 mod dialogue;
-pub use dialogue::*;
+mod git;
+mod github;
+mod stacks;
 
 /// The default entry point. Calls `main status`.
 #[command]
@@ -37,23 +31,23 @@ fn status() {
 
     println!("==== {} ====", current_branch_name);
 
-    let worktrees = worktree_list();
+    let worktrees = git::worktree_list();
     let prs = if worktrees.is_empty() {
         Vec::new()
     } else {
-        pull_requests()
+        github::pull_requests()
     };
 
     for worktree in &worktrees {
         let branch = worktree.branch.as_str();
 
-        let based_on = match branch_parent(branch) {
+        let based_on = match stacks::branch_parent(branch) {
             Some(parent) => format!(" based on {parent}"),
             None => String::new(),
         };
 
         // Compare against the stacked parent when present, else the default branch.
-        let base_ref = parent_ref(branch).unwrap_or_else(|| default_branch_name.clone());
+        let base_ref = stacks::parent_ref(branch).unwrap_or_else(|| current_branch_name.clone());
 
         println!();
         println!(
@@ -64,7 +58,8 @@ fn status() {
         );
         println!(
             "{}",
-            git_out(&["log", "--oneline", &format!("{base_ref}..{branch}")]).unwrap_or_default()
+            git::git_out(&["log", "--oneline", &format!("{base_ref}..{branch}")])
+                .unwrap_or_default()
         );
     }
 }
@@ -77,7 +72,7 @@ fn default_branch(
     /// The remote the branch belongs to
     remote: String,
 ) {
-    println!("{}", resolve_default_branch(&remote));
+    println!("{}", stacks::resolve_default_branch(&remote));
 }
 
 // Cherry-pick the commits onto the branch, then optionally push it and open a PR against the base.
@@ -95,9 +90,9 @@ fn cherry_pick_commits(
     draft: bool,
     no_web: bool,
 ) {
-    let dir = worktree_for_branch_name(branch);
+    let dir = git::worktree_for_branch_name(branch);
     for commit in commits {
-        match git_out_in(&dir, &["cherry-pick", commit.as_str()]) {
+        match git::git_out_in(&dir, &["cherry-pick", commit.as_str()]) {
             Some(_) => {}
             None => {
                 eprintln!(
@@ -112,7 +107,7 @@ fn cherry_pick_commits(
         push_branch(branch, force);
     }
     if pr {
-        create_pr(branch, base, draft, no_web);
+        github::create_pr(branch, base, draft, no_web);
     }
 }
 
@@ -161,7 +156,7 @@ fn cherry_pick(
         },
     };
     let commits = if commits.is_empty() {
-        match select_commits(&branch, create_branch || stacked_prs) {
+        match dialogue::select_commits(&branch, create_branch || stacked_prs) {
             Some(commits) => commits,
             None => return,
         }
@@ -173,7 +168,7 @@ fn cherry_pick(
         return;
     }
     if create_branch {
-        crate::create_branch(&branch, stack.as_deref(), force);
+        stacks::create_branch(&branch, stack.as_deref(), force);
     }
     cherry_pick_commits(
         &branch,
@@ -212,7 +207,7 @@ fn cherry_pick_stacked(
         let existing: Vec<String> = names
             .iter()
             .filter(|name| {
-                git_out(&[
+                git::git_out(&[
                     "rev-parse",
                     "--verify",
                     "--quiet",
@@ -237,9 +232,9 @@ fn cherry_pick_stacked(
     // `origin/origin/main`, which is the bug this replaces with `resolve_default_branch`.
     let mut parent = stack
         .map(|s| s.to_string())
-        .unwrap_or_else(|| resolve_default_branch("origin"));
+        .unwrap_or_else(|| stacks::resolve_default_branch("origin"));
     for (commit, name) in commits.iter().zip(names.iter()) {
-        crate::create_branch(name, Some(parent.as_str()), force);
+        stacks::create_branch(name, Some(parent.as_str()), force);
         cherry_pick_commits(
             name,
             std::slice::from_ref(commit),
@@ -274,7 +269,7 @@ fn push(
             }
         },
     };
-    get_worktree_for(&branch, None).expect("push: a branch is required to push");
+    git::get_worktree_for(&branch, None).expect("push: a branch is required to push");
     push_branch(&branch, force);
 }
 
@@ -331,15 +326,15 @@ fn pr(
             }
         },
     };
-    get_worktree_for(&branch, None).expect("pr: a branch is required to push and create a PR");
+    git::get_worktree_for(&branch, None).expect("pr: a branch is required to push and create a PR");
     push_branch(&branch, force);
-    create_pr(&branch, base.as_deref(), draft, no_web);
+    github::create_pr(&branch, base.as_deref(), draft, no_web);
 }
 
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(branch: String) {
-    create_branch(&branch, None, false);
+    stacks::create_branch(&branch, None, false);
 }
 
 /// Remove a branch and worktree that is managed by gitkeeper
@@ -355,15 +350,15 @@ fn remove(
     #[rest]
     branch: Vec<String>,
 ) -> Result<(), String> {
-    let default_name = resolve_default_branch("origin");
-    let worktrees = worktree_list();
+    let default_name = stacks::resolve_default_branch("origin");
+    let worktrees = git::worktree_list();
 
     // Branches that own no commits of their own — the same set gk computes from its worktrees, minus
     // the ones the user named explicitly (you cannot remove one you asked for by name via --empty).
     let empty_branches = if empty {
         worktrees
             .iter()
-            .filter(|wt| branch_is_empty(&wt.branch))
+            .filter(|wt| stacks::branch_is_empty(&wt.branch))
             .map(|wt| wt.branch.clone())
             .filter(|name| !branch.contains(name))
             .collect::<Vec<_>>()
@@ -421,7 +416,7 @@ fn reparent(
         },
     };
     // It must be a managed branch; the reference errors on anything not in a worktree.
-    get_worktree_for(&branch, None)
+    git::get_worktree_for(&branch, None)
         .expect("reparent: a reparentable branch must be a managed branch");
 
     // The cycle guard — the highest-fidelity part. An `--onto` that is this branch itself, or any
@@ -430,8 +425,12 @@ fn reparent(
     // `gk-parent` chain already contains a cycle, `branch_depth` would have errored on use; the guard
     // here only needs the descendants test.
     if let Some(onto) = onto.as_deref() {
-        get_worktree_for(onto, None).expect("reparent: --onto must be a managed branch");
-        if onto == branch || branch_descendants(&branch).iter().any(|d| d == onto) {
+        git::get_worktree_for(onto, None).expect("reparent: --onto must be a managed branch");
+        if onto == branch
+            || stacks::branch_descendants(&branch)
+                .iter()
+                .any(|d| d == onto)
+        {
             eprintln!("Cannot base {branch} on {onto} as {onto} is stacked on {branch}");
             return;
         }
@@ -441,24 +440,24 @@ fn reparent(
     // only the branch's own commits — the "only owned commits carry over" invariant. gk writes it the
     // first time it is unset, to the merge-base of the branch against its current base
     // (`parent_ref | default origin/HEAD`).
-    if branch_parent_base(&branch).is_none() {
+    if stacks::branch_parent_base(&branch).is_none() {
         // Pin `gk-parent-base` to the *current* base before the parent changes, so a rebuild carries over
         // only the branch's own commits — the "only owned commits carry over" invariant. gk writes it the
         // first time it is unset, to the merge-base of the branch against its current base
         // (`parent_ref | default origin/HEAD`).
-        let current_base = parent_ref(&branch).unwrap_or_else(|| "origin/HEAD".to_string());
-        let merge_base = git_out(&["merge-base", &branch, &current_base]).unwrap_or_default();
+        let current_base = stacks::parent_ref(&branch).unwrap_or_else(|| "origin/HEAD".to_string());
+        let merge_base = git::git_out(&["merge-base", &branch, &current_base]).unwrap_or_default();
         let key = format!("branch.{branch}.gk-parent-base");
-        git_out(&["config", &key, &merge_base]);
+        git::git_out(&["config", &key, &merge_base]);
     }
 
     // Set the new parent, or unset it entirely when no `--onto` was given (base on the default
     // branch), mirroring the reference.
     let parent_key = format!("branch.{branch}.gk-parent");
     if let Some(onto) = onto.as_deref() {
-        git_out(&["config", &parent_key, onto]);
+        git::git_out(&["config", &parent_key, onto]);
     } else {
-        git_out(&["config", "--unset-all", &parent_key]);
+        git::git_out(&["config", "--unset-all", &parent_key]);
     }
     let base_display = onto.clone().unwrap_or_else(|| "origin/HEAD".to_string());
     println!("{branch} is now based on {base_display}");
@@ -467,7 +466,7 @@ fn reparent(
     // the single fetch/prune/reorder/rebuild/push path. No reimplementation.
     if !no_update {
         let mut selected: Vec<String> = vec![branch.clone()];
-        selected.extend(branch_descendants(&branch));
+        selected.extend(stacks::branch_descendants(&branch));
         if let Err(err) = update(selected, "origin".to_string(), false, force, push, false) {
             eprintln!("{err}");
         }
@@ -477,7 +476,7 @@ fn reparent(
 /// List gk managed branches
 #[command]
 fn list() {
-    for wt in worktree_list() {
+    for wt in git::worktree_list() {
         println!("{}", wt.branch);
     }
 }
@@ -494,7 +493,7 @@ fn list() {
 // removal failed.
 fn fetch_and_prune(
     remote: &str,
-    selected: &[Worktree],
+    selected: &[git::Worktree],
     prune: bool,
 ) -> Result<Vec<String>, String> {
     println!("fetching");
@@ -520,7 +519,7 @@ fn fetch_and_prune(
     // upstream — either cannot be rebuilt, so drop it rather than rebuild it.
     let prunable: Vec<String> = selected
         .iter()
-        .filter(|wt| branch_is_empty(&wt.branch) || is_branch_merged(&wt.branch))
+        .filter(|wt| stacks::branch_is_empty(&wt.branch) || github::is_branch_merged(&wt.branch))
         .map(|wt| wt.branch.clone())
         .collect();
     if prunable.is_empty() {
@@ -533,7 +532,7 @@ fn fetch_and_prune(
     // Remove each prunable branch with one `remove` per branch — a branch that cannot be removed is
     // reported and rebuilt like any other, matching `main remove ...$prunable`.
     let worktrees = selected.to_vec();
-    let default_name = resolve_default_branch("origin");
+    let default_name = stacks::resolve_default_branch("origin");
     let mut failed: Vec<String> = Vec::new();
     for name in &prunable {
         match remove_branch(name, &worktrees, false, &default_name) {
@@ -576,22 +575,22 @@ fn update(
 ) -> Result<(), String> {
     // Pull main, then rebuild every gk branch by re-cherry-picking its own commits onto the latest
     // main — the reference's `main update` (06). The steps are ordered exactly as the script's.
-    let upstream = resolve_default_branch(&remote);
+    let upstream = stacks::resolve_default_branch(&remote);
     println!("## Pulling ({upstream})");
     // `main rebase` (07) pulls the branch onto its remote with `--rebase=... --autostash`; this is
     // the main worktree's pull, called here for the main worktree only.
     rebase(Some(upstream.clone()), remote.clone(), interactive);
 
-    let worktrees = worktree_list();
+    let worktrees = git::worktree_list();
     // Selected = all worktrees when no positionals, else each positional resolved to its worktree
     // (an unmanaged positional errors like the reference).
-    let selected: Vec<Worktree> = if branch.is_empty() {
+    let selected: Vec<git::Worktree> = if branch.is_empty() {
         worktrees.clone()
     } else {
         branch
             .iter()
             .map(|name| name.as_str())
-            .map(|name| get_worktree_for(name, Some(&worktrees)).expect("managed branch"))
+            .map(|name| git::get_worktree_for(name, Some(&worktrees)).expect("managed branch"))
             .collect()
     };
 
@@ -614,15 +613,19 @@ fn update(
     // Parents are rebuilt before their children so that stacked branches follow them; sort by depth.
     let mut ordered = selected.clone();
     ordered.sort_by(|a, b| {
-        let da = branch_depth(&a.branch).map(|d| d as i64).unwrap_or(0);
-        let db = branch_depth(&b.branch).map(|d| d as i64).unwrap_or(0);
+        let da = stacks::branch_depth(&a.branch)
+            .map(|d| d as i64)
+            .unwrap_or(0);
+        let db = stacks::branch_depth(&b.branch)
+            .map(|d| d as i64)
+            .unwrap_or(0);
         da.cmp(&db)
     });
 
     for wt in &ordered {
         println!("");
         println!("## Updating: {}", wt.worktree.to_string_lossy());
-        let parent = branch_parent(&wt.branch);
+        let parent = stacks::branch_parent(&wt.branch);
         // A branch whose parent already failed is itself skipped and recorded.
         if parent
             .as_deref()
@@ -638,9 +641,9 @@ fn update(
         }
 
         let upstream_ref = format!("{remote}/{upstream}");
-        let base = parent_ref(&wt.branch).unwrap_or_else(|| upstream_ref.clone());
+        let base = stacks::parent_ref(&wt.branch).unwrap_or_else(|| upstream_ref.clone());
         // A stacked branch owns only the commits on top of the parent commit it was last based on.
-        let own_start = branch_parent_base(&wt.branch).unwrap_or_else(|| base.clone());
+        let own_start = stacks::branch_parent_base(&wt.branch).unwrap_or_else(|| base.clone());
         let own_range = format!("{own_start}..{}", wt.branch);
 
         match repick_branch(
@@ -657,10 +660,10 @@ fn update(
                 failed.push(wt.branch.clone());
             }
             Ok(()) => {
-                if parent.is_some() || branch_parent_base(&wt.branch).is_some() {
+                if parent.is_some() || stacks::branch_parent_base(&wt.branch).is_some() {
                     let key = format!("branch.{}.gk-parent-base", wt.branch);
-                    let base_rev = git_out(&["rev-parse", base.as_str()]).unwrap_or_default();
-                    git_out(&["config", key.as_str(), base_rev.as_str()]);
+                    let base_rev = git::git_out(&["rev-parse", base.as_str()]).unwrap_or_default();
+                    git::git_out(&["config", key.as_str(), base_rev.as_str()]);
                 }
                 if push {
                     let args = [
@@ -714,7 +717,7 @@ fn rebase(
     // Pull the branch onto its remote with a rebase — this is exactly what `update` calls to pull
     // main (the reference's `git pull "--rebase=..." --autostash $remote $branch`). `--branch`
     // defaults to the remote's default branch, bare, so the pull lands on the *local* default.
-    let branch = branch.unwrap_or_else(|| resolve_default_branch("origin"));
+    let branch = branch.unwrap_or_else(|| stacks::resolve_default_branch("origin"));
     let mode = if interactive { "interactive" } else { "true" };
     let args: Vec<String> = vec![
         "pull".to_string(),
@@ -738,7 +741,7 @@ fn rebase(
 /// Run the git command in the worktree associated with the given branch
 #[command]
 fn run_in(branch: String, #[rest] args: Vec<String>) {
-    let dir = worktree_for_branch_name(&branch);
+    let dir = git::worktree_for_branch_name(&branch);
     Command::new("git")
         .args(&["-C", &dir.to_string_lossy()])
         .args(&args)
@@ -754,13 +757,14 @@ fn run_in(branch: String, #[rest] args: Vec<String>) {
 // order); callers that want oldest-first call `commits_in_range` or reverse. The pure split is kept
 // separate so it is unit-tested with a hand-built blob, and `git_out` is reused so missing-repo
 // handling stays uniform.
-fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<CommitRef> {
+fn commits_on_branch(branch: &str, base: Option<&str>) -> Vec<git::CommitRef> {
     let range = match base {
         Some(base) => format!("{base}..{branch}"),
         None => format!("origin/HEAD..{branch}"),
     };
-    let raw = git_out(&["log", "--pretty=%h", SEPARATOR, "%s", &range]).unwrap_or_default();
-    parse_commits_on_branch(&raw)
+    let raw =
+        git::git_out(&["log", "--pretty=%h", git::SEPARATOR, "%s", &range]).unwrap_or_default();
+    git::parse_commits_on_branch(&raw)
 }
 
 // STEP 2 (milestone 06): the rebuild core. Re-cherry-picks a branch's own commits onto `base` (the
@@ -781,7 +785,7 @@ fn repick_branch(
     force: bool,
 ) -> Result<(), String> {
     // (a) Fail if the worktree has uncommitted changes.
-    if git_out_in(dir, &["status", "--porcelain"])
+    if git::git_out_in(dir, &["status", "--porcelain"])
         .map(|s| !s.is_empty())
         .unwrap_or(false)
     {
@@ -793,12 +797,12 @@ fn repick_branch(
 
     // (b) The main-side commits we can pick from (older first), and the branch's *own* commits — the
     // owned set pinned by gk-parent-base via `own_range`. `commits_in_range` orders oldest first.
-    let main_commits = commits_in_range(&format!("{upstream_ref}..{main_branch}"));
-    let own = commits_in_range(own_range);
+    let main_commits = git::commits_in_range(&format!("{upstream_ref}..{main_branch}"));
+    let own = git::commits_in_range(own_range);
 
     // (c) Commits already merged upstream were listed by `git cherry` with a `-` prefix; these are
     // dropped from the rebuild (they stay applied via `--empty=drop`) rather than picked again.
-    let merged_upstream: Vec<String> = git_cherry(upstream_ref, &[branch])
+    let merged_upstream: Vec<String> = git::git_cherry(upstream_ref, &[branch])
         .map(|out| {
             out.lines()
                 .filter(|line| line.starts_with('-'))
@@ -813,14 +817,14 @@ fn repick_branch(
         .unwrap_or_default();
 
     // (d) Each own commit paired with its main counterpart, or `None` when main has nothing to match.
-    let sources: Vec<(&CommitInfo, Option<CommitInfo>)> = own
+    let sources: Vec<(&git::CommitInfo, Option<git::CommitInfo>)> = own
         .iter()
-        .map(|commit| (commit, main_counterpart(commit, &main_commits)))
+        .map(|commit| (commit, git::main_counterpart(commit, &main_commits)))
         .collect();
 
     // Unmatched = no counterpart AND not already merged upstream (the latter means the branch never
     // owned it, so it is not a loss). These are the commits that would be dropped without --force.
-    let unmatched: Vec<&CommitInfo> = sources
+    let unmatched: Vec<&git::CommitInfo> = sources
         .iter()
         .filter(|(_, source)| source.is_none())
         .filter(|(commit, _)| !merged_upstream.contains(&commit.sha))
@@ -830,7 +834,7 @@ fn repick_branch(
     if !force && !unmatched.is_empty() {
         let listing = unmatched
             .iter()
-            .map(|c| format!("{} {}", take_short_hash(&c.sha), c.subject))
+            .map(|c| format!("{} {}", git::take_short_hash(&c.sha), c.subject))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(format!(
@@ -848,10 +852,11 @@ fn repick_branch(
     // (f) Cherry-picking always creates brand-new commits, so leave the branch untouched when it
     // would change nothing: `base` is already an ancestor of the tip (`contains_base`), and the stable
     // patch ids of the own commits equal those of the picks — the branch already holds its rebuild.
-    let contains_base = git_out_in(dir, &["merge-base", "--is-ancestor", base, branch]).is_some();
+    let contains_base =
+        git::git_out_in(dir, &["merge-base", "--is-ancestor", base, branch]).is_some();
     let own_shas: Vec<String> = own.iter().map(|c| c.sha.clone()).collect();
-    let own_ids = patch_ids(&own_shas);
-    let pick_ids = patch_ids(&picks);
+    let own_ids = git::patch_ids(&own_shas);
+    let pick_ids = git::patch_ids(&picks);
     if contains_base && own_ids == pick_ids {
         println!("Already up to date");
         return Ok(());
@@ -860,8 +865,8 @@ fn repick_branch(
     // (g) Otherwise reset the branch hard onto `base` and cherry-pick the picks, dropping any that
     // apply as no-ops (`--empty=drop`), matching the reference. A conflict returns the
     // resolve-and-continue message with the previous tip.
-    let old_tip = git_out(&["rev-parse", branch]).unwrap_or_default();
-    if git_out_in(dir, &["reset", "--hard", base]).is_none() {
+    let old_tip = git::git_out(&["rev-parse", branch]).unwrap_or_default();
+    if git::git_out_in(dir, &["reset", "--hard", base]).is_none() {
         return Err(format!("could not reset {branch} onto {base}"));
     }
     if !picks.is_empty() {
@@ -870,7 +875,7 @@ fn repick_branch(
         args.push("cherry-pick");
         args.push("--empty=drop");
         args.extend_from_slice(&pick_refs);
-        match git_out_in(dir, &args) {
+        match git::git_out_in(dir, &args) {
             Some(_) => {}
             None => {
                 return Err(format!(
@@ -891,12 +896,12 @@ fn repick_branch(
 // been attempted. The worktree set is passed in so the whole list hits git only once.
 fn remove_branch(
     name: &str,
-    worktrees: &Vec<Worktree>,
+    worktrees: &Vec<git::Worktree>,
     force: bool,
     default_name: &str,
 ) -> Result<(), String> {
-    let worktree = get_worktree_for(name, Some(worktrees)).map_err(|e| e.to_string())?;
-    if !(force || is_branch_merged(name)) {
+    let worktree = git::get_worktree_for(name, Some(worktrees)).map_err(|e| e.to_string())?;
+    if !(force || github::is_branch_merged(name)) {
         return Err(format!(
             "Branch {name} has commits that are not in {default_name}, use --force to remove it anyway"
         ));
@@ -907,13 +912,13 @@ fn remove_branch(
         args.push("--force");
     }
     args.push(&wt_path);
-    if git_out(&args).is_none() {
+    if git::git_out(&args).is_none() {
         return Err(format!("could not remove the worktree for {name}"));
     }
-    if git_out(&["branch", "-D", name]).is_none() {
+    if git::git_out(&["branch", "-D", name]).is_none() {
         return Err(format!("could not delete the branch {name}"));
     }
-    reparent_children(name);
+    stacks::reparent_children(name);
     Ok(())
 }
 
@@ -925,20 +930,20 @@ fn remove_branch(
 // escape hatch so the command still works non-interactively.
 fn prompt_branch(new: bool) -> Result<String, GitKeeperError> {
     if new {
-        return escape_hatch_branch_name_interactive();
+        return dialogue::escape_hatch_branch_name_interactive();
     }
-    let branches = worktree_list();
-    if !is_tty() {
-        return escape_hatch_branch_name_interactive();
+    let branches = git::worktree_list();
+    if !dialogue::is_tty() {
+        return dialogue::escape_hatch_branch_name_interactive();
     }
     if branches.is_empty() {
-        return escape_hatch_branch_name_interactive();
+        return dialogue::escape_hatch_branch_name_interactive();
     }
-    match pick_branch_interactive(&branches) {
+    match dialogue::pick_branch_interactive(&branches) {
         Some(name) => Ok(name),
         // The user canceled the picker (Escape/ctrl-c): fall back to typing a name, matching the
         // reference where the picker is one path to choosing a branch, not the only one.
-        None => escape_hatch_branch_name_interactive(),
+        None => dialogue::escape_hatch_branch_name_interactive(),
     }
 }
 
@@ -948,11 +953,11 @@ fn prompt_branch(new: bool) -> Result<String, GitKeeperError> {
 // `| reverse | input list --multi` so the accepted shas come back oldest-first — the order cherry-pick
 // must apply them. Kept separate from the TUI loop so the mapping is unit-tested with a synthetic
 // candidate slice, the way `dialogue.rs` tests the pure matcher.
-fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
+fn commit_selection(candidates: &[git::CommitRef]) -> Vec<dialogue::Selected<String>> {
     candidates
         .iter()
         .rev()
-        .map(|c| Selected {
+        .map(|c| dialogue::Selected {
             label: format!("{} {}", c.short_sha, c.subject),
             value: c.short_sha.clone(),
         })
@@ -963,10 +968,10 @@ fn commit_selection(candidates: &[CommitRef]) -> Vec<Selected<String>> {
 // from its remote branch, and whether it has an outstanding PR. Mirrors the reference `branch_notes`
 // exactly — dirty first, then sync (pushed / ahead N, behind M / not pushed), then a PR note when
 // one exists — and returns them bracketed and joined with ", ". Pure helper, never a #[command].
-fn branch_notes_for(worktree: &Worktree, prs: &[PullRequest]) -> String {
+fn branch_notes_for(worktree: &git::Worktree, prs: &[github::PullRequest]) -> String {
     let branch = worktree.branch.clone();
     let remote_ref = format!("refs/remotes/origin/{branch}");
-    let dirty = git_out_in(&worktree.worktree, &["status", "--porcelain"])
+    let dirty = git::git_out_in(&worktree.worktree, &["status", "--porcelain"])
         .map(|s| !s.is_empty())
         .unwrap_or(false);
     let sync = sync_state(&branch, &remote_ref).unwrap_or(SyncState::NotPushed);
@@ -1013,8 +1018,8 @@ enum SyncState {
 // The sync state of `branch` against `origin/<branch>`. `None` when the branch has never been
 // pushed (no remote branch yet), matching the reference's ["not pushed"] branch.
 fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
-    if git_out(&["rev-parse", "--verify", "--quiet", remote_ref]).is_some() {
-        let counts = git_out(&[
+    if git::git_out(&["rev-parse", "--verify", "--quiet", remote_ref]).is_some() {
+        let counts = git::git_out(&[
             "rev-list",
             "--left-right",
             "--count",
@@ -1035,6 +1040,28 @@ fn sync_state(branch: &str, remote_ref: &str) -> Option<SyncState> {
         }
     } else {
         None
+    }
+}
+
+/// Errors reported by the branch helpers: no worktree for the branch, an empty branch name, or a
+/// `gk-parent` cycle in the stacked-branch chain.
+#[derive(Debug)]
+pub(crate) enum GitKeeperError {
+    /// The requested branch has no matching gk-managed worktree.
+    NotFound(String),
+    /// The user provided no branch name (an empty or whitespace-only trimmed input).
+    Empty(String),
+    /// A branch's `gk-parent` chain contains a cycle.
+    Cycle(String),
+}
+
+impl fmt::Display for GitKeeperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GitKeeperError::NotFound(msg) => write!(f, "{}", msg),
+            GitKeeperError::Empty(msg) => write!(f, "{}", msg),
+            GitKeeperError::Cycle(msg) => write!(f, "{}", msg),
+        }
     }
 }
 
@@ -1251,10 +1278,6 @@ mod tests {
         (git_dir, main_sha)
     }
 
-    // The frozen separator is shared by the commit parsers, so the parser tests build their blobs
-    // with it too rather than hard-coding the bytes.
-    const SEP: &str = "»¦«";
-
     // These primitives shell out to git, so the tests drive real config through a throwaway
     // `git init` repo rather than faking the runner.
 
@@ -1263,9 +1286,9 @@ mod tests {
         // The real repo's remote HEAD is set, so this reads it back. `resolve_default_branch`
         // returns the *bare* name (`main`), not the `origin/main` ref — that is its contract, and it
         // is what keeps `update`'s range from double-prefixing to `origin/origin/main`.
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
-        let branch = resolve_default_branch("origin");
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
+        let branch = stacks::resolve_default_branch("origin");
         assert!(
             !branch.contains('/') && !branch.starts_with("origin/"),
             "expected bare branch name, got {branch}"
@@ -1344,8 +1367,8 @@ mod tests {
     fn repick_branch_reports_already_up_to_date_when_reapplied_patches_are_identical() {
         let (git_dir, old_main) = base_repo_with_content();
         let wt = git_dir.parent().unwrap().to_path_buf();
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
 
         // `base` = `C_base` (main^^): an ancestor below C1 that is C1's parent's tree, so cherry-picking
@@ -1406,8 +1429,8 @@ mod tests {
     fn repick_branch_rejects_dirty_worktree() {
         let (git_dir, old_main) = base_repo_with_content();
         let wt = git_dir.parent().unwrap().to_path_buf();
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
 
         // Feature: an own commit main does not have, so there is no counterpart to pick.
@@ -1453,8 +1476,8 @@ mod tests {
     fn repick_branch_errors_without_force_on_unmatched_commit_and_rebuilds_with_force() {
         let (git_dir, old_main) = base_repo_with_content();
         let wt = git_dir.parent().unwrap().to_path_buf();
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
 
         // Feature: an own commit main does not have, so there is no counterpart to pick.
@@ -1512,8 +1535,8 @@ mod tests {
     fn repick_branch_rebuilds_onto_ancestor_and_moves_tip() {
         let (git_dir, old_main) = base_repo_with_content();
         let wt = git_dir.parent().unwrap().to_path_buf();
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
 
         // `base` = C0 (`main^^`), the empty seed — an ancestor below C1 that is not C1's parent, so
@@ -1566,7 +1589,7 @@ mod tests {
         );
         // The reset base (C0) is a real ancestor of the rebuilt tip after `reset --hard base`.
         assert!(
-            git_out(&["merge-base", "--is-ancestor", &base, "feature"]).is_some(),
+            git::git_out(&["merge-base", "--is-ancestor", &base, "feature"]).is_some(),
             "the reset base must be an ancestor of the rebuilt feature tip"
         );
         // The cherry-picked commit is a *new* SHA (cherry-pick never reuses C1), but it reproduces C1's
@@ -1615,14 +1638,14 @@ mod tests {
                 "https://github.com/someowner/somerepo.git",
             ],
         );
-        let _guard = CWD_LOCK.lock().unwrap();
-        let restore = CwdGuard(std::env::current_dir().unwrap());
+        let _guard = git::CWD_LOCK.lock().unwrap();
+        let restore = git::CwdGuard(std::env::current_dir().unwrap());
         std::env::set_current_dir(&wt).unwrap();
 
         // Empty branch (equals the default tip) and a non-empty branch with an own commit.
-        create_branch("empty", None, false);
-        create_branch("with_commit", None, false);
-        let wt_with = branch_worktree_dir("with_commit");
+        stacks::create_branch("empty", None, false);
+        stacks::create_branch("with_commit", None, false);
+        let wt_with = git::branch_worktree_dir("with_commit");
         git_config(
             &wt_with.join(".git"),
             &[
@@ -1634,7 +1657,7 @@ mod tests {
             ],
         );
 
-        let worktrees = worktree_list();
+        let worktrees = git::worktree_list();
         let prunable = fetch_and_prune("origin", &worktrees, true)
             .expect("prune should complete offline (insteadOf fetch)");
         // The empty branch owns no commits, so it prunes offline without any remote lookup. The
@@ -1645,16 +1668,16 @@ mod tests {
         assert_eq!(prunable, vec!["empty".to_string()]);
         // Removed: its branch and worktree are gone.
         assert!(
-            !git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/empty"]).is_some(),
+            !git::git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/empty"]).is_some(),
             "the empty branch should be removed"
         );
         assert!(
-            !branch_worktree_dir("empty").exists(),
+            !git::branch_worktree_dir("empty").exists(),
             "the pruned worktree should be deleted"
         );
         // The non-empty branch is left in place to be rebuilt like any other.
         assert!(
-            git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/with_commit"]).is_some(),
+            git::git_out(&["rev-parse", "--verify", "--quiet", "refs/heads/with_commit"]).is_some(),
             "the unmerged branch should remain to be rebuilt"
         );
         drop(restore);

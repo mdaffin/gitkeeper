@@ -3,31 +3,7 @@
 //! stacked metadata. It builds on `git.rs` (the shell-out primitives) and the crate-root
 //! default-branch resolver.
 
-use std::fmt;
-
 use crate::git::{branch_worktree_dir, git_config_get, git_out, worktree_list};
-
-/// Errors reported by the branch helpers: no worktree for the branch, an empty branch name, or a
-/// `gk-parent` cycle in the stacked-branch chain.
-#[derive(Debug)]
-pub enum GitKeeperError {
-    /// The requested branch has no matching gk-managed worktree.
-    NotFound(String),
-    /// The user provided no branch name (an empty or whitespace-only trimmed input).
-    Empty(String),
-    /// A branch's `gk-parent` chain contains a cycle.
-    Cycle(String),
-}
-
-impl fmt::Display for GitKeeperError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GitKeeperError::NotFound(msg) => write!(f, "{}", msg),
-            GitKeeperError::Empty(msg) => write!(f, "{}", msg),
-            GitKeeperError::Cycle(msg) => write!(f, "{}", msg),
-        }
-    }
-}
 
 /// The pure helper behind default_branch: resolve `refs/remotes/<remote>/HEAD` to its branch name,
 /// e.g. `origin/main` — exactly `git symbolic-ref "refs/remotes/<remote>/HEAD" --short`. Kept separate
@@ -104,7 +80,7 @@ pub fn parent_entries() -> Vec<(String, String)> {
 /// How many levels deep a branch is stacked (0 for a branch based on the default branch), walking the
 /// gk-parent chain up to 100 levels and bailing with a cycle error past the guard limit the same way
 /// the script does.
-pub fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
+pub fn branch_depth(branch: &str) -> Result<u32, crate::GitKeeperError> {
     let mut current = branch.to_string();
     let mut depth = 0;
     loop {
@@ -113,7 +89,7 @@ pub fn branch_depth(branch: &str) -> Result<u32, GitKeeperError> {
             Some(parent) => {
                 depth += 1;
                 if depth >= 100 {
-                    return Err(GitKeeperError::Cycle(format!(
+                    return Err(crate::GitKeeperError::Cycle(format!(
                         "Branch ({}) has a cycle in its gk-parent chain. Fix it with `git config branch.<name>.gk-parent <parent>` or `git config --unset branch.<name>.gk-parent`.",
                         branch
                     )));
@@ -276,7 +252,7 @@ mod tests {
         crate::tests::git_config(&git_dir, &["config", "branch.main.gk-parent", "feature"]);
         assert!(matches!(
             branch_depth("feature"),
-            Err(GitKeeperError::Cycle(_))
+            Err(crate::GitKeeperError::Cycle(_))
         ));
         drop(restore);
     }

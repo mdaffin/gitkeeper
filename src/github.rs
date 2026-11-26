@@ -351,7 +351,7 @@ mod tests {
                 "https://github.com/someowner/somerepo.git",
             ],
         );
-        crate::create_branch("feature", None, false);
+        crate::stacks::create_branch("feature", None, false);
         assert!(
             is_branch_merged("feature"),
             "an empty branch is merged with no remote lookup"
@@ -380,7 +380,7 @@ mod tests {
         );
         // A branch that owns a commit of its own: `git cherry` shows it as unmerged, so the octocrab
         // call is required (and fails offline, degrading to false rather than panicking).
-        crate::create_branch("feature", None, false);
+        crate::stacks::create_branch("feature", None, false);
         let feature_wt = crate::git::branch_worktree_dir("feature");
         crate::tests::git_config(
             &feature_wt.join(".git"),
