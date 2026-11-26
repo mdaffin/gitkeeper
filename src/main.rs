@@ -1360,24 +1360,6 @@ mod tests {
         (git_dir, main_sha)
     }
 
-    // The pure parser records the branch a block declares and the short HEAD hash; a detached block
-    // (no `branch` line) is left with an empty branch for worktree_list to fill in.
-    #[test]
-    fn parses_managed_and_detached_blocks() {
-        let porcelain = "\
-worktree /tmp/gktest/gitkeeper/feature
-HEAD abc1234567890
-branch refs/heads/feature
-
-worktree /tmp/gktest/gitkeeper/detached1
-HEAD fedcba0987654
-";
-        let parsed = parse_worktree_porcelain(porcelain);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].branch, "feature");
-        assert!(parsed[1].branch.is_empty());
-    }
-
     // The frozen separator is shared by the commit parsers, so the parser tests build their blobs
     // with it too rather than hard-coding the bytes.
     const SEP: &str = "»¦«";

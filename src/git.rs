@@ -335,6 +335,24 @@ mod tests {
         drop(restore);
     }
 
+    // The pure parser records the branch a block declares and the short HEAD hash; a detached block
+    // (no `branch` line) is left with an empty branch for worktree_list to fill in.
+    #[test]
+    fn parses_managed_and_detached_blocks() {
+        let porcelain = "\
+worktree /tmp/gktest/gitkeeper/feature
+HEAD abc1234567890
+branch refs/heads/feature
+
+worktree /tmp/gktest/gitkeeper/detached1
+HEAD fedcba0987654
+";
+        let parsed = parse_worktree_porcelain(porcelain);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].branch, "feature");
+        assert!(parsed[1].branch.is_empty());
+    }
+
     // A non-gk worktree (outside data_dir) is dropped; the managed branch keeps its name; the
     // detached block is given its synthetic branch — the path relative to data_dir.
     #[test]
