@@ -34,15 +34,6 @@ impl fmt::Display for GitKeeperError {
 /// from the #[command] wrapper so it can be unit-tested against a hand-built symbolic-ref value
 /// (returns whatever that call would print, no git run here).
 pub fn resolve_default_branch(remote: &str) -> String {
-    // The bare tracking name of the remote's default branch — e.g. `main`, not `origin/main` — the
-    // exact output of gk's `main default-branch` (`git symbolic-ref refs/remotes/remote/HEAD` with
-    // the `refs/remotes/remote/` prefix stripped). This is a display/label value: the `status`
-    // header, the `default-branch` command output, `update`'s `upstream` name (re-prefixed to
-    // `remote/{upstream}` = `origin/main` before its range is built), and `rebase`'s default pull
-    // ref. A stack-based range, a `git cherry`/`git log` base, or a `git worktree add` base needs the
-    // `origin/main` shape instead; those callers use `origin/HEAD`, not this.
-    // The empty-string fallback only fires when no remote HEAD is configured; anything else would
-    // re-prefix to a bogus `origin/origin` ref, so it fails loudly instead of masking the misconfig.
     let head_ref = format!("refs/remotes/{remote}/HEAD");
     match git_out(&["symbolic-ref", &head_ref]) {
         Some(full) => {
@@ -51,6 +42,11 @@ pub fn resolve_default_branch(remote: &str) -> String {
         }
         None => String::new(),
     }
+}
+
+/// Get the name for the current branch.
+pub fn current_branch() -> String {
+    git_out(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default()
 }
 
 /// The branch a stacked branch was created from, or `None` if it is based on the default branch.

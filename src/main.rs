@@ -33,9 +33,9 @@ fn main() {
 /// Display all gitkeeper worktrees with which commits are on them
 #[command]
 fn status() {
-    let default_branch_name = resolve_default_branch("origin");
+    let current_branch_name = stacks::current_branch();
 
-    println!("==== {} ====", default_branch_name);
+    println!("==== {} ====", current_branch_name);
 
     let worktrees = worktree_list();
     let prs = if worktrees.is_empty() {
