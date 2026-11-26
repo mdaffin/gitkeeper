@@ -26,6 +26,11 @@ pub use git::*;
 mod github;
 pub use github::*;
 
+mod stacks;
+// The re-export carries no names while the module holds no items; drop this once it does.
+#[allow(unused_imports)]
+pub use stacks::*;
+
 mod multi_select;
 use multi_select::Selected;
 
