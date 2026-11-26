@@ -24,8 +24,6 @@ pub use stacks::*;
 mod dialogue;
 pub use dialogue::*;
 
-mod multi_select;
-
 /// The default entry point. Calls `main status`.
 #[command]
 fn main() {
