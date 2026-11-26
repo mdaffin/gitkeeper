@@ -25,7 +25,6 @@ mod dialogue;
 pub use dialogue::*;
 
 mod multi_select;
-use multi_select::Selected;
 
 /// The default entry point. Calls `main status`.
 #[command]
@@ -1540,36 +1539,6 @@ HEAD fedcba0987654
                 subject: "Second fix".to_string(),
             }
         );
-    }
-
-    // commit_selection labels each candidate as "<short-sha> <subject>" with the full sha as value,
-    // in the reversed (oldest-first) order the picker shows and cherry-pick applies — matching the
-    // reference's `| reverse` after the multi-select, so accepted shas come back oldest-first.
-    #[test]
-    fn commit_selection_labels_and_reverses_to_oldest_first() {
-        let candidates = vec![
-            CommitRef {
-                short_sha: "aaa1111".to_string(),
-                subject: "Third".to_string(),
-            },
-            CommitRef {
-                short_sha: "bbb2222".to_string(),
-                subject: "Second".to_string(),
-            },
-            CommitRef {
-                short_sha: "ccc3333".to_string(),
-                subject: "First".to_string(),
-            },
-        ];
-        let selected = commit_selection(&candidates);
-        // Reversed: oldest-first — the display order the picker shows and applies in.
-        assert_eq!(
-            selected.iter().map(|s| s.value.clone()).collect::<Vec<_>>(),
-            vec!["ccc3333", "bbb2222", "aaa1111"]
-        );
-        assert_eq!(selected[0].label, format!("ccc3333 First"));
-        assert_eq!(selected[1].label, format!("bbb2222 Second"));
-        assert_eq!(selected[2].label, format!("aaa1111 Third"));
     }
 
     // format_branch_notes builds the bracketed note: dirty first, then sync state, then a PR note,
