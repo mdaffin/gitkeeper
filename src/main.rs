@@ -359,65 +359,6 @@ fn pr(
     create_pr(&branch, base.as_deref(), draft, no_web);
 }
 
-// The arg list for `gh pr create`, built with the reference's exact ordering: `--base` first (only
-// when the caller supplies one), then `--draft` (only when set), then exactly one of `--web` /
-// `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None simply drops
-// that flag while always leaving a web flag. Pure helper so the ordering is unit-tested without a
-// live `gh` call.
-fn create_pr_args(base: Option<&str>, draft: bool, no_web: bool) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    if let Some(base) = base {
-        args.push("--base".to_string());
-        args.push(base.to_string());
-    }
-    if draft {
-        args.push("--draft".to_string());
-    }
-    if no_web {
-        args.push("--no-web".to_string());
-    } else {
-        args.push("--web".to_string());
-    }
-    args
-}
-
-// Create a github PR for an already-pushed branch, mirroring the reference
-// `gh pr create --fill-first --head <branch> ...(<base>/<draft>/<web|no-web> | compact)`. Builds the
-// arg list via [`create_pr_args`] (base only when set, draft only when set, exactly one web flag),
-// then runs `gh pr create --fill-first --head <branch> <args>`. Uses the `gh` CLI via `std::process`
-// (no `gh` crate dependency): unauthenticated `gh` is an error here, matching the reference where
-// `pr` fails but `status` only degrades.
-fn create_pr(branch: &str, base: Option<&str>, draft: bool, no_web: bool) {
-    let args = create_pr_args(base, draft, no_web);
-    let full_args = [
-        "--fill-first".to_string(),
-        "--head".to_string(),
-        branch.to_string(),
-    ];
-
-    let out = Command::new("gh")
-        .args(&["pr", "create"])
-        .args(&full_args)
-        .args(&args)
-        .output();
-
-    match out {
-        Ok(out) if out.status.success() => {
-            print!("{}", String::from_utf8_lossy(&out.stdout));
-            if !out.stderr.is_empty() {
-                eprint!("{}", String::from_utf8_lossy(&out.stderr));
-            }
-        }
-        Ok(out) => {
-            let msg = String::from_utf8_lossy(&out.stderr);
-            if !msg.is_empty() {
-                eprintln!("{msg}");
-            }
-        }
-        Err(err) => eprintln!("could not create PR: {err}"),
-    }
-}
-
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(branch: String) {
@@ -2561,43 +2502,6 @@ HEAD fedcba0987654
             "with no token, the non-force guard must degrade to not-merged, not panic"
         );
         drop(restore);
-    }
-
-    // create_pr_args builds the `gh pr create` args in the reference's exact order: `--base` first
-    // (only when the caller supplies one), then `--draft` (only when set), then exactly one of
-    // `--web` / `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None
-    // simply drops that flag while always leaving a web flag.
-    #[test]
-    fn create_pr_args_orders_base_then_draft_then_web() {
-        // No base, no draft, default web.
-        assert_eq!(
-            create_pr_args(None, false, false),
-            vec!["--web".to_string()]
-        );
-        // A base comes first, then draft, then no-web when requested.
-        assert_eq!(
-            create_pr_args(Some("develop"), true, true),
-            vec![
-                "--base".to_string(),
-                "develop".to_string(),
-                "--draft".to_string(),
-                "--no-web".to_string(),
-            ]
-        );
-        // A base without draft still ends with exactly one web flag.
-        assert_eq!(
-            create_pr_args(Some("main"), false, false),
-            vec![
-                "--base".to_string(),
-                "main".to_string(),
-                "--web".to_string()
-            ]
-        );
-        // Draft without base has no --base, still exactly one web flag.
-        assert_eq!(
-            create_pr_args(None, true, false),
-            vec!["--draft".to_string(), "--web".to_string()]
-        );
     }
 
     // STEP 2 (milestone 06): `repick_branch` — a branch whose commits are unchanged after being

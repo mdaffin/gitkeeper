@@ -2,6 +2,8 @@
 //! of `gh` output. It builds on `git.rs` (the shell-out primitives) and the crate-root default-branch
 //! resolver.
 
+use std::process::Command;
+
 use crate::git::git_out;
 
 /// A single GitHub pull request as returned by `gh pr list --json headRefName,number,state`. State is
@@ -87,6 +89,65 @@ pub fn get_json_number(obj: &str, key: &str) -> Option<u64> {
     num_str.parse().ok()
 }
 
+/// The arg list for `gh pr create`, built with the reference's exact ordering: `--base` first (only
+/// when the caller supplies one), then `--draft` (only when set), then exactly one of `--web` /
+/// `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None simply drops
+/// that flag while always leaving a web flag. Pure helper so the ordering is unit-tested without a
+/// live `gh` call.
+pub fn create_pr_args(base: Option<&str>, draft: bool, no_web: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(base) = base {
+        args.push("--base".to_string());
+        args.push(base.to_string());
+    }
+    if draft {
+        args.push("--draft".to_string());
+    }
+    if no_web {
+        args.push("--no-web".to_string());
+    } else {
+        args.push("--web".to_string());
+    }
+    args
+}
+
+/// Create a github PR for an already-pushed branch, mirroring the reference
+/// `gh pr create --fill-first --head <branch> ...(<base>/<draft>/<web|no-web> | compact)`. Builds the
+/// arg list via [`create_pr_args`] (base only when set, draft only when set, exactly one web flag),
+/// then runs `gh pr create --fill-first --head <branch> <args>`. Uses the `gh` CLI via `std::process`
+/// (no `gh` crate dependency): unauthenticated `gh` is an error here, matching the reference where
+/// `pr` fails but `status` only degrades.
+pub fn create_pr(branch: &str, base: Option<&str>, draft: bool, no_web: bool) {
+    let args = create_pr_args(base, draft, no_web);
+    let full_args = [
+        "--fill-first".to_string(),
+        "--head".to_string(),
+        branch.to_string(),
+    ];
+
+    let out = Command::new("gh")
+        .args(&["pr", "create"])
+        .args(&full_args)
+        .args(&args)
+        .output();
+
+    match out {
+        Ok(out) if out.status.success() => {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        Ok(out) => {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+        }
+        Err(err) => eprintln!("could not create PR: {err}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +187,42 @@ mod tests {
         assert_eq!(get_json_number(obj, "number"), Some(42));
         assert_eq!(get_json_string(obj, "missing"), None);
         assert_eq!(get_json_number(obj, "missing"), None);
+    }
+
+    // create_pr_args builds the `gh pr create` args in the reference's exact order: `--base` first
+    // (only when the caller supplies one), then `--draft` (only when set), then exactly one of
+    // `--web` / `--no-web` (never both). Nulls are compacted out, so a `--base`/`--draft` of None
+    // simply drops that flag while always leaving a web flag.
+    #[test]
+    fn create_pr_args_orders_base_then_draft_then_web() {
+        // No base, no draft, default web.
+        assert_eq!(
+            create_pr_args(None, false, false),
+            vec!["--web".to_string()]
+        );
+        // A base comes first, then draft, then no-web when requested.
+        assert_eq!(
+            create_pr_args(Some("develop"), true, true),
+            vec![
+                "--base".to_string(),
+                "develop".to_string(),
+                "--draft".to_string(),
+                "--no-web".to_string(),
+            ]
+        );
+        // A base without draft still ends with exactly one web flag.
+        assert_eq!(
+            create_pr_args(Some("main"), false, false),
+            vec![
+                "--base".to_string(),
+                "main".to_string(),
+                "--web".to_string()
+            ]
+        );
+        // Draft without base has no --base, still exactly one web flag.
+        assert_eq!(
+            create_pr_args(None, true, false),
+            vec!["--draft".to_string(), "--web".to_string()]
+        );
     }
 }
