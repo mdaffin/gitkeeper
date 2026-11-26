@@ -322,6 +322,31 @@ mod tests {
         assert_eq!(rows[1].subject, "Remove noise");
     }
 
+    #[test]
+    fn parse_commits_in_range_builds_frozen_record() {
+        let blob = "abc1234567890»¦«1699999999»¦«dev@example.com»¦«First fix\ndef9876543210»¦«1700000000»¦«dev@example.com»¦«Second fix\n";
+        let rows = parse_commits_in_range(blob);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            CommitInfo {
+                sha: "abc1234567890".to_string(),
+                timestamp: "1699999999".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "First fix".to_string(),
+            }
+        );
+        assert_eq!(
+            rows[1],
+            CommitInfo {
+                sha: "def9876543210".to_string(),
+                timestamp: "1700000000".to_string(),
+                email: "dev@example.com".to_string(),
+                subject: "Second fix".to_string(),
+            }
+        );
+    }
+
     // branch_worktree_dir just joins data_dir with the branch name, so it reads the real repo's
     // data_dir through the shell-out — run it under the cwd lock.
     #[test]

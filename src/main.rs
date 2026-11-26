@@ -1496,31 +1496,6 @@ mod tests {
         assert!(patch_ids(&[]).is_empty());
     }
 
-    #[test]
-    fn parse_commits_in_range_builds_frozen_record() {
-        let blob = "abc1234567890»¦«1699999999»¦«dev@example.com»¦«First fix\ndef9876543210»¦«1700000000»¦«dev@example.com»¦«Second fix\n";
-        let rows = parse_commits_in_range(blob);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(
-            rows[0],
-            CommitInfo {
-                sha: "abc1234567890".to_string(),
-                timestamp: "1699999999".to_string(),
-                email: "dev@example.com".to_string(),
-                subject: "First fix".to_string(),
-            }
-        );
-        assert_eq!(
-            rows[1],
-            CommitInfo {
-                sha: "def9876543210".to_string(),
-                timestamp: "1700000000".to_string(),
-                email: "dev@example.com".to_string(),
-                subject: "Second fix".to_string(),
-            }
-        );
-    }
-
     // format_branch_notes builds the bracketed note: dirty first, then sync state, then a PR note,
     // joined with ", " inside brackets. Empty notes (pushed with no other state) still render [].
     #[test]
