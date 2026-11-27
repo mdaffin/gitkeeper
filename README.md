@@ -1,0 +1,247 @@
+# gitkeeper
+
+Work on one branch. Split off pull requests from individual commits — no
+constant branch switching required.
+
+Most git workflows push you onto a new branch for every pull request, checking it
+out, switching away, coming back, checking out the next one. gitkeeper keeps you on
+your main branch the whole time and cherry-picks commits onto branches on demand.
+
+You commit your work as usual. When you want a pull request you select the commits
+that belong in it, and gitkeeper creates the branch (in its own worktree), pushes
+it, and opens the PR against GitHub — all from where you're sitting. The commits
+stay on your main branch, so nothing leaves it. That means you can keep other
+work in progress while waiting for it to be reviewed, or jump to a completely
+different area to fix a bug or create a hotfix.
+
+## Requirements
+
+- [git](https://git-scm.com/)
+- [gh](https://cli.github.com/) and a login (`gh auth login`) — only if you use the
+  PR features. `gk status` and basic branch management work without it.
+
+## Install
+
+Build and install from source with cargo:
+
+```sh
+cargo install --path .
+```
+
+Or, if you use Nix:
+
+```sh
+nix run . -- cherry-pick --help   # run it directly
+nix build .                     # or build a release binary
+```
+
+## Concepts
+
+- **Single branch workflow.** Everything you build on lives on your default
+  branch (your "main" branch). You never switch away to make a change.
+- **Branch.** A stack of commits picked off your main branch, managed entirely by
+  gitkeeper. Each lives in its own `git worktree`, so you never have a dirty
+  working tree just to be _on_ a branch.
+- **Stacked PRs.** A chain of branches, each based on the one before and each with
+  a single commit. Useful when finishing a feature needs a refactor first — raise
+  the refactor in isolation, then your feature on top of it, without juggling
+  worktrees.
+- **Rebuild.** Because branches are built by picking commits off your main branch,
+  gitkeeper can rebuild them. If you amend or reorder a commit on main, or pull new
+  history, the branches follow it when you update.
+- **No need to stash.** You don't need to stash pending changes just to switch tasks
+  or get a quick hotfix out. Leave what you were working on, do the hotfix, then
+  commit it and create a branch and PR — never needing to check out a worktree.
+
+## The common workflow
+
+Do all your work on your default branch. Create a branch and open a PR whenever you
+need one:
+
+```sh
+# Work on your main branch as usual
+git add -p
+git commit
+
+git add -p
+git commit
+
+# Pick selected commits, create a branch for them, and open a PR
+gk cherry-pick --create-branch --pr
+
+# Keep working on main
+git add -p
+git commit
+
+# Open another PR
+gk cherry-pick --create-branch --pr
+
+# See what's going on
+gk status
+
+# Open a third PR
+gk cherry-pick --create-branch --pr
+gk status
+
+# Pull main, then update every branch from it and delete the ones that merged
+gk update --prune
+gk status
+```
+
+## Stacked PRs
+
+Raise a series of branches, each on top of the last, as a stack of PRs:
+
+```sh
+git add -p
+git commit
+git add -p
+git commit
+
+gk cherry-pick --create-branch --pr --stacked-prs
+gk status
+```
+
+This is handy when you discover you need a smaller change before the bigger one. Do
+the refactor, commit it, and raise it as its own PR. While that's being reviewed,
+continue with the feature it enables — all from the same worktree, on your main
+branch. No checking out branches, no switching away.
+
+## Commands
+
+### `gk cherry-pick`
+
+Select commits from your main branch and apply them onto a branch.
+
+This is the heart of gitkeeper. If you don't pass commits explicitly, it shows an
+interactive list so you can pick which ones to include.
+
+| Flag              | Short | Description                                                                                                                                                                          |
+| ----------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--branch`        | `-b`  | The branch to cherry-pick onto. Prompted for if omitted.                                                                                                                             |
+| `--create-branch` | `-c`  | Create the branch and its worktree before the cherry-pick.                                                                                                                           |
+| `--stack`         | `-s`  | Base the new branch on this one, enabling stacked PRs in `gh`.                                                                                                                       |
+| `--push`          | `-p`  | Push the branch to the remote.                                                                                                                                                       |
+| `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                              |
+| `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                     |
+| `--no-web`        |       | Create the PR directly instead of opening it in the browser.                                                                                                                         |
+| `--stacked-prs`   |       | Create a branch and PR for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix. |
+| `--force`         | `-f`  | Force branch creation and pushing.                                                                                                                                                   |
+| `commits`         |       | Commits to cherry-pick, e.g. the hash or range. Omitted, or `--empty`, for the interactive picker.                                                                                   |
+
+### `gk pr`
+
+Push an existing branch and open a GitHub PR for it.
+
+| Flag       | Short | Description                                                       |
+| ---------- | ----- | ----------------------------------------------------------------- |
+| `--branch` | `-b`  | The branch to open a PR for. Prompted for if omitted.             |
+| `--base`   |       | What the PR targets. Defaults to the branch the PR is stacked on. |
+| `--draft`  |       | Create the PR as a draft.                                         |
+| `--no-web` |       | Create the PR directly instead of opening it in the browser.      |
+| `--force`  | `-f`  | Push with `--force-with-lease`.                                   |
+
+### `gk push`
+
+Push a gitkeeper-managed branch to the remote.
+
+| Flag       | Short | Description                                  |
+| ---------- | ----- | -------------------------------------------- |
+| `--branch` | `-b`  | The branch to push. Prompted for if omitted. |
+| `--force`  | `-f`  | Push with `--force-with-lease`.              |
+
+### `gk update`
+
+Pull your main branch, then rebuild every gitkeeper branch by re-picking its
+commits from it, so they track changes, amend, and merges on main.
+
+| Flag            | Short | Description                                                                        |
+| --------------- | ----- | ---------------------------------------------------------------------------------- |
+| `--remote`      | `-r`  | The remote the branches belong to. Defaults to `origin`.                           |
+| `--interactive` | `-i`  | Show a list of commits to edit before rebasing main.                               |
+| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits. |
+| `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                |
+| `--prune`       |       | Remove empty or already-merged branches instead of updating them.                  |
+| `branches`      |       | Limit the update to main and these branches. Defaults to all branches.             |
+
+### `gk status`
+
+Show all gitkeeper worktrees and which commits each one holds, with short notes on
+whether it is uncommitted, ahead/behind its remote branch, and the state of its PR.
+
+### `gk create`
+
+Add a new gitkeeper-managed branch and worktree.
+
+### `gk remove`
+
+Remove a gitkeeper-managed branch and worktree.
+
+| Flag       | Short | Description                                                         |
+| ---------- | ----- | ------------------------------------------------------------------- |
+| `--empty`  | `-e`  | Remove all empty branches and worktrees.                            |
+| `--force`  | `-f`  | Delete even if the branch has unmerged commits or a dirty worktree. |
+| `branches` |       | Specific branches to remove.                                        |
+
+### `gk reparent`
+
+Change the branch a stacked branch is based on, then rebuild it and the branches
+stacked on top.
+
+| Flag          | Short | Description                                                        |
+| ------------- | ----- | ------------------------------------------------------------------ |
+| `--branch`    | `-b`  | The stacked branch to reparent. Prompted for if omitted.           |
+| `--onto`      |       | The new parent branch. Defaults to the default branch.             |
+| `--no-update` |       | Only change the parent, leaving the rebuild to `gk update`.        |
+| `--push`      | `-p`  | Push each rebuilt branch with `--force-with-lease`.                |
+| `--force`     | `-f`  | Rebuild even if the branch has commits not on main, dropping them. |
+
+### `gk list`
+
+List the branches gitkeeper manages.
+
+### `gk rebase`
+
+Rebase your main worktree onto an upstream branch.
+
+| Flag            | Short | Description                                                         |
+| --------------- | ----- | ------------------------------------------------------------------- |
+| `--branch`      | `-b`  | The branch to rebase onto. Defaults to the detected default branch. |
+| `--remote`      | `-r`  | The remote to pull from. Defaults to `origin`.                      |
+| `--interactive` | `-i`  | Edit the commits before rebasing.                                   |
+
+### `gk run-in`
+
+Run a git command inside the worktree of a specific branch.
+
+```sh
+gk run-in my-feature log --oneline -5
+```
+
+## Managing branches
+
+Every branch gitkeeper creates lives in its own worktree inside the repository's
+`.git/gitkeeper/` directory. This allows various git commands to work on branches
+that would normally require the worktree to be checked out. There's no need to switch
+to these worktrees yourself, since `gk` runs the commands inside them as needed.
+
+- **Pick, don't edit.** A branch's history is rebuilt by re-picking commits off
+  your main branch, so the branch never keeps commits that main doesn't. That
+  means `gk update` can pick up amendments and reorders on main.
+- **Safety.** By default `gk update` and `gk remove` refuse to touch a branch that
+  has commits not on main, and `gk remove` won't delete a branch with uncommitted
+  changes. Use `--force` when you mean it.
+
+## Frequently asked questions
+
+**Do I need to checkout branches?**
+No. Work entirely on your main branch. gitkeeper owns the branches and their
+worktrees for you.
+
+**Can I commit directly on my main branch?**
+Yes. Main is just your normal working branch. `gk` never moves it out from under
+you; it only picks commits _off_ it for the branches it manages.
+
+**Can I use branches outside of gitkeeper?**
+Yes, but only gitkeeper-managed worktrees are tracked and auto-detected. Run
+`gk list` to see what it manages.
