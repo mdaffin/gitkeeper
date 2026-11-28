@@ -31,6 +31,8 @@
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
           };
+
+          # The project's primary (default) toolchain.
           toolchain =
             if toolchainFile != null then
               pkgs.rust-bin.fromRustupToolchainFile toolchainFile
@@ -41,11 +43,23 @@
                   "rustfmt"
                 ];
               };
+
+          nightly = pkgs.rust-bin.nightly.latest.default.override {
+            extensions = [
+              "rust-src"
+              "rustfmt"
+            ];
+          };
+
+          cargoNightly = pkgs.writeShellScriptBin "cargo-nightly" ''
+            exec env PATH=${nightly}/bin:"$PATH" ${nightly}/bin/cargo "$@"
+          '';
         in
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
               toolchain
+              cargoNightly
               openssl
               pkg-config
               git
