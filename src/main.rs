@@ -69,16 +69,6 @@ fn status(
 }
 
 #[allow(unused)]
-/// The default branch for the given remote
-#[command]
-fn default_branch(
-    /// The remote the branch belongs to
-    remote: String,
-) {
-    unimplemented!()
-}
-
-#[allow(unused)]
 /// Pick commits from master and apply them on a branch
 #[command]
 fn cherry_pick(
