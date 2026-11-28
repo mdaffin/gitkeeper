@@ -112,7 +112,7 @@ impl Iterator for ManagedWorktrees<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+mod basic_tests {
     use crate::GitKeeper;
     use crate::testutil::{Branch, TestRepo};
     use quickcheck_macros::quickcheck;
@@ -160,6 +160,41 @@ mod tests {
     }
 
     #[test]
+    fn discover_fails_outside_a_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(GitKeeper::discover(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn discover_from_nested_subdirectory_finds_parent_repo() {
+        let repo = TestRepo::new("main");
+        let wt = repo.add_worktree("wta");
+        let nested = wt.join("deep/nested/dir");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let gk = GitKeeper::discover(&nested).unwrap();
+        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
+        assert_eq!(gk.current_branch().unwrap(), "wta");
+    }
+
+    #[test]
+    fn current_branch_is_head_when_detached() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["switch", "--detach"]);
+        assert_eq!(
+            repo.keeper().current_branch().unwrap(),
+            "HEAD",
+            "current_branch() reports \"HEAD\" on a detached head, like `git rev-parse --abbrev-ref HEAD`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod managed_worktrees_tests {
+    use crate::GitKeeper;
+    use crate::testutil::TestRepo;
+
+    #[test]
     fn managed_worktrees_are_listed_from_within_a_managed_worktree() {
         let repo = TestRepo::new("main");
         repo.add_worktree("wta");
@@ -173,17 +208,6 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, vec!["wta".to_string(), "wtb".to_string()]);
-    }
-
-    #[test]
-    fn current_branch_is_head_when_detached() {
-        let repo = TestRepo::new("main");
-        repo.git_run(&["switch", "--detach"]);
-        assert_eq!(
-            repo.keeper().current_branch().unwrap(),
-            "HEAD",
-            "current_branch() reports \"HEAD\" on a detached head, like `git rev-parse --abbrev-ref HEAD`"
-        );
     }
 
     #[test]
@@ -245,23 +269,28 @@ mod tests {
     }
 
     #[test]
-    fn discover_fails_outside_a_repository() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(GitKeeper::discover(tmp.path()).is_err());
-    }
-
-    #[test]
-    fn discover_from_nested_subdirectory_finds_parent_repo() {
+    fn worktree_under_gitkeeper_prefixed_sibling_dir_is_not_managed() {
         let repo = TestRepo::new("main");
-        let wt = repo.add_worktree("wta");
-        let nested = wt.join("deep/nested/dir");
-        std::fs::create_dir_all(&nested).unwrap();
+        repo.add_worktree("wta");
+        // Shares the "gitkeeper" string prefix with data_dir(), but is a different
+        // path component: it must not match component-wise.
+        repo.add_unmanaged_worktree(".git/gitkeeper-evil/thing", "evil");
 
-        let gk = GitKeeper::discover(&nested).unwrap();
-        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
-        assert_eq!(gk.current_branch().unwrap(), "wta");
+        let found: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .map(|wt| wt.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        assert_eq!(found, vec!["wta".to_string()]);
     }
+}
 
+#[cfg(test)]
+mod commits_in_range_tests {
+    use crate::GitKeeper;
+    use crate::testutil::{Branch, TestRepo};
+    use quickcheck_macros::quickcheck;
     #[test]
     fn commits_in_range_is_empty_when_from_equals_to() {
         let repo = TestRepo::new("main");
@@ -374,22 +403,5 @@ mod tests {
             commits[0].summary().unwrap().expect("commit has a summary"),
             "extra"
         );
-    }
-
-    #[test]
-    fn worktree_under_gitkeeper_prefixed_sibling_dir_is_not_managed() {
-        let repo = TestRepo::new("main");
-        repo.add_worktree("wta");
-        // Shares the "gitkeeper" string prefix with data_dir(), but is a different
-        // path component: it must not match component-wise.
-        repo.add_unmanaged_worktree(".git/gitkeeper-evil/thing", "evil");
-
-        let found: Vec<String> = repo
-            .keeper()
-            .managed_worktrees()
-            .unwrap()
-            .map(|wt| wt.unwrap().name().unwrap().unwrap().to_string())
-            .collect();
-        assert_eq!(found, vec!["wta".to_string()]);
     }
 }
