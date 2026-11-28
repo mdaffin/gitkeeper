@@ -9,18 +9,66 @@
 
 use defcmd::command;
 
+#[cfg(test)]
+mod testutil;
+
+mod gitkeeper;
+use gitkeeper::GitKeeper;
+
 /// The default entry point. Calls `main status`.
 #[command]
-fn main() {
-    status()
+fn main(
+    /// The remote whose default branch is used as the base
+    #[flag(-r)]
+    #[default("origin")]
+    remote: String,
+) -> Result<(), git2::Error> {
+    status(remote)
 }
 
 /// Display all gitkeeper worktrees with which commits are on them
 #[command]
-fn status() {
-    unimplemented!()
+fn status(
+    /// The remote whose default branch is used as the base
+    #[flag(-r)]
+    #[default("origin")]
+    remote: String,
+) -> Result<(), git2::Error> {
+    fn print_commits(repo: &GitKeeper, from: &str, to: &str) -> Result<(), git2::Error> {
+        for commit in repo.commits_in_range(from, to)? {
+            let commit = commit?;
+            println!(
+                "{}: {}",
+                commit.as_object().short_id()?.as_str()?,
+                commit.summary()?.unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+
+    let repo = GitKeeper::discover(".")?;
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
+
+    println!("==== {} ====", repo.current_branch()?);
+    print_commits(&repo, &remote_head, "HEAD")?;
+
+    // TODO fetch PR status and other branch details
+
+    for worktree in repo.managed_worktrees()? {
+        let worktree = worktree?;
+        let worktree_name = worktree.name()?.unwrap_or_default();
+        println!("\n==== {} ====", worktree_name);
+        print_commits(
+            &repo,
+            &remote_head,
+            &format!("worktrees/{worktree_name}/HEAD"),
+        )?;
+    }
+
+    Ok(())
 }
 
+#[allow(unused)]
 /// The default branch for the given remote
 #[command]
 fn default_branch(
@@ -30,6 +78,7 @@ fn default_branch(
     unimplemented!()
 }
 
+#[allow(unused)]
 /// Pick commits from master and apply them on a branch
 #[command]
 fn cherry_pick(
@@ -63,10 +112,13 @@ fn cherry_pick(
     /// List of commits to cherry pick. If omitted then an interactive list is given to select the branches.
     #[rest]
     commits: Vec<String>,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Push a branch that is managed by gitkeeper to the remote
 #[command]
 fn push(
@@ -76,10 +128,13 @@ fn push(
     /// Push with --force-with-lease
     #[flag(-f)]
     force: bool,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Push a branch that is managed by gitkeeper and create a github pr for it
 #[command]
 fn pr(
@@ -102,12 +157,14 @@ fn pr(
     unimplemented!()
 }
 
+#[allow(unused)]
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(branch: String) {
     unimplemented!()
 }
 
+#[allow(unused)]
 /// Remove a branch and worktree that is managed by gitkeeper
 #[command]
 fn remove(
@@ -120,10 +177,13 @@ fn remove(
     /// Specific branches to remove
     #[rest]
     branch: Vec<String>,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
 #[command]
 fn reparent(
@@ -142,16 +202,22 @@ fn reparent(
     /// Rebuild branches even if they have commits that are not on main, dropping those commits
     #[flag(-f)]
     force: bool,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// List gk managed branches
 #[command]
-fn list() {
-    unimplemented!()
+fn list() -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Update the main branch, then rebuild every gitkeeper branch by re-cherry-picking its commits from it
 #[command]
 fn update(
@@ -174,10 +240,13 @@ fn update(
     /// Remove branches that are empty or already merged upstream instead of updating them
     #[flag]
     prune: bool,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Rebase the main worktree onto an upstream branch
 #[command]
 fn rebase(
@@ -191,12 +260,17 @@ fn rebase(
     /// Make a list of commits and let the user modify these before rebasing
     #[flag(-i)]
     interactive: bool,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
+#[allow(unused)]
 /// Run the git command in the worktree associated with the given branch
 #[command]
-fn run_in(branch: String, #[rest] args: Vec<String>) {
-    unimplemented!()
+fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
