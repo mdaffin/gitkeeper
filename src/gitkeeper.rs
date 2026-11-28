@@ -29,6 +29,22 @@ impl GitKeeper {
         Ok(head.shorthand()?.to_string())
     }
 
+    /// Create a new branch/worktree managed by gitkeeper.
+    pub fn create_branch(&self, name: &str, from: Option<&str>, force: bool) -> Result<()> {
+        if force {
+            unimplemented!();
+        }
+        let path = self.data_dir().join(name);
+
+        let from = from
+            .map(|from| self.inner.find_reference(from))
+            .transpose()?;
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(from.as_ref());
+        self.inner.worktree(name, &path, Some(&options))?;
+        Ok(())
+    }
+
     /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
     /// under [`Self::data_dir`]); other worktrees are filtered out.
     ///

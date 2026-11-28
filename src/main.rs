@@ -143,15 +143,27 @@ fn pr(
     /// Create the PR directly instead of opening it in the browser
     #[flag]
     no_web: bool,
-) {
-    unimplemented!()
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!();
+    Ok(())
 }
 
 #[allow(unused)]
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
-fn create(branch: String) {
-    unimplemented!()
+fn create(
+    /// The name of the branch to create
+    branch: String,
+    /// The branch to base the new one ontop of
+    #[flag]
+    from: Option<String>,
+    /// Force recreation of the branch/worktree if they already exist
+    force: bool,
+) -> Result<(), git2::Error> {
+    let repo = GitKeeper::discover(".")?;
+    repo.create_branch(&branch, from.as_deref(), force)?;
+    Ok(())
 }
 
 #[allow(unused)]
