@@ -47,18 +47,28 @@ impl GitKeeper {
     }
 
     /// Create a new branch/worktree managed by gitkeeper.
+    ///
+    /// If a worktree with this name already exists and `force` is set, it
+    /// is reused: its branch and working tree are reset to the base
+    /// reference. Without `force`, an existing worktree is an error.
     pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
 
-        let base_spec = match from {
-            Some(f) => self.inner.revparse_single(f)?,
-            // TODO this should not be hard coded to origin
-            None => self.inner.revparse_single("refs/remotes/origin/HEAD")?,
-        };
-        let base_commit = base_spec.peel_to_commit()?;
+        let reference = from.unwrap_or("refs/remotes/origin/HEAD");
 
-        if force {}
+        if force {
+            match self.managed_worktree(&worktree_name) {
+                Ok(worktree) => {
+                    worktree.reset_to(reference)?;
+                    return Ok(worktree);
+                }
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                Err(err) => return Err(err),
+            };
+        }
+
+        let base_commit = self.inner.revparse_single(reference)?.peel_to_commit()?;
         let branch_ref = self
             .inner
             .branch(name, &base_commit, force)?
@@ -70,6 +80,15 @@ impl GitKeeper {
         options.reference(Some(&branch_ref));
         let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
         Ok(Worktree::open(worktree)?)
+    }
+
+    /// Load a worktree by name.
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when no worktree has this
+    /// name.
+    pub fn managed_worktree(&self, name: &str) -> Result<Worktree> {
+        let worktree = self.inner.find_worktree(name)?;
+        Worktree::open(worktree)
     }
 
     /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
@@ -381,6 +400,57 @@ mod create_branch_tests {
         assert!(
             err.to_string().contains("exists"),
             "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn errors_when_the_worktree_already_exists() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("feature", None, false).unwrap();
+
+        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("exists"),
+            "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn force_reuses_and_resets_an_existing_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt_path = wt.path().to_path_buf();
+
+        // Move the worktree's branch past origin/main, then dirty it.
+        repo.git_run(&[
+            "-C",
+            wt_path.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "ahead",
+        ]);
+        std::fs::write(wt_path.join("README.md"), "## Modified (uncommitted)").unwrap();
+
+        let again = repo.keeper().create("feature", None, true).unwrap();
+
+        assert_eq!(
+            again.path(),
+            wt_path,
+            "the existing worktree is reused, not recreated"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch is reset to the base reference"
+        );
+        assert!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "status", "--porcelain"])
+                .is_empty(),
+            "the working tree is restored to match the reference"
         );
     }
 
