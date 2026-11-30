@@ -1,0 +1,919 @@
+//! Discover git repositories and enumerate the gitkeeper worktrees they manage.
+
+#[cfg(test)]
+mod testutil;
+use git2::Repository;
+use std::path::{Path, PathBuf};
+type Result<T> = std::result::Result<T, git2::Error>;
+
+/// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
+/// functions report git2 errors uniformly.
+fn io_err_to_git2(err: std::io::Error) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        err.to_string(),
+    )
+}
+
+/// Handle to a git repository and its gitkeeper-managed worktrees.
+pub struct GitKeeper {
+    inner: Repository,
+}
+
+pub struct Worktree {
+    worktree: git2::Worktree,
+    repo: git2::Repository,
+}
+
+impl GitKeeper {
+    /// Discover the repository containing `path` (walking up to the root) and wrap it.
+    pub fn discover(path: impl AsRef<Path>) -> Result<GitKeeper> {
+        Ok(GitKeeper {
+            inner: Repository::discover(path)?,
+        })
+    }
+
+    /// Directory holding this repo's managed worktrees: `.git/gitkeeper` for a
+    /// normal repo, or the parent repo's equivalent when in a worktree.
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.commondir().join("gitkeeper")
+    }
+
+    /// The name of the branch `HEAD` points at, or `"HEAD"` when detached.
+    pub fn current_branch(&self) -> Result<String> {
+        let head = self.inner.head()?;
+        Ok(head.shorthand()?.to_string())
+    }
+
+    /// Create a new branch/worktree managed by gitkeeper.
+    pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
+        let worktree_name = name.replace("/", "-");
+        let path = self.data_dir().join(&worktree_name);
+
+        let base_spec = match from {
+            Some(f) => self.inner.revparse_single(f)?,
+            // TODO this should not be hard coded to origin
+            None => self.inner.revparse_single("refs/remotes/origin/HEAD")?,
+        };
+        let base_commit = base_spec.peel_to_commit()?;
+
+        if force {}
+        let branch_ref = self
+            .inner
+            .branch(name, &base_commit, force)?
+            .into_reference();
+
+        std::fs::create_dir_all(&self.data_dir()).map_err(io_err_to_git2)?;
+
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(Some(&branch_ref));
+        let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
+        Ok(Worktree::open(worktree)?)
+    }
+
+    /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
+    /// under [`Self::data_dir`]); other worktrees are filtered out.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// # let gk = GitKeeper::discover(".")?;
+    /// for worktree in gk.managed_worktrees()? {
+    ///     let worktree = worktree?;
+    ///     println!("{}", worktree.name()?.unwrap_or_default());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn managed_worktrees<'repo>(&'repo self) -> Result<ManagedWorktrees<'repo>> {
+        let names = self.inner.worktrees()?;
+        let len = names.len();
+        Ok(ManagedWorktrees {
+            repo: &self.inner,
+            data_dir: self.data_dir(),
+            names,
+            len,
+            pos: 0,
+        })
+    }
+
+    /// Iterator over commits reachable from `to` but not from `from` — the
+    /// equivalent of `git log <from>..<to>`.
+    ///
+    /// `from` and `to` must be full refnames (e.g. `refs/heads/main`,
+    /// `HEAD`), not revision syntax like `HEAD~3` or shorthand branch names.
+    pub fn commits_in_range<'repo>(
+        &'repo self,
+        from: &str,
+        to: &str,
+    ) -> Result<impl Iterator<Item = Result<git2::Commit<'repo>>>> {
+        let from = self.inner.refname_to_id(from)?;
+        let to = self.inner.refname_to_id(to)?;
+        let mut walk = self.inner.revwalk()?;
+        walk.push(to)?;
+        walk.hide(from)?;
+        Ok(walk.map(move |oid| self.inner.find_commit(oid?)))
+    }
+}
+
+impl Worktree {
+    fn open(worktree: git2::Worktree) -> Result<Worktree> {
+        let repo = git2::Repository::open_from_worktree(&worktree)?;
+        Ok(Worktree { repo, worktree })
+    }
+
+    pub fn name(&self) -> Result<Option<&str>> {
+        self.worktree.name()
+    }
+
+    pub fn path(&self) -> &Path {
+        self.worktree.path()
+    }
+
+    pub fn branch(&self) -> Result<git2::Branch<'_>> {
+        self.repo
+            .find_branch(self.repo.head()?.shorthand()?, git2::BranchType::Local)
+    }
+
+    /// Reset this worktree's branch to point at `reference` (a revparse
+    /// expression such as `origin/main` or a full refname) and restore the
+    /// index and working tree to match it — the equivalent of
+    /// `git reset --hard <ref>`.
+    ///
+    /// Untracked and ignored files are left alone.
+    pub fn reset_to(&self, reference: &str) -> Result<()> {
+        let commit = self.repo.revparse_single(reference)?.peel_to_commit()?;
+        self.repo
+            .reset(commit.as_object(), git2::ResetType::Hard, None)
+    }
+
+    pub fn remove(self) -> Result<()> {
+        let mut branch = self.branch()?;
+        let mut opts = git2::WorktreePruneOptions::new();
+        opts.valid(true).working_tree(true);
+        self.worktree.prune(Some(&mut opts))?;
+        branch.delete()?;
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Worktree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worktree")
+            .field("name", &self.worktree.name().ok().flatten())
+            .field("path", &self.worktree.path())
+            .finish()
+    }
+}
+
+/// [`Iterator`] over the gitkeeper-managed worktrees of a repository,
+/// produced by [`GitKeeper::managed_worktrees`].
+///
+/// Yields one `git2::Worktree` per item (wrapped in `Result`); worktrees
+/// outside the data dir are skipped.
+pub struct ManagedWorktrees<'repo> {
+    repo: &'repo Repository,
+    data_dir: PathBuf,
+    names: git2::string_array::StringArray,
+    len: usize,
+    pos: usize,
+}
+
+impl Iterator for ManagedWorktrees<'_> {
+    type Item = Result<Worktree>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.len {
+            let entry = self.names.get(self.pos);
+            self.pos += 1;
+            let name = match entry {
+                Ok(Some(name)) => name,
+                Ok(None) => unreachable!("index out of range"),
+                Err(e) => return Some(Err(e)),
+            };
+            let worktree = match self.repo.find_worktree(name) {
+                Ok(worktree) => worktree,
+                Err(err) => return Some(Err(err)),
+            };
+            if worktree.path().starts_with(&self.data_dir) {
+                let repo = match git2::Repository::open_from_worktree(&worktree) {
+                    Ok(repo) => repo,
+                    Err(err) => return Some(Err(err)),
+                };
+                return Some(Ok(Worktree {
+                    repo: repo,
+                    worktree: worktree,
+                }));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod basic_tests {
+    use crate::GitKeeper;
+    use crate::testutil::{Branch, TestRepo};
+    use quickcheck_macros::quickcheck;
+
+    #[quickcheck]
+    fn current_branch_matches_active_branch(branch: Branch) {
+        let repo = TestRepo::new(branch.as_ref());
+        assert_eq!(repo.keeper().current_branch().unwrap(), branch.as_ref());
+    }
+
+    #[quickcheck]
+    fn current_branch_matches_active_branch_when_not_on_default(branch: Branch) {
+        let repo = TestRepo::new(if branch.as_ref() != "main" {
+            "main"
+        } else {
+            "master"
+        });
+        repo.git_run(&["switch", "-c", branch.as_ref()]);
+        assert_eq!(repo.keeper().current_branch().unwrap(), branch.as_ref());
+    }
+
+    #[test]
+    fn data_dir_lies_under_commondir() {
+        let repo = TestRepo::new("main");
+        let data_dir = repo.keeper().data_dir();
+        assert_eq!(data_dir, repo.path().join(".git/gitkeeper"));
+    }
+
+    #[test]
+    fn data_dir_from_within_a_managed_worktree_points_at_parent_repo() {
+        let repo = TestRepo::new("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
+    }
+
+    #[test]
+    fn current_branch_from_within_a_managed_worktree_is_the_worktree_branch() {
+        let repo = TestRepo::new("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        assert_eq!(gk.current_branch().unwrap(), "wta");
+    }
+
+    #[test]
+    fn discover_fails_outside_a_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(GitKeeper::discover(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn discover_from_nested_subdirectory_finds_parent_repo() {
+        let repo = TestRepo::new("main");
+        let wt = repo.add_worktree("wta");
+        let nested = wt.join("deep/nested/dir");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let gk = GitKeeper::discover(&nested).unwrap();
+        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
+        assert_eq!(gk.current_branch().unwrap(), "wta");
+    }
+
+    #[test]
+    fn current_branch_is_head_when_detached() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["switch", "--detach"]);
+        assert_eq!(
+            repo.keeper().current_branch().unwrap(),
+            "HEAD",
+            "current_branch() reports \"HEAD\" on a detached head, like `git rev-parse --abbrev-ref HEAD`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod create_branch_tests {
+    use crate::GitKeeper;
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn creates_branch_and_worktree_from_remote_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the new branch is based on the remote default branch"
+        );
+        let wt = repo.path().join(".git/gitkeeper/feature");
+        assert!(
+            wt.join(".git").exists(),
+            "worktree is checked out at data_dir()/feature"
+        );
+        assert!(
+            repo.keeper().managed_worktrees().unwrap().any(|wt| wt
+                .unwrap()
+                .name()
+                .unwrap()
+                .unwrap()
+                == "feature"),
+            "the new worktree is listed by managed_worktrees()"
+        );
+        let gk = GitKeeper::discover(&wt).unwrap();
+        assert_eq!(
+            gk.current_branch().unwrap(),
+            "feature",
+            "the worktree is checked out on the new branch"
+        );
+    }
+
+    #[test]
+    fn bases_on_local_from_when_from_is_given() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // A local commit on main that has NOT been pushed to origin.
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/main"]),
+            "`from` is resolved directly, so the new branch tracks the local branch"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "local main is ahead of origin/main; `from` is not remapped to origin/<from>"
+        );
+    }
+
+    #[test]
+    fn errors_when_the_branch_already_exists() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "feature"]); // branch exists, no worktree
+
+        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("exists"),
+            "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn errors_when_from_has_no_remote_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        assert!(
+            repo.keeper()
+                .create("feature", Some("does-not-exist"), false)
+                .is_err(),
+            "basing on a branch with no origin/<branch> must fail"
+        );
+    }
+
+    #[test]
+    fn errors_when_there_is_no_remote() {
+        let repo = TestRepo::new("main"); // no origin
+
+        assert!(
+            repo.keeper().create("feature", None, false).is_err(),
+            "with no origin, the default base (refs/remotes/origin/HEAD) cannot be resolved"
+        );
+    }
+
+    #[test]
+    fn supports_multi_segment_branch_names() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature/foo", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature/foo"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the multi-segment branch is based on the remote default branch"
+        );
+        let wt = repo.path().join(".git/gitkeeper/feature-foo");
+        assert!(
+            wt.join(".git").exists(),
+            "worktree is checked out at data_dir()/feature-foo"
+        );
+        assert!(
+            repo.keeper().managed_worktrees().unwrap().any(|wt| wt
+                .unwrap()
+                .name()
+                .unwrap()
+                .unwrap()
+                == "feature-foo"),
+            "the worktree is listed by managed_worktrees() with `/` replaced by `-`"
+        );
+    }
+
+    #[test]
+    fn from_within_a_managed_worktree_creates_under_the_parent_data_dir() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        gk.create("feature", None, false).unwrap();
+
+        let expected = repo.path().join(".git/gitkeeper/feature");
+        assert!(
+            expected.join(".git").exists(),
+            "worktree is created under the parent repo's data dir, not inside the worktree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_to_tests {
+    use crate::testutil::TestRepo;
+
+    fn created_feature_wt(repo: &mut TestRepo) -> crate::Worktree {
+        repo.add_origin("main");
+        repo.keeper().create("feature", None, false).unwrap()
+    }
+
+    #[test]
+    fn reset_to_moves_branch_and_worktree_to_reference() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created_feature_wt(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        // Advance the branch past origin/main, then leave a dirty tracked file.
+        repo.git_run(&[
+            "-C",
+            wt,
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "local ahead",
+        ]);
+        std::fs::write(
+            worktree.path().join("README.md"),
+            "## Modified (uncommitted)",
+        )
+        .unwrap();
+
+        worktree.reset_to("origin/main").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch (via HEAD) is reset to origin/main"
+        );
+        assert!(
+            repo.git_stdout(&["-C", wt, "status", "--porcelain"])
+                .is_empty(),
+            "the working tree is restored to match the reference"
+        );
+    }
+
+    #[test]
+    fn reset_to_accepts_full_refname() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created_feature_wt(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        repo.git_run(&[
+            "-C",
+            wt,
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "local ahead",
+        ]);
+        repo.git_run(&["branch", "base", "origin/main"]);
+
+        worktree.reset_to("refs/heads/base").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "a full refname is accepted as the reference"
+        );
+    }
+
+    #[test]
+    fn reset_to_leaves_untracked_files_alone() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created_feature_wt(&mut repo);
+        let wt_path = worktree.path().to_path_buf();
+        let wt = wt_path.to_str().unwrap();
+
+        repo.git_run(&[
+            "-C",
+            wt,
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "local ahead",
+        ]);
+        std::fs::write(wt_path.join("untracked.txt"), "keep me").unwrap();
+
+        worktree.reset_to("origin/main").unwrap();
+
+        assert!(
+            wt_path.join("untracked.txt").exists(),
+            "untracked files survive a hard reset"
+        );
+    }
+
+    #[test]
+    fn reset_to_errors_when_reference_does_not_resolve() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created_feature_wt(&mut repo);
+
+        assert!(
+            worktree.reset_to("refs/heads/does-not-exist").is_err(),
+            "an unresolvable reference must fail"
+        );
+    }
+}
+
+#[cfg(test)]
+mod worktree_tests {
+    use crate::{GitKeeper, Worktree, testutil::TestRepo};
+
+    fn created(repo: &mut TestRepo, name: &str) -> Worktree {
+        repo.add_origin("main");
+        repo.keeper().create(name, None, false).unwrap()
+    }
+
+    fn branch_exists(repo: &TestRepo, branch: &str) -> bool {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &format!("refs/heads/{branch}")])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        out.status.success()
+    }
+
+    #[test]
+    fn name_and_path_point_at_the_created_worktree() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+
+        assert_eq!(wt.name().unwrap().unwrap(), "feature");
+        assert_eq!(
+            wt.path(),
+            repo.path().join(".git/gitkeeper/feature"),
+            "path is data_dir()/name"
+        );
+    }
+
+    #[test]
+    fn name_is_the_flattened_name_for_multi_segment_branches() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature/foo");
+
+        assert_eq!(wt.name().unwrap().unwrap(), "feature-foo");
+    }
+
+    #[test]
+    fn branch_is_the_branch_the_worktree_is_checked_out_on() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+
+        assert_eq!(
+            wt.branch().unwrap().name().unwrap().unwrap(),
+            "feature",
+            "branch() returns the worktree's local branch"
+        );
+    }
+
+    #[test]
+    fn branch_errors_when_the_worktree_is_detached() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+        repo.git_run(&["-C", wt.path().to_str().unwrap(), "switch", "--detach"]);
+
+        let wt = GitKeeper::discover(wt.path())
+            .unwrap()
+            .managed_worktrees()
+            .unwrap()
+            .map(|w| w.unwrap())
+            .find(|w| w.name().unwrap().unwrap() == "feature")
+            .unwrap();
+
+        assert!(
+            wt.branch().is_err(),
+            "a detached worktree has no local branch"
+        );
+    }
+
+    #[test]
+    fn remove_deletes_the_branch_worktree_and_its_directory() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+        let path = wt.path().to_path_buf();
+
+        wt.remove().unwrap();
+
+        assert!(!path.exists(), "the worktree directory is removed");
+        assert!(
+            !branch_exists(&repo, "feature"),
+            "the worktree's branch is deleted"
+        );
+        let names: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .map(|w| w.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        assert!(names.is_empty(), "the worktree is no longer listed");
+    }
+
+    #[test]
+    fn remove_only_affects_that_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let a = repo.keeper().create("feature/a", None, false).unwrap();
+        let b = repo.keeper().create("feature/b", None, false).unwrap();
+        let b_path = b.path().to_path_buf();
+
+        a.remove().unwrap();
+
+        assert!(b_path.exists(), "a sibling worktree's directory survives");
+        assert!(
+            branch_exists(&repo, "feature/b"),
+            "a sibling worktree's branch survives"
+        );
+        let names: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .map(|w| w.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["feature-b".to_string()]);
+    }
+
+    #[test]
+    fn remove_the_current_worktree() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+        let gk = GitKeeper::discover(wt.path()).unwrap();
+        let wt = gk
+            .managed_worktrees()
+            .unwrap()
+            .map(|w| w.unwrap())
+            .find(|w| w.name().unwrap().unwrap() == "feature")
+            .unwrap();
+
+        wt.remove().unwrap();
+
+        assert!(
+            !branch_exists(&repo, "feature"),
+            "removing the current worktree still deletes its branch"
+        );
+        let names: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .map(|w| w.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        assert!(names.is_empty(), "the worktree is gone from the list");
+    }
+
+    #[test]
+    fn remove_on_a_dirty_worktree() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+        std::fs::write(wt.path().join("README.md"), "uncommitted").unwrap();
+
+        let res = wt.remove();
+        let out = std::process::Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        println!("remove(dirty) result: {res:?}\nworktree list after:\n{}", String::from_utf8_lossy(&out.stdout));
+    }
+}
+
+#[cfg(test)]
+mod managed_worktrees_tests {
+    use crate::GitKeeper;
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn managed_worktrees_are_listed_from_within_a_managed_worktree() {
+        let repo = TestRepo::new("main");
+        repo.add_worktree("wta");
+        let wtb = repo.add_worktree("wtb");
+
+        let gk = GitKeeper::discover(&wtb).unwrap();
+        let mut found: Vec<String> = gk
+            .managed_worktrees()
+            .unwrap()
+            .map(|wt| wt.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["wta".to_string(), "wtb".to_string()]);
+    }
+
+    #[test]
+    fn no_worktrees_yields_nothing() {
+        let repo = TestRepo::new("main");
+        let collected: Vec<_> = repo.keeper().managed_worktrees().unwrap().collect();
+        assert!(collected.is_empty(), "expected no managed worktrees");
+    }
+
+    #[test]
+    fn managed_worktrees_with_managed_and_unmanaged_present() {
+        let repo = TestRepo::new("main");
+        let managed_worktrees = ["wta", "wtb", "wtc"].map(|name| repo.add_worktree(name));
+        let unmanaged_worktrees = [
+            repo.add_unmanaged_worktree("ext", "feature"),
+            repo.add_unmanaged_worktree("foo", "foo"),
+            repo.add_unmanaged_worktree("baz", "asd"),
+            repo.add_unmanaged_worktree("bar", "bar"),
+        ];
+
+        let mut found_worktrees: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .filter_map(|wt| wt.unwrap().name().unwrap().map(|s| s.to_string()))
+            .collect();
+        found_worktrees.sort();
+
+        let unmanaged_names: Vec<String> = unmanaged_worktrees
+            .iter()
+            .map(|u| u.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            found_worktrees
+                .iter()
+                .all(|name| !unmanaged_names.contains(name)),
+            "unmanaged external worktrees {unmanaged_names:?} should be filtered out"
+        );
+
+        let mut managed_names: Vec<String> = managed_worktrees
+            .iter()
+            .map(|u| u.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        managed_names.sort();
+        assert_eq!(
+            found_worktrees, managed_names,
+            "managed external worktrees {managed_names:?} should all be returned with no extras"
+        );
+
+        let data_dir = repo.keeper().data_dir();
+        for w in repo.keeper().managed_worktrees().unwrap() {
+            let w = w.unwrap();
+            assert!(
+                w.path().starts_with(&data_dir),
+                "returned worktree is not under data_dir()"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_under_gitkeeper_prefixed_sibling_dir_is_not_managed() {
+        let repo = TestRepo::new("main");
+        repo.add_worktree("wta");
+        // Shares the "gitkeeper" string prefix with data_dir(), but is a different
+        // path component: it must not match component-wise.
+        repo.add_unmanaged_worktree(".git/gitkeeper-evil/thing", "evil");
+
+        let found: Vec<String> = repo
+            .keeper()
+            .managed_worktrees()
+            .unwrap()
+            .map(|wt| wt.unwrap().name().unwrap().unwrap().to_string())
+            .collect();
+        assert_eq!(found, vec!["wta".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod commits_in_range_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn commits_in_range_is_empty_when_from_equals_to() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+
+        let gk = repo.keeper();
+        let commits: Vec<_> = gk.commits_in_range("HEAD", "HEAD").unwrap().collect();
+        assert!(commits.is_empty(), "range with from == to must be empty");
+    }
+
+    #[test]
+    fn commits_in_range_lists_only_commits_unique_to_to_newest_first() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+        repo.write_file("c.txt", "3");
+        repo.commit_all("third");
+        // `commits_in_range` only accepts full refnames, so mark the start
+        // of the range with a branch.
+        repo.git_run(&["branch", "base", "HEAD~3"]);
+
+        let gk = repo.keeper();
+        let summaries: Vec<String> = gk
+            .commits_in_range("refs/heads/base", "HEAD")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(summaries, vec!["third", "second", "first"]);
+    }
+
+    #[test]
+    fn commits_in_range_excludes_commits_only_on_from() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["switch", "-q", "-c", "side"]);
+        repo.write_file("side.txt", "1");
+        repo.commit_all("on side");
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.write_file("main.txt", "1");
+        repo.commit_all("on main");
+
+        let gk = repo.keeper();
+        let only_on_main: Vec<String> = gk
+            .commits_in_range("refs/heads/side", "refs/heads/main")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(only_on_main, vec!["on main"]);
+
+        let only_on_side: Vec<String> = gk
+            .commits_in_range("refs/heads/main", "refs/heads/side")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(only_on_side, vec!["on side"]);
+    }
+
+    #[test]
+    fn commits_in_range_errors_when_refname_does_not_exist() {
+        let repo = TestRepo::new("main");
+        assert!(
+            repo.keeper()
+                .commits_in_range("worktrees/nonexistent/HEAD", "HEAD")
+                .is_err()
+        );
+        assert!(
+            repo.keeper()
+                .commits_in_range("refs/remotes/origin/HEAD", "HEAD")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn commits_in_range_with_worktree_ref() {
+        let repo = TestRepo::new("main");
+        let wt = repo.add_worktree("wta");
+        let wt_str = wt.to_str().unwrap();
+        repo.git_run(&["-C", wt_str, "commit", "--allow-empty", "-q", "-m", "extra"]);
+
+        let gk = repo.keeper();
+        let commits: Vec<_> = gk
+            .commits_in_range("HEAD", "worktrees/wta/HEAD")
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].summary().unwrap().expect("commit has a summary"),
+            "extra"
+        );
+    }
+}

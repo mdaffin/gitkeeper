@@ -7,13 +7,18 @@ use std::process::Command;
 /// Owns a real, freshly initialized git repository living under a tempdir.
 pub struct TestRepo {
     tmp: tempfile::TempDir,
+    /// Bare repos acting as `origin` remotes, kept alive for the test's lifetime.
+    origins: Vec<tempfile::TempDir>,
 }
 
 impl TestRepo {
     /// Create a repo with one commit on `default_branch` with a single commit on it.
     pub fn new(default_branch: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = TestRepo { tmp };
+        let repo = TestRepo {
+            tmp,
+            origins: Vec::new(),
+        };
 
         repo.git_run(&["init", "-q", "-b", default_branch]);
         repo.git_run(&["config", "user.email", "test@example.com"]);
@@ -61,6 +66,22 @@ impl TestRepo {
         );
     }
 
+    /// Run a (read-only) git command and return its trimmed stdout.
+    pub fn git_stdout(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(self.tmp.path())
+            .output()
+            .expect("failed to spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
     /// Create a new branch and worktree under .git/gitkeeper/NAME
     pub fn add_worktree(&self, name: &str) -> PathBuf {
         self.add_unmanaged_worktree(Path::new(".git/gitkeeper").join(name), name)
@@ -72,6 +93,31 @@ impl TestRepo {
         let str_path = path.to_str().unwrap();
         self.git_run(&["worktree", "add", "-q", "-B", branch, str_path]);
         path
+    }
+
+    /// Add a bare `origin` remote, push `branch` to it and set the remote's HEAD,
+    /// so `refs/remotes/origin/<branch>` and `refs/remotes/origin/HEAD` exist
+    /// (the state left behind by a `git clone`).
+    pub fn add_origin(&mut self, branch: &str) {
+        let origin = tempfile::tempdir().unwrap();
+        let origin_path = origin.path();
+
+        let out = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(origin_path)
+            .output()
+            .expect("failed to spawn git");
+        assert!(
+            out.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        self.git_run(&["remote", "add", "origin", origin_path.to_str().unwrap()]);
+        self.git_run(&["push", "-q", "origin", branch]);
+        self.git_run(&["fetch", "-q", "origin"]);
+        self.git_run(&["remote", "set-head", "origin", branch]);
+        self.origins.push(origin);
     }
 }
 

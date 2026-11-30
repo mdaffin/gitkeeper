@@ -8,11 +8,6 @@
 #![warn(missing_docs)]
 
 use defcmd::command;
-
-#[cfg(test)]
-mod testutil;
-
-mod gitkeeper;
 use gitkeeper::GitKeeper;
 
 /// The default entry point. Calls `main status`.
@@ -159,10 +154,11 @@ fn create(
     #[flag]
     from: Option<String>,
     /// Force recreation of the branch/worktree if they already exist
+    #[flag]
     force: bool,
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
-    repo.create_branch(&branch, from.as_deref(), force)?;
+    repo.create(&branch, from.as_deref(), force)?;
     Ok(())
 }
 
