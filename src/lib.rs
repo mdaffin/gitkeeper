@@ -148,7 +148,26 @@ impl Worktree {
             .reset(commit.as_object(), git2::ResetType::Hard, None)
     }
 
-    pub fn remove(self) -> Result<()> {
+    /// Remove this worktree: its entry, its working-tree directory, and the
+    /// branch it is checked out on.
+    ///
+    /// Without `force`, this refuses when the worktree has uncommitted
+    /// changes or untracked files — like `git worktree remove` with or
+    /// without `--force`.
+    pub fn remove(self, force: bool) -> Result<()> {
+        if !force {
+            if !self.repo.statuses(None)?.is_empty() {
+                return Err(git2::Error::new(
+                    git2::ErrorCode::GenericError,
+                    git2::ErrorClass::Worktree,
+                    format!(
+                        "cannot remove {}: the worktree has uncommitted changes or untracked files; use force to remove it anyway",
+                        self.worktree.name()?.unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+
         let mut branch = self.branch()?;
         let mut opts = git2::WorktreePruneOptions::new();
         opts.valid(true).working_tree(true);
@@ -619,7 +638,7 @@ mod worktree_tests {
         let wt = created(&mut repo, "feature");
         let path = wt.path().to_path_buf();
 
-        wt.remove().unwrap();
+        wt.remove(false).unwrap();
 
         assert!(!path.exists(), "the worktree directory is removed");
         assert!(
@@ -643,7 +662,7 @@ mod worktree_tests {
         let b = repo.keeper().create("feature/b", None, false).unwrap();
         let b_path = b.path().to_path_buf();
 
-        a.remove().unwrap();
+        a.remove(false).unwrap();
 
         assert!(b_path.exists(), "a sibling worktree's directory survives");
         assert!(
@@ -671,7 +690,7 @@ mod worktree_tests {
             .find(|w| w.name().unwrap().unwrap() == "feature")
             .unwrap();
 
-        wt.remove().unwrap();
+        wt.remove(false).unwrap();
 
         assert!(
             !branch_exists(&repo, "feature"),
@@ -687,18 +706,37 @@ mod worktree_tests {
     }
 
     #[test]
-    fn remove_on_a_dirty_worktree() {
+    fn remove_refuses_a_dirty_worktree_without_force() {
         let mut repo = TestRepo::new("main");
         let wt = created(&mut repo, "feature");
-        std::fs::write(wt.path().join("README.md"), "uncommitted").unwrap();
+        let path = wt.path().to_path_buf();
+        std::fs::write(path.join("README.md"), "uncommitted").unwrap();
 
-        let res = wt.remove();
-        let out = std::process::Command::new("git")
-            .args(["worktree", "list"])
-            .current_dir(repo.path())
-            .output()
-            .unwrap();
-        println!("remove(dirty) result: {res:?}\nworktree list after:\n{}", String::from_utf8_lossy(&out.stdout));
+        let err = wt.remove(false).unwrap_err();
+
+        assert!(
+            err.to_string().to_lowercase().contains("uncommitted"),
+            "the error explains why removal was refused, got: {err}"
+        );
+        assert!(path.exists(), "the worktree directory survives");
+        assert!(branch_exists(&repo, "feature"), "the branch survives");
+    }
+
+    #[test]
+    fn remove_force_removes_a_dirty_worktree() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo, "feature");
+        let path = wt.path().to_path_buf();
+        std::fs::write(path.join("README.md"), "uncommitted").unwrap();
+        std::fs::write(path.join("untracked.txt"), "untracked").unwrap();
+
+        wt.remove(true).unwrap();
+
+        assert!(!path.exists(), "the worktree directory is removed");
+        assert!(
+            !branch_exists(&repo, "feature"),
+            "the branch is deleted even though the worktree was dirty"
+        );
     }
 }
 
