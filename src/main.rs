@@ -99,7 +99,18 @@ fn cherry_pick(
     commits: Vec<String>,
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+
+    let branch = match branch {
+        Some(branch) => branch,
+        None => unimplemented!("a branch is required to cherry-pick onto"),
+    };
+    if commits.is_empty() {
+        unimplemented!("a list of commits to cherry-pick is required");
+    }
+
+    let worktree_name = branch.replace('/', "-");
+    let worktree = repo.managed_worktree(&worktree_name)?;
+    let picked = worktree.cherry_pick(&commits)?;
     Ok(())
 }
 
