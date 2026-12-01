@@ -21,6 +21,8 @@ pub struct GitKeeper {
     inner: Repository,
 }
 
+/// A gitkeeper-managed worktree: the [`git2::Worktree`] and the
+/// repository checked out in it.
 pub struct Worktree {
     worktree: git2::Worktree,
     repo: git2::Repository,
@@ -46,21 +48,27 @@ impl GitKeeper {
         Ok(head.shorthand()?.to_string())
     }
 
-    /// Create a new branch/worktree managed by gitkeeper.
+    /// Create a new branch and worktree managed by gitkeeper.
     ///
-    /// If a worktree with this name already exists and `force` is set, it
-    /// is reused: its branch and working tree are reset to the base
-    /// reference. Without `force`, an existing worktree is an error.
+    /// A branch `name` is created at `from` (by default
+    /// `refs/remotes/origin/HEAD`) and checked out in a worktree under
+    /// [`Self::data_dir`], with `/` in the name replaced by `-`.
+    ///
+    /// With `force`, an existing branch is replaced and an existing
+    /// worktree is reused: its branch and working tree are reset to the
+    /// base reference. Without `force`, an existing branch or worktree is
+    /// an error.
     pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
 
+        // TODO this should not be hard coded to origin
         let reference = from.unwrap_or("refs/remotes/origin/HEAD");
 
         if force {
             match self.managed_worktree(&worktree_name) {
                 Ok(worktree) => {
-                    worktree.reset_to(reference)?;
+                    worktree.hard_reset_to(reference)?;
                     return Ok(worktree);
                 }
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {}
@@ -137,31 +145,37 @@ impl GitKeeper {
 }
 
 impl Worktree {
+    /// Open a repo for the given worktree.
     fn open(worktree: git2::Worktree) -> Result<Worktree> {
         let repo = git2::Repository::open_from_worktree(&worktree)?;
         Ok(Worktree { repo, worktree })
     }
 
+    /// The name of the worktree, or `None` if it has no name.
     pub fn name(&self) -> Result<Option<&str>> {
         self.worktree.name()
     }
 
+    /// The path to the worktree.
     pub fn path(&self) -> &Path {
         self.worktree.path()
     }
 
+    /// The branch the worktree has checked out.
+    ///
+    /// Fails when the worktree is on a detached `HEAD`, which has no local
+    /// branch.
     pub fn branch(&self) -> Result<git2::Branch<'_>> {
         self.repo
             .find_branch(self.repo.head()?.shorthand()?, git2::BranchType::Local)
     }
 
-    /// Reset this worktree's branch to point at `reference` (a revparse
-    /// expression such as `origin/main` or a full refname) and restore the
+    /// Reset this worktree's branch to point at `reference` and restore the
     /// index and working tree to match it — the equivalent of
     /// `git reset --hard <ref>`.
     ///
     /// Untracked and ignored files are left alone.
-    pub fn reset_to(&self, reference: &str) -> Result<()> {
+    pub fn hard_reset_to(&self, reference: &str) -> Result<()> {
         let commit = self.repo.revparse_single(reference)?.peel_to_commit()?;
         self.repo
             .reset(commit.as_object(), git2::ResetType::Hard, None)
@@ -208,7 +222,7 @@ impl std::fmt::Debug for Worktree {
 /// [`Iterator`] over the gitkeeper-managed worktrees of a repository,
 /// produced by [`GitKeeper::managed_worktrees`].
 ///
-/// Yields one `git2::Worktree` per item (wrapped in `Result`); worktrees
+/// Yields one [`Worktree`] per item (wrapped in `Result`); worktrees
 /// outside the data dir are skipped.
 pub struct ManagedWorktrees<'repo> {
     repo: &'repo Repository,
@@ -553,7 +567,7 @@ mod reset_to_tests {
         )
         .unwrap();
 
-        worktree.reset_to("origin/main").unwrap();
+        worktree.hard_reset_to("origin/main").unwrap();
 
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
@@ -584,7 +598,7 @@ mod reset_to_tests {
         ]);
         repo.git_run(&["branch", "base", "origin/main"]);
 
-        worktree.reset_to("refs/heads/base").unwrap();
+        worktree.hard_reset_to("refs/heads/base").unwrap();
 
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
@@ -611,7 +625,7 @@ mod reset_to_tests {
         ]);
         std::fs::write(wt_path.join("untracked.txt"), "keep me").unwrap();
 
-        worktree.reset_to("origin/main").unwrap();
+        worktree.hard_reset_to("origin/main").unwrap();
 
         assert!(
             wt_path.join("untracked.txt").exists(),
@@ -625,7 +639,7 @@ mod reset_to_tests {
         let worktree = created_feature_wt(&mut repo);
 
         assert!(
-            worktree.reset_to("refs/heads/does-not-exist").is_err(),
+            worktree.hard_reset_to("refs/heads/does-not-exist").is_err(),
             "an unresolvable reference must fail"
         );
     }
