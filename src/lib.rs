@@ -77,17 +77,42 @@ impl GitKeeper {
         }
 
         let base_commit = self.inner.revparse_single(reference)?.peel_to_commit()?;
+
+        // Remember whether we created a new branch, so that if the worktree then
+        // fails to be created we roll the branch back instead of leaving it
+        // orphaned. A branch that already existed (only possible with `force`)
+        // is intentionally left as-is.
+        let new_branch = self
+            .inner
+            .find_branch(name, git2::BranchType::Local)
+            .is_err();
         let branch_ref = self
             .inner
             .branch(name, &base_commit, force)?
             .into_reference();
 
-        std::fs::create_dir_all(&self.data_dir()).map_err(io_err_to_git2)?;
+        let result = (|| {
+            std::fs::create_dir_all(self.data_dir()).map_err(io_err_to_git2)?;
 
-        let mut options = git2::WorktreeAddOptions::new();
-        options.reference(Some(&branch_ref));
-        let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
-        Ok(Worktree::open(worktree)?)
+            let mut options = git2::WorktreeAddOptions::new();
+            options.reference(Some(&branch_ref));
+            let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
+            Worktree::open(worktree)
+        })();
+
+        match result {
+            Ok(worktree) => Ok(worktree),
+            Err(err) => {
+                if new_branch {
+                    // Best-effort cleanup; the original error is what we report.
+                    let _ = self
+                        .inner
+                        .find_branch(name, git2::BranchType::Local)
+                        .and_then(|mut b| b.delete());
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Load a worktree by name.
@@ -427,6 +452,30 @@ mod create_branch_tests {
         assert!(
             err.to_string().contains("exists"),
             "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn removes_new_branch_when_worktree_creation_fails() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Occupy the `feature-foo` worktree name with a different branch so the
+        // next create (which flattens to the same name) fails at worktree creation
+        // rather than at branch creation.
+        repo.keeper().create("feature-foo", None, false).unwrap();
+
+        let err = repo
+            .keeper()
+            .create("feature/foo", None, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("exists"), "got: {err}");
+        assert!(
+            !repo.has_branch("feature/foo"),
+            "the newly-created branch must be rolled back when worktree creation fails"
+        );
+        assert!(
+            repo.has_branch("feature-foo"),
+            "a pre-existing branch must be left alone"
         );
     }
 

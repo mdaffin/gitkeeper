@@ -82,6 +82,22 @@ impl TestRepo {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    /// True when a local branch `name` exists.
+    pub fn has_branch(&self, name: &str) -> bool {
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ])
+            .current_dir(self.tmp.path())
+            .output()
+            .expect("failed to spawn git")
+            .status
+            .success()
+    }
+
     /// Create a new branch and worktree under .git/gitkeeper/NAME
     pub fn add_worktree(&self, name: &str) -> PathBuf {
         self.add_unmanaged_worktree(Path::new(".git/gitkeeper").join(name), name)
