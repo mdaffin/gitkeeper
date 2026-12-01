@@ -237,15 +237,6 @@ fn reparent(
 }
 
 #[allow(unused)]
-/// List gk managed branches
-#[command]
-fn list() -> Result<(), git2::Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!();
-    Ok(())
-}
-
-#[allow(unused)]
 /// Update the main branch, then rebuild every gitkeeper branch by re-cherry-picking its commits from it
 #[command]
 fn update(
