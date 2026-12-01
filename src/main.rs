@@ -162,7 +162,6 @@ fn create(
     Ok(())
 }
 
-#[allow(unused)]
 /// Remove a branch and worktree that is managed by gitkeeper
 #[command]
 fn remove(
@@ -177,7 +176,39 @@ fn remove(
     branch: Vec<String>,
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+    if empty {
+        unimplemented!();
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for name in &branch {
+        let worktree_name = name.replace('/', "-");
+        let result = repo
+            .managed_worktree(&worktree_name)
+            .and_then(|worktree| worktree.remove(force));
+        // TODO needs support for reparenting the child branches
+        if let Err(err) = result {
+            let detail = if err.code() == git2::ErrorCode::NotFound {
+                "no such managed worktree or branch".to_string()
+            } else {
+                err.to_string()
+            };
+            failed.push(format!("could not remove {name}: {detail}"));
+        }
+    }
+    if !failed.is_empty() {
+        for line in &failed {
+            eprintln!("{line}");
+        }
+        return Err(git2::Error::new(
+            git2::ErrorCode::GenericError,
+            git2::ErrorClass::Worktree,
+            format!(
+                "{} of {} worktree(s) failed to remove",
+                failed.len(),
+                branch.len()
+            ),
+        ));
+    }
     Ok(())
 }
 
