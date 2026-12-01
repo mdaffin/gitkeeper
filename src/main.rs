@@ -8,7 +8,7 @@
 #![warn(missing_docs)]
 
 use defcmd::command;
-use dialoguer::MultiSelect;
+use dialoguer::{MultiSelect, Select};
 use gitkeeper::GitKeeper;
 
 /// Wrap an error in a [`git2::Error`], so the interactive commit selection
@@ -29,6 +29,54 @@ fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     let mut picked = idx.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();
     picked.reverse();
     picked
+}
+
+/// The branch a managed worktree is checked out on, or its worktree name when
+/// the worktree is on a detached `HEAD` and so has no branch.
+fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
+    // `branch.name()` borrows the temporary branch, so convert to an owned
+    // String inside the closure.
+    let branch_name = worktree
+        .branch()
+        .and_then(|branch| {
+            let name = branch.name()?;
+            Ok(name.map(str::to_string))
+        })
+        .ok()
+        .flatten();
+    if let Some(name) = branch_name {
+        return name;
+    }
+    worktree.name().ok().flatten().unwrap_or_default().to_string()
+}
+
+/// Ask the user which managed branch to cherry-pick onto, listing the branches
+/// of the managed worktrees. Returns the chosen branch, or `None` when there is
+/// no branch to pick or the user cancels — both reported as "nothing to do".
+fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, git2::Error> {
+    let mut branches: Vec<String> = Vec::new();
+    for worktree in repo.managed_worktrees()? {
+        branches.push(worktree_branch(&worktree?));
+    }
+
+    if branches.is_empty() {
+        println!("No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`.");
+        return Ok(None);
+    }
+
+    let selection = Select::new()
+        .items(branches.clone())
+        .with_prompt("Select the branch to cherry-pick onto")
+        .interact_opt()
+        .map_err(err_to_git2)?;
+    match selection {
+        Some(index) => Ok(Some(branches.swap_remove(index))),
+        None => {
+            // The user cancelled (Esc/q).
+            println!("No branch selected.");
+            Ok(None)
+        }
+    }
 }
 
 /// The default entry point. Calls `main status`.
@@ -121,9 +169,13 @@ fn cherry_pick(
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
 
+    // Without `-b`, ask the user which managed branch to pick onto.
     let branch = match branch {
         Some(branch) => branch,
-        None => unimplemented!("a branch is required to cherry-pick onto"),
+        None => match prompt_branch(&repo)? {
+            Some(branch) => branch,
+            None => return Ok(()),
+        },
     };
     let worktree_name = branch.replace('/', "-");
     let worktree = repo.managed_worktree(&worktree_name)?;
