@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 defcmd = "0.1.1"
+dialoguer = "0.12"
 git2 = { version = "0.21.0", features = ["https", "ssh"] }
 
 [dev-dependencies]

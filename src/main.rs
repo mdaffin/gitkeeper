@@ -8,7 +8,28 @@
 #![warn(missing_docs)]
 
 use defcmd::command;
+use dialoguer::MultiSelect;
 use gitkeeper::GitKeeper;
+
+/// Wrap an error in a [`git2::Error`], so the interactive commit selection
+/// reports failures like the rest of this command.
+fn err_to_git2<E: std::fmt::Display>(err: E) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        err.to_string(),
+    )
+}
+
+/// Reorder `selected` (indices into a newest-first `items` list) so the picks
+/// come back oldest-first — the order they should be cherry-picked.
+fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
+    let mut idx = selected.to_vec();
+    idx.sort_unstable();
+    let mut picked = idx.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();
+    picked.reverse();
+    picked
+}
 
 /// The default entry point. Calls `main status`.
 #[command]
@@ -104,13 +125,55 @@ fn cherry_pick(
         Some(branch) => branch,
         None => unimplemented!("a branch is required to cherry-pick onto"),
     };
-    if commits.is_empty() {
-        unimplemented!("a list of commits to cherry-pick is required");
-    }
-
     let worktree_name = branch.replace('/', "-");
     let worktree = repo.managed_worktree(&worktree_name)?;
-    let picked = worktree.cherry_pick(&commits)?;
+
+    // When no commits are given, list the commits on the current branch that are
+    // ahead of the upstream default branch and let the user choose which to pick.
+    let commits = if commits.is_empty() {
+        let commits: Vec<git2::Commit> = repo
+            .commits_in_range("refs/remotes/origin/HEAD", "HEAD")?
+            .collect::<Result<Vec<_>, _>>()?;
+        if commits.is_empty() {
+            println!("No commits to select. They might already be on the branch '{branch}'.");
+            return Ok(());
+        }
+
+        let items = commits
+            .iter()
+            .map(|commit| {
+                let short = commit.as_object().short_id()?.as_str()?.to_string();
+                let summary = commit.summary()?.unwrap_or_default();
+                Ok(format!("{short} {summary}"))
+            })
+            .collect::<Result<Vec<String>, git2::Error>>()?;
+
+        let selected = MultiSelect::new()
+            .items(items)
+            .with_prompt("Select the commits to cherry-pick")
+            .interact_opt()
+            .map_err(err_to_git2)?;
+        let selected = match selected {
+            Some(selected) if !selected.is_empty() => selected,
+            _ => {
+                // The user cancelled (Esc/q) or selected nothing.
+                println!("No commits selected.");
+                return Ok(());
+            }
+        };
+
+        // The list is newest-first, so apply the selection in chronological
+        // (oldest-first) order.
+        let ids = commits
+            .iter()
+            .map(|commit| commit.id().to_string())
+            .collect::<Vec<_>>();
+        reorder_selected(&ids, &selected)
+    } else {
+        commits
+    };
+
+    worktree.cherry_pick(&commits)?;
     Ok(())
 }
 
@@ -283,4 +346,24 @@ fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), git2::Error> 
     let repo = GitKeeper::discover(".")?;
     unimplemented!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_selected;
+
+    /// `items` is newest-first (as `commits_in_range` returns it); the result
+    /// must be oldest-first so the picks replay in the order they were made.
+    #[test]
+    fn selected_is_replayed_in_chronological_order() {
+        let items = vec!["newest", "middle", "oldest"];
+        // dialoguer returns selected indices ascending, but the order must not
+        // depend on how they arrive.
+        assert_eq!(reorder_selected(&items, &[0, 2]), vec!["oldest", "newest"]);
+        assert_eq!(reorder_selected(&items, &[2, 0]), vec!["oldest", "newest"]);
+        // A contiguous selection preserves relative chronological order.
+        assert_eq!(reorder_selected(&items, &[0, 1, 2]), vec!["oldest", "middle", "newest"]);
+        assert_eq!(reorder_selected(&items, &[1]), vec!["middle"]);
+        assert_eq!(reorder_selected(&items, &[]), Vec::<&str>::new());
+    }
 }
