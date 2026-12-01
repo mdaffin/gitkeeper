@@ -71,7 +71,7 @@ fn cherry_pick(
     #[flag(-b)]
     branch: Option<String>,
     /// Force branch creation and pushing
-    #[flag]
+    #[flag(-f)]
     force: bool,
     /// Base the new branch on this one allowing stacked PRs in gh
     #[flag(-s)]
@@ -153,7 +153,7 @@ fn create(
     #[flag]
     from: Option<String>,
     /// Force recreation of the branch/worktree if they already exist
-    #[flag]
+    #[flag(-f)]
     force: bool,
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
