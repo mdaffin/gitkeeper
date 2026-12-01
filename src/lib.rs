@@ -300,6 +300,50 @@ impl Worktree {
         branch.delete()?;
         Ok(())
     }
+
+    /// Push this worktree's branch to `origin`, setting it as the branch's
+    /// upstream — the equivalent of `git push --set-upstream origin <branch>`.
+    ///
+    /// With `force`, a force refspec is used. This is a plain force (libgit2 has
+    /// no force-with-lease), so the remote branch is overwritten even if it has
+    /// moved. Without it, a non-force push is attempted and rejected by the
+    /// server if it would clobber newer commits.
+    ///
+    /// Pushes the branch the worktree is checked out on; a detached worktree has
+    /// no branch and so cannot be pushed.
+    pub fn push(&self, force: bool) -> Result<()> {
+        let name = self
+            .branch()?
+            .name()?
+            .ok_or_else(|| {
+                git2::Error::new(
+                    git2::ErrorCode::Invalid,
+                    git2::ErrorClass::Reference,
+                    "the worktree has no branch to push (detached HEAD)",
+                )
+            })?
+            .to_string();
+
+        let mut remote = self.repo.find_remote("origin")?;
+        let refspec = if force {
+            format!("+refs/heads/{name}:refs/heads/{name}")
+        } else {
+            format!("refs/heads/{name}:refs/heads/{name}")
+        };
+        remote.push(&[refspec], None)?;
+
+        // Record the upstream, like `git push --set-upstream origin <name>`.
+        let mut config = self.repo.config()?;
+        config.set_str(&format!("branch.{name}.remote"), "origin")?;
+        config.set_str(&format!("branch.{name}.merge"), &format!("refs/heads/{name}"))?;
+
+        if force {
+            println!("pushed {name} to origin (force)");
+        } else {
+            println!("pushed {name} to origin");
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for Worktree {
@@ -1416,6 +1460,77 @@ mod commits_in_range_tests {
         assert_eq!(
             commits[0].summary().unwrap().expect("commit has a summary"),
             "extra"
+        );
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use crate::testutil::TestRepo;
+
+    /// The sha of a branch as seen on `origin`, read with `ls-remote`.
+    fn remote_sha(repo: &TestRepo, name: &str) -> String {
+        repo.git_stdout(&["ls-remote", "origin", &format!("refs/heads/{name}")])
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn push_creates_remote_branch_and_sets_upstream() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        wt.push(false).unwrap();
+
+        assert_eq!(
+            remote_sha(&repo, "feature"),
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            "origin/feature should equal the local branch"
+        );
+        assert_eq!(
+            repo.git_stdout(&["config", "branch.feature.remote"]),
+            "origin",
+            "the upstream remote is recorded"
+        );
+        assert_eq!(
+            repo.git_stdout(&["config", "branch.feature.merge"]),
+            "refs/heads/feature",
+            "the upstream merge ref is recorded"
+        );
+    }
+
+    #[test]
+    fn push_force_overwrites_an_ahead_remote_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
+
+        // Put origin/feature ahead of local feature: commit on main and push it
+        // to the feature ref, so a plain push would be non-fast-forward.
+        repo.write_file("origin-extra.txt", "ahead");
+        repo.commit_all("origin-only commit");
+        let ahead = repo.git_stdout(&["rev-parse", "main"]);
+        repo.git_run(&["push", "-q", "origin", "main:refs/heads/feature"]);
+        assert_eq!(remote_sha(&repo, "feature"), ahead);
+
+        // A plain (non-force) push must not clobber an ahead remote branch.
+        let _ = wt.push(false);
+        assert_eq!(
+            remote_sha(&repo, "feature"),
+            ahead,
+            "a non-force push must leave an ahead remote branch untouched"
+        );
+
+        // A force push overwrites origin/feature with the local branch.
+        wt.push(true).unwrap();
+        assert_eq!(
+            remote_sha(&repo, "feature"),
+            local_feature,
+            "force push overwrites the remote branch"
         );
     }
 }

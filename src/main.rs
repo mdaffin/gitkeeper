@@ -11,89 +11,6 @@ use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
 use gitkeeper::GitKeeper;
 
-/// Wrap an error in a [`git2::Error`], so the interactive commit selection
-/// reports failures like the rest of this command.
-fn err_to_git2<E: std::fmt::Display>(err: E) -> git2::Error {
-    git2::Error::new(
-        git2::ErrorCode::GenericError,
-        git2::ErrorClass::Os,
-        err.to_string(),
-    )
-}
-
-/// Reorder `selected` (indices into a newest-first `items` list) so the picks
-/// come back oldest-first — the order they should be cherry-picked.
-fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
-    let mut idx = selected.to_vec();
-    idx.sort_unstable();
-    let mut picked = idx.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();
-    picked.reverse();
-    picked
-}
-
-/// The branch a managed worktree is checked out on, or its worktree name when
-/// the worktree is on a detached `HEAD` and so has no branch.
-fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
-    // `branch.name()` borrows the temporary branch, so convert to an owned
-    // String inside the closure.
-    let branch_name = worktree
-        .branch()
-        .and_then(|branch| {
-            let name = branch.name()?;
-            Ok(name.map(str::to_string))
-        })
-        .ok()
-        .flatten();
-    if let Some(name) = branch_name {
-        return name;
-    }
-    worktree.name().ok().flatten().unwrap_or_default().to_string()
-}
-
-/// Ask the user which managed branch to cherry-pick onto, listing the branches
-/// of the managed worktrees. Returns the chosen branch, or `None` when there is
-/// no branch to pick or the user cancels — both reported as "nothing to do".
-fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, git2::Error> {
-    let mut branches: Vec<String> = Vec::new();
-    for worktree in repo.managed_worktrees()? {
-        branches.push(worktree_branch(&worktree?));
-    }
-
-    if branches.is_empty() {
-        println!("No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`.");
-        return Ok(None);
-    }
-
-    let selection = Select::new()
-        .items(branches.clone())
-        .with_prompt("Select the branch to cherry-pick onto")
-        .interact_opt()
-        .map_err(err_to_git2)?;
-    match selection {
-        Some(index) => Ok(Some(branches.swap_remove(index))),
-        None => {
-            // The user cancelled (Esc/q).
-            println!("No branch selected.");
-            Ok(None)
-        }
-    }
-}
-
-/// Prompt the user to type the name of a new branch to create. Returns the
-/// entered name, or `None` when it comes back blank.
-fn prompt_new_branch_name() -> Result<Option<String>, git2::Error> {
-    let name = Input::<String>::new()
-        .with_prompt("Branch name")
-        .interact_text()
-        .map_err(err_to_git2)?;
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        println!("No branch name given.");
-        return Ok(None);
-    }
-    Ok(Some(name))
-}
-
 /// The default entry point. Calls `main status`.
 #[command]
 fn main(
@@ -261,19 +178,29 @@ fn cherry_pick(
     Ok(())
 }
 
-#[allow(unused)]
 /// Push a branch that is managed by gitkeeper to the remote
 #[command]
 fn push(
     /// Prompted for if not given
     #[flag(-b)]
     branch: Option<String>,
-    /// Push with --force-with-lease
+    /// Force the push, overwriting the remote branch even if it has moved
     #[flag(-f)]
     force: bool,
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+
+    // Without `-b`, ask which managed branch to push.
+    let branch = match branch {
+        Some(branch) => branch,
+        None => match prompt_branch(&repo)? {
+            Some(branch) => branch,
+            None => return Ok(()),
+        },
+    };
+    let worktree_name = branch.replace('/', "-");
+    let worktree = repo.managed_worktree(&worktree_name)?;
+    worktree.push(force)?;
     Ok(())
 }
 
@@ -432,6 +359,96 @@ fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), git2::Error> 
     Ok(())
 }
 
+/// Wrap an error in a [`git2::Error`], so the interactive commit selection
+/// reports failures like the rest of this command.
+fn err_to_git2<E: std::fmt::Display>(err: E) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        err.to_string(),
+    )
+}
+
+/// Reorder `selected` (indices into a newest-first `items` list) so the picks
+/// come back oldest-first — the order they should be cherry-picked.
+fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
+    let mut idx = selected.to_vec();
+    idx.sort_unstable();
+    let mut picked = idx.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();
+    picked.reverse();
+    picked
+}
+
+/// The branch a managed worktree is checked out on, or its worktree name when
+/// the worktree is on a detached `HEAD` and so has no branch.
+fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
+    // `branch.name()` borrows the temporary branch, so convert to an owned
+    // String inside the closure.
+    let branch_name = worktree
+        .branch()
+        .and_then(|branch| {
+            let name = branch.name()?;
+            Ok(name.map(str::to_string))
+        })
+        .ok()
+        .flatten();
+    if let Some(name) = branch_name {
+        return name;
+    }
+    worktree
+        .name()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Ask the user which managed branch to cherry-pick onto, listing the branches
+/// of the managed worktrees. Returns the chosen branch, or `None` when there is
+/// no branch to pick or the user cancels — both reported as "nothing to do".
+fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, git2::Error> {
+    let mut branches: Vec<String> = Vec::new();
+    for worktree in repo.managed_worktrees()? {
+        branches.push(worktree_branch(&worktree?));
+    }
+
+    if branches.is_empty() {
+        println!(
+            "No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`."
+        );
+        return Ok(None);
+    }
+
+    let selection = Select::new()
+        .items(branches.clone())
+        .with_prompt("Select the branch to cherry-pick onto")
+        .interact_opt()
+        .map_err(err_to_git2)?;
+    match selection {
+        Some(index) => Ok(Some(branches.swap_remove(index))),
+        None => {
+            // The user cancelled (Esc/q).
+            println!("No branch selected.");
+            Ok(None)
+        }
+    }
+}
+
+/// Prompt the user to type the name of a new branch to create. Returns the
+/// entered name, or `None` when it comes back blank.
+fn prompt_new_branch_name() -> Result<Option<String>, git2::Error> {
+    let name = Input::<String>::new()
+        .with_prompt("Branch name")
+        .interact_text()
+        .map_err(err_to_git2)?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        println!("No branch name given.");
+        return Ok(None);
+    }
+    Ok(Some(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::reorder_selected;
@@ -446,7 +463,10 @@ mod tests {
         assert_eq!(reorder_selected(&items, &[0, 2]), vec!["oldest", "newest"]);
         assert_eq!(reorder_selected(&items, &[2, 0]), vec!["oldest", "newest"]);
         // A contiguous selection preserves relative chronological order.
-        assert_eq!(reorder_selected(&items, &[0, 1, 2]), vec!["oldest", "middle", "newest"]);
+        assert_eq!(
+            reorder_selected(&items, &[0, 1, 2]),
+            vec!["oldest", "middle", "newest"]
+        );
         assert_eq!(reorder_selected(&items, &[1]), vec!["middle"]);
         assert_eq!(reorder_selected(&items, &[]), Vec::<&str>::new());
     }
