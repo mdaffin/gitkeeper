@@ -144,7 +144,6 @@ fn pr(
     Ok(())
 }
 
-#[allow(unused)]
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(
