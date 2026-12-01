@@ -275,26 +275,6 @@ fn update(
 }
 
 #[allow(unused)]
-/// Rebase the main worktree onto an upstream branch
-#[command]
-fn rebase(
-    /// The branch to rebase onto
-    #[flag(-b)]
-    branch: Option<String>,
-    /// The remote the branch belongs to
-    #[flag(-r)]
-    #[default("origin")]
-    remote: String,
-    /// Make a list of commits and let the user modify these before rebasing
-    #[flag(-i)]
-    interactive: bool,
-) -> Result<(), git2::Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!();
-    Ok(())
-}
-
-#[allow(unused)]
 /// Run the git command in the worktree associated with the given branch
 #[command]
 fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), git2::Error> {
