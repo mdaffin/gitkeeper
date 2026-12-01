@@ -8,7 +8,7 @@
 #![warn(missing_docs)]
 
 use defcmd::command;
-use dialoguer::{MultiSelect, Select};
+use dialoguer::{Input, MultiSelect, Select};
 use gitkeeper::GitKeeper;
 
 /// Wrap an error in a [`git2::Error`], so the interactive commit selection
@@ -77,6 +77,21 @@ fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, git2::Error> {
             Ok(None)
         }
     }
+}
+
+/// Prompt the user to type the name of a new branch to create. Returns the
+/// entered name, or `None` when it comes back blank.
+fn prompt_new_branch_name() -> Result<Option<String>, git2::Error> {
+    let name = Input::<String>::new()
+        .with_prompt("Branch name")
+        .interact_text()
+        .map_err(err_to_git2)?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        println!("No branch name given.");
+        return Ok(None);
+    }
+    Ok(Some(name))
 }
 
 /// The default entry point. Calls `main status`.
@@ -169,16 +184,33 @@ fn cherry_pick(
 ) -> Result<(), git2::Error> {
     let repo = GitKeeper::discover(".")?;
 
-    // Without `-b`, ask the user which managed branch to pick onto.
+    // Resolve the target branch. Without `-b`: create a new one (typed name)
+    // when `--create-branch` is set, otherwise pick an existing managed branch.
     let branch = match branch {
         Some(branch) => branch,
-        None => match prompt_branch(&repo)? {
-            Some(branch) => branch,
-            None => return Ok(()),
-        },
+        None => {
+            let prompt = if create_branch {
+                prompt_new_branch_name()?
+            } else {
+                prompt_branch(&repo)?
+            };
+            match prompt {
+                Some(branch) => branch,
+                None => return Ok(()),
+            }
+        }
     };
-    let worktree_name = branch.replace('/', "-");
-    let worktree = repo.managed_worktree(&worktree_name)?;
+
+    // Acquire the worktree: create the branch + worktree (base = `--stack`, else
+    // the default branch) when `--create-branch` is set, otherwise use the
+    // existing managed worktree. `--force` only applies to the create path; on
+    // its own it is a no-op (its push `--force-with-lease` role is unimplemented).
+    let worktree = if create_branch {
+        repo.create(&branch, stack.as_deref(), force)?
+    } else {
+        let worktree_name = branch.replace('/', "-");
+        repo.managed_worktree(&worktree_name)?
+    };
 
     // When no commits are given, list the commits on the current branch that are
     // ahead of the upstream default branch and let the user choose which to pick.
