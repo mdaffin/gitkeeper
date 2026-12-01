@@ -206,6 +206,73 @@ impl Worktree {
             .reset(commit.as_object(), git2::ResetType::Hard, None)
     }
 
+    /// Cherry-pick the given commits onto this worktree, in the order given.
+    ///
+    /// Each commit is applied to the worktree and then committed on top of
+    /// the current `HEAD`, reusing the commit's original message and author;
+    /// the committer is taken from the environment. A pick that results in
+    /// no changes (e.g. the commit is already applied) is skipped rather than
+    /// creating an empty commit.
+    ///
+    /// Returns the ids of the new commits, in the order they were created.
+    /// When a pick fails, the branch, index, and working tree are restored
+    /// to their state before the call, discarding the picks already made,
+    /// and the original error is returned.
+    pub fn cherry_pick(
+        &self,
+        commits: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<git2::Oid>> {
+        let original_head = self.repo.head()?.peel_to_commit()?;
+        let original = original_head.id();
+        let mut head = original_head;
+        let mut picked = Vec::new();
+
+        let result = (|| {
+            for rev in commits {
+                let commit = self.repo.revparse_single(rev.as_ref())?.peel_to_commit()?;
+                self.repo.cherrypick(&commit, None)?;
+
+                let mut index = self.repo.index()?;
+                let tree_id = index.write_tree()?;
+                if tree_id == head.tree()?.id() {
+                    // No changes on top of the current head (e.g. the commit
+                    // is already applied), so skip it rather than making an
+                    // empty commit.
+                    continue;
+                }
+
+                let tree = self.repo.find_tree(tree_id)?;
+                let message = commit.message()?;
+                let oid = self.repo.commit(
+                    Some("HEAD"),
+                    &commit.author(),
+                    &self.repo.signature()?,
+                    message,
+                    &tree,
+                    &[&head],
+                )?;
+                picked.push(oid);
+                head = self.repo.find_commit(oid)?;
+            }
+            Ok(picked)
+        })();
+
+        match result {
+            Ok(picked) => Ok(picked),
+            Err(err) => {
+                // Best-effort rollback: restore the branch, index, and
+                // working tree to the original head, discarding partial
+                // picks. The original error is what we report.
+                if let Ok(commit) = self.repo.find_commit(original) {
+                    let _ = self
+                        .repo
+                        .reset(commit.as_object(), git2::ResetType::Hard, None);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Remove this worktree: its entry, its working-tree directory, and the
     /// branch it is checked out on.
     ///
@@ -690,6 +757,270 @@ mod reset_to_tests {
         assert!(
             worktree.hard_reset_to("refs/heads/does-not-exist").is_err(),
             "an unresolvable reference must fail"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cherry_pick_tests {
+    use crate::testutil::TestRepo;
+
+    /// Create a feature worktree based on origin/main (as of now) and return it.
+    fn created(repo: &mut TestRepo) -> crate::Worktree {
+        repo.add_origin("main");
+        repo.keeper().create("feature", None, false).unwrap()
+    }
+
+    #[test]
+    fn cherry_pick_applies_commits_in_the_order_given() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        // Two commits on main that the worktree's branch does not have,
+        // touching the same file so the resulting content reveals the order.
+        repo.write_file("x.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("x.txt", "2");
+        repo.commit_all("second");
+
+        let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
+        let second = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+
+        assert_eq!(picked.len(), 2, "one new commit per picked commit");
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%s", "-2", "--reverse"]),
+            "first\nsecond",
+            "the two new commits are applied in the order given"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("x.txt")).unwrap(),
+            "2",
+            "the last-applied commit wins"
+        );
+        assert!(
+            repo.git_stdout(&["-C", wt, "status", "--porcelain"])
+                .is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_returns_the_new_commit_ids_in_order() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+
+        let base = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
+        let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
+        let second = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            picked[1].to_string(),
+            "the last new commit is the worktree's HEAD"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD~1"]),
+            picked[0].to_string(),
+            "the first new commit is below HEAD"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD~2"]),
+            base,
+            "the first new commit is parented on the previous head"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_reuses_original_message_and_author() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        repo.write_file("a.txt", "1");
+        repo.commit_all("the original message");
+
+        let commit = repo.git_stdout(&["rev-parse", "HEAD"]);
+        worktree.cherry_pick([&commit]).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%s", "-1"]),
+            "the original message",
+            "the picked commit reuses the original message"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%ae", "-1"]),
+            "test@example.com",
+            "the picked commit reuses the original author"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_accepts_abbreviated_and_full_shas() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+
+        let abbrev = repo.git_stdout(&["rev-parse", "--short=7", "HEAD~1"]);
+        let full = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&abbrev, &full]).unwrap();
+
+        assert_eq!(picked.len(), 2, "both abbreviated and full shas resolve");
+        assert!(
+            repo.git_stdout(&["-C", wt, "status", "--porcelain"])
+                .is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_skips_commits_that_are_already_applied() {
+        let mut repo = TestRepo::new("main");
+        // Both commits are on main and pushed before the worktree is created,
+        // so the worktree's branch already contains them.
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+        let head_before = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
+
+        let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
+        let second = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+
+        assert!(picked.is_empty(), "already-applied commits are skipped");
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            head_before,
+            "skipped commits do not move the head"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_skips_applied_but_applies_new_ones() {
+        let mut repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        // A third commit lands on main after the worktree was created.
+        repo.write_file("c.txt", "3");
+        repo.commit_all("third");
+
+        let first = repo.git_stdout(&["rev-parse", "HEAD~2"]);
+        let second = repo.git_stdout(&["rev-parse", "HEAD~1"]);
+        let third = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&first, &second, &third]).unwrap();
+
+        assert_eq!(picked.len(), 1, "only the new commit is picked");
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%s", "-1"]),
+            "third",
+            "the new commit lands on top"
+        );
+        assert!(worktree.path().join("c.txt").exists());
+    }
+
+    #[test]
+    fn cherry_pick_rolls_back_partial_picks_when_a_later_one_conflicts() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        // The worktree's branch owns x.txt; commit B on main also adds it,
+        // so picking B conflicts. Commit A does not touch x.txt.
+        std::fs::write(worktree.path().join("x.txt"), "feature").unwrap();
+        repo.git_run(&["-C", wt, "add", "x.txt"]);
+        repo.git_run(&["-C", wt, "commit", "-q", "-m", "local x"]);
+        let local = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
+
+        repo.write_file("a.txt", "1");
+        repo.commit_all("A: clean");
+        repo.write_file("x.txt", "main");
+        repo.commit_all("B: conflicts");
+
+        let a = repo.git_stdout(&["rev-parse", "HEAD~1"]);
+        let b = repo.git_stdout(&["rev-parse", "HEAD"]);
+        // The conflict must fail the run; the exact error class is
+        // libgit2's business, so we assert failure here and the rollback
+        // below (which only makes sense if the run actually failed).
+        assert!(worktree.cherry_pick([&a, &b]).is_err());
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            local,
+            "the head is back where it started, so the successfully-picked commit A is rolled back with the rest"
+        );
+        assert!(
+            !worktree.path().join("a.txt").exists(),
+            "the rolled-back pick leaves no files behind"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("x.txt")).unwrap(),
+            "feature",
+            "the worktree's files are restored"
+        );
+        assert!(
+            repo.git_stdout(&["-C", wt, "status", "--porcelain"])
+                .is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_errors_when_a_commit_cannot_be_resolved() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+        let head_before = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
+
+        assert!(worktree.cherry_pick(["does-not-exist"]).is_err());
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
+            head_before,
+            "a failed run leaves the head untouched"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_works_on_a_dirty_worktree() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        // Uncommitted local work the pick does not touch.
+        std::fs::write(worktree.path().join("local.txt"), "wip").unwrap();
+
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        let commit = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        worktree.cherry_pick([&commit]).unwrap();
+
+        assert!(
+            worktree.path().join("local.txt").exists(),
+            "unrelated local work is left alone"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%s", "-1"]),
+            "first"
         );
     }
 }
