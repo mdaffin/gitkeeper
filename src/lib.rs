@@ -167,6 +167,149 @@ impl GitKeeper {
         walk.hide(from)?;
         Ok(walk.map(move |oid| self.inner.find_commit(oid?)))
     }
+
+    /// Update the current branch from `remote` by rebasing the local commits
+    /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
+    /// `git pull --rebase --autostash`.
+    ///
+    /// Uncommitted changes to tracked files are stashed before the rebase and
+    /// popped back afterwards; untracked and ignored files are left in place.
+    ///
+    /// This only updates the current branch of the main worktree. A detached
+    /// `HEAD` has no branch to update and is an error, as is a branch with no
+    /// upstream on `remote`.
+    ///
+    /// When a rebased commit cannot be applied cleanly, the rebase is
+    /// aborted, the branch, index, and working tree are restored to their
+    /// state before the call (including any stashed changes), and the
+    /// original error is returned.
+    pub fn pull(&mut self, remote: &str) -> Result<()> {
+        let head = self.inner.head()?;
+        if !head.is_branch() {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Invalid,
+                git2::ErrorClass::Reference,
+                "cannot pull on a detached HEAD: there is no branch to update",
+            ));
+        }
+        let branch = head.shorthand()?.to_string();
+        let head_id = head.peel_to_commit()?.id();
+        drop(head);
+
+        let remote_name = remote;
+        let mut remote = self.inner.find_remote(remote_name)?;
+        remote.fetch::<&str>(&[], Some(&mut git2::FetchOptions::new()), None)?;
+        drop(remote);
+
+        let upstream = self
+            .inner
+            .refname_to_id(&format!("refs/remotes/{remote_name}/{branch}"))
+            .map_err(|err| {
+                if err.code() == git2::ErrorCode::NotFound {
+                    git2::Error::new(
+                        git2::ErrorCode::NotFound,
+                        git2::ErrorClass::Reference,
+                        format!("no upstream branch: {remote_name}/{branch} does not exist"),
+                    )
+                } else {
+                    err
+                }
+            })?;
+
+        if head_id == upstream || self.inner.merge_base(head_id, upstream)? == upstream {
+            println!("already up to date");
+            return Ok(());
+        }
+
+        let mut stashed = false;
+        let keep = git2::Status::WT_NEW.union(git2::Status::IGNORED);
+        let dirty = self
+            .inner
+            .statuses(None)?
+            .iter()
+            .any(|entry| !entry.status().difference(keep).is_empty());
+        if dirty {
+            self.inner
+                .stash_save2(&self.inner.signature()?, None, None)?;
+            stashed = true;
+        }
+
+        let head_ref = self.inner.find_reference(&format!("refs/heads/{branch}"))?;
+        let head_commit = self.inner.reference_to_annotated_commit(&head_ref)?;
+        drop(head_ref);
+        let upstream_commit = self.inner.find_annotated_commit(upstream)?;
+        let result = Self::run_rebase(&self.inner, head_commit, upstream_commit);
+
+        match result {
+            Ok(()) => {
+                if stashed {
+                    if let Err(err) = self.inner.stash_pop(0, None) {
+                        return Err(git2::Error::new(
+                            git2::ErrorCode::GenericError,
+                            git2::ErrorClass::Stash,
+                            format!(
+                                "updated {branch} but could not restore the stashed changes \
+                                 (they remain in the stash list): {err}"
+                            ),
+                        ));
+                    }
+                }
+
+                println!("updated {branch} from {remote_name}/{branch}");
+                Ok(())
+            }
+            Err(err) => {
+                // The rebase was already aborted inside `run_rebase`, so the
+                // branch and worktree are back at the original head. Restore
+                // the stashed changes (best-effort).
+                if stashed {
+                    let _ = self.inner.stash_pop(0, None);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Run a rebase moving `head_commit` onto `upstream_commit`, committing
+    /// each rebased operation in turn. On any failure the rebase is aborted
+    /// and the original error is returned.
+    ///
+    /// The annotated commits are passed by value: libgit2 copies what it needs
+    /// into the new rebase, so they (and their borrows of the repository)
+    /// drop when this function returns, releasing the repository before the
+    /// caller mutates it for the stash.
+    fn run_rebase<'repo>(
+        repo: &'repo Repository,
+        head_commit: git2::AnnotatedCommit<'repo>,
+        upstream_commit: git2::AnnotatedCommit<'repo>,
+    ) -> Result<()> {
+        let mut rebase = repo.rebase(
+            Some(&head_commit),
+            Some(&upstream_commit),
+            Some(&upstream_commit),
+            Some(&mut git2::RebaseOptions::new()),
+        )?;
+
+        let committer = repo.signature()?;
+        let finished = (|| {
+            while let Some(op) = rebase.next() {
+                // `RebaseOperation` borrows the rebase, so read what we need
+                // out of it before committing the patch.
+                let is_exec = op?.kind() == Some(git2::RebaseOperationType::Exec);
+                if !is_exec {
+                    rebase.commit(None, &committer, None)?;
+                }
+            }
+            rebase.finish(None)
+        })();
+
+        if finished.is_err() {
+            // Explicitly abort: dropping the rebase does not clean up its
+            // state.
+            let _ = rebase.abort();
+        }
+        finished
+    }
 }
 
 impl Worktree {
@@ -335,7 +478,10 @@ impl Worktree {
         // Record the upstream, like `git push --set-upstream origin <name>`.
         let mut config = self.repo.config()?;
         config.set_str(&format!("branch.{name}.remote"), "origin")?;
-        config.set_str(&format!("branch.{name}.merge"), &format!("refs/heads/{name}"))?;
+        config.set_str(
+            &format!("branch.{name}.merge"),
+            &format!("refs/heads/{name}"),
+        )?;
 
         if force {
             println!("pushed {name} to origin (force)");
@@ -1531,6 +1677,314 @@ mod push_tests {
             remote_sha(&repo, "feature"),
             local_feature,
             "force push overwrites the remote branch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use crate::testutil::TestRepo;
+
+    /// Advance `origin/main` by one commit on top of `base` (a rev on the
+    /// current branch), without moving the local main branch and without
+    /// touching uncommitted work in the working tree: commit the new file on
+    /// a throwaway side branch and push it to the remote main ref, like a
+    /// commit landing on the remote elsewhere.
+    fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
+        repo.git_run(&["switch", "-q", "-c", "advance", base]);
+        repo.write_file(file, "remote content");
+        // Stage only the new file: `commit_all` would also sweep in any
+        // uncommitted changes the test has left in the working tree.
+        repo.git_run(&["add", file]);
+        repo.git_run(&["commit", "-q", "-m", msg]);
+        repo.git_run(&["push", "-q", "origin", "advance:refs/heads/main"]);
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.git_run(&["branch", "-q", "-D", "advance"]);
+    }
+
+    #[test]
+    fn pull_fast_forward_updates_branch_and_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch is fast-forwarded to origin/main"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch actually moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the worktree is synced to the new head"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "remote commit\ninitial",
+            "the history is the remote's, with nothing replayed on top"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_rebase_diverged_history() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        // A remote commit on top of the base commit, not the local one.
+        advance_remote(&repo, "main~1", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "local commit\nremote commit\ninitial",
+            "the local commit is replayed on top of the remote commit"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the local commit is rebased into a new commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("local.txt")).unwrap(),
+            "local content",
+            "the local change survives the rebase"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the remote change is present"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_autostash_restores_uncommitted_changes() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // Uncommitted work: a modified tracked file and an untracked file.
+        std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
+        std::fs::write(repo.path().join("untracked.txt"), "leave me").unwrap();
+
+        advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "## WIP (uncommitted)",
+            "the stashed change is restored to the worktree"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("untracked.txt")).unwrap(),
+            "leave me",
+            "untracked files are left in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the remote commit is applied"
+        );
+        assert!(
+            repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash is popped, leaving an empty stash list"
+        );
+        let status = repo.git_stdout(&["status", "--porcelain"]);
+        assert!(
+            status.lines().any(|line| line.ends_with("README.md")),
+            "the restored change shows as a modification, status: {status:?}"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_aborts_and_restores_state() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        // The remote commit adds the same file, so replaying the local commit
+        // on top of it conflicts.
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "a conflicting rebase must fail"
+        );
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "local content",
+            "the worktree is restored"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+        assert!(
+            !repo.path().join(".git/rebase-apply").exists()
+                && !repo.path().join(".git/rebase-merge").exists(),
+            "no rebase state is left behind"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_with_dirty_tree_restores_stash() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        // Uncommitted work the rebase does not touch.
+        std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "a conflicting rebase must fail"
+        );
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "local content",
+            "the worktree is restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "## WIP (uncommitted)",
+            "the stashed change is restored to the worktree"
+        );
+        assert!(
+            repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash is popped back on failure"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_no_upstream_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "-q", "-c", "feature"]);
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        assert!(
+            err.to_string().contains("no upstream branch"),
+            "the error names the missing upstream, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_detached() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "--detach"]);
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("detached"),
+            "the error explains the detached head, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_no_remote() {
+        let repo = TestRepo::new("main"); // no origin
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "with no origin there is nothing to pull from"
+        );
+    }
+
+    #[test]
+    fn pull_noop_when_up_to_date() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "nothing moves when the branch is up to date"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is untouched"
+        );
+    }
+
+    #[test]
+    fn pull_noop_when_local_ahead() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // An unpushed local commit: origin/main is behind local main.
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "a branch ahead of its upstream is up to date and left untouched"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "local commit\ninitial",
+            "the local commit is not needlessly rebased"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is untouched"
         );
     }
 }

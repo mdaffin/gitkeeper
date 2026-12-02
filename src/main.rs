@@ -321,8 +321,11 @@ fn reparent(
     Ok(())
 }
 
-#[allow(unused)]
-/// Update the main branch, then rebuild every gitkeeper branch by re-cherry-picking its commits from it
+/// Update the current branch of the main worktree from the remote by rebasing
+/// its commits on top of it — the equivalent of `git pull --rebase --autostash`.
+///
+/// This milestone only supports the bare form (no branch arguments, no flags);
+/// the flags and branch selection belong to a later milestone.
 #[command]
 fn update(
     /// Update main and these branches only, defaults to all branches
@@ -345,8 +348,11 @@ fn update(
     #[flag]
     prune: bool,
 ) -> Result<(), git2::Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+    if !branch.is_empty() || interactive || force || push || prune {
+        unimplemented!("gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented");
+    }
+    let mut repo = GitKeeper::discover(".")?;
+    repo.pull(&remote)?;
     Ok(())
 }
 
