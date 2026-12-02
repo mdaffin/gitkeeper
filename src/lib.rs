@@ -1,5 +1,7 @@
 //! Discover git repositories and enumerate the gitkeeper worktrees they manage.
 
+pub mod color;
+
 #[cfg(test)]
 mod testutil;
 use git2::Repository;
@@ -14,6 +16,39 @@ fn io_err_to_git2(err: std::io::Error) -> git2::Error {
         git2::ErrorClass::Os,
         err.to_string(),
     )
+}
+
+/// An error gitkeeper reports to the user: a [`git2::Error`] whose message is
+/// written in red when the stderr terminal supports colors.
+///
+/// Commands return this so their failures stand out from the data they print;
+/// any [`git2::Error`] converts into it with `?` or `.into()`.
+#[derive(Debug)]
+pub struct Error(git2::Error);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // defcmd reports errors with the alternate Display (`{:#}`), so the
+        // detailed form gets the same treatment as the plain one.
+        let message = if f.alternate() {
+            format!("{:#}", self.0)
+        } else {
+            self.0.to_string()
+        };
+        write!(f, "{}", color::red_stderr(message))
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl From<git2::Error> for Error {
+    fn from(error: git2::Error) -> Self {
+        Error(error)
+    }
 }
 
 /// Status options matching `git status --porcelain`: modified and untracked
@@ -399,7 +434,7 @@ impl GitKeeper {
             })?;
 
         if head_id == upstream || self.inner.merge_base(head_id, upstream)? == upstream {
-            println!("already up to date");
+            println!("{}", color::cyan("already up to date"));
             return Ok(());
         }
 
@@ -437,7 +472,10 @@ impl GitKeeper {
                     }
                 }
 
-                println!("updated {branch} from {remote_name}/{branch}");
+                println!(
+                    "{}",
+                    color::green(format!("updated {branch} from {remote_name}/{branch}"))
+                );
                 Ok(())
             }
             Err(err) => {
@@ -725,11 +763,12 @@ impl Worktree {
             &format!("refs/heads/{name}"),
         )?;
 
-        if force {
-            println!("pushed {name} to {remote_name} (force)");
+        let message = if force {
+            format!("pushed {name} to {remote_name} (force)")
         } else {
-            println!("pushed {name} to {remote_name}");
-        }
+            format!("pushed {name} to {remote_name}")
+        };
+        println!("{}", color::green(message));
         Ok(())
     }
 }
@@ -2295,7 +2334,7 @@ mod sync_status_tests {
 
     #[test]
     fn ignored_files_do_not_count_as_dirty() {
-        let mut repo = TestRepo::new("main");
+        let repo = TestRepo::new("main");
 
         repo.write_file(".gitignore", "ignored.log\n");
         repo.commit_all("add gitignore");

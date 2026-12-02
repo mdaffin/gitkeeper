@@ -150,6 +150,7 @@ dependencies = [
 name = "gitkeeper"
 version = "0.1.0"
 dependencies = [
+ "console",
  "defcmd",
  "dialoguer",
  "git2",
