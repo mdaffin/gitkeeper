@@ -16,6 +16,78 @@ fn io_err_to_git2(err: std::io::Error) -> git2::Error {
     )
 }
 
+/// Status options matching `git status --porcelain`: modified and untracked
+/// files are reported, but ignored files are not.
+///
+/// `Repository::statuses(None)` — the tempting default — reports ignored
+/// files too, and the initialized default omits untracked ones, so neither
+/// matches `git status`.
+fn porcelain_status_options() -> git2::StatusOptions {
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    opts.include_ignored(false);
+    opts.recurse_untracked_dirs(true);
+    opts
+}
+
+/// How a local branch compares with its copy on a remote — the equivalent of
+/// `git rev-list --left-right --count <branch>...<remote>/<branch>`, as
+/// reported by [`GitKeeper::sync_status`] and [`Worktree::sync_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchState {
+    /// The remote has no branch with this name, so the branch has not been
+    /// pushed.
+    NotPushed,
+    /// The branch exists on the remote, with `ahead` local commits the remote
+    /// does not have and `behind` remote commits the local branch does not.
+    AheadBehind { ahead: usize, behind: usize },
+}
+
+impl BranchState {
+    /// Whether the branch is fully in sync with its remote copy: everything
+    /// local has been pushed and the remote has nothing new.
+    pub fn is_in_sync(&self) -> bool {
+        matches!(
+            self,
+            BranchState::AheadBehind {
+                ahead: 0,
+                behind: 0
+            }
+        )
+    }
+}
+
+/// Compare `branch` with `refs/remotes/{remote}/{branch}`: how many commits
+/// each side has that the other does not.
+///
+/// `None` when the local branch does not exist (e.g. a detached `HEAD` has no
+/// branch to compare); [`BranchState::NotPushed`] when the branch exists
+/// locally but the remote has no branch with that name.
+fn branch_state(repo: &Repository, branch: &str, remote: &str) -> Result<Option<BranchState>> {
+    let local = match repo.refname_to_id(&format!("refs/heads/{branch}")) {
+        Ok(oid) => oid,
+        Err(_) => return Ok(None),
+    };
+    let remote_id = match repo.refname_to_id(&format!("refs/remotes/{remote}/{branch}")) {
+        Ok(oid) => oid,
+        // The branch exists locally but the remote has no copy of it.
+        Err(_) => return Ok(Some(BranchState::NotPushed)),
+    };
+    // Each side counts the commits reachable from itself but not the other,
+    // like `git rev-list --left-right --count`.
+    let mut walk = repo.revwalk()?;
+    walk.push(local)?;
+    walk.hide(remote_id)?;
+    let ahead = walk.count();
+
+    let mut walk = repo.revwalk()?;
+    walk.push(remote_id)?;
+    walk.hide(local)?;
+    let behind = walk.count();
+
+    Ok(Some(BranchState::AheadBehind { ahead, behind }))
+}
+
 /// Resolve the default remote of a repository.
 ///
 /// The signals consulted, in order:
@@ -98,6 +170,32 @@ impl GitKeeper {
     pub fn current_branch(&self) -> Result<String> {
         let head = self.inner.head()?;
         Ok(head.shorthand()?.to_string())
+    }
+
+    /// Whether the main worktree has uncommitted changes or untracked files —
+    /// the equivalent of `git status --porcelain` being non-empty.
+    ///
+    /// Ignored files do not count, just as `git status` does not list them.
+    pub fn is_dirty(&self) -> Result<bool> {
+        Ok(!self
+            .inner
+            .statuses(Some(&mut porcelain_status_options()))?
+            .is_empty())
+    }
+
+    /// How the current branch compares with its copy on `remote`.
+    ///
+    /// `None` when `HEAD` is detached or unborn (there is no branch to
+    /// compare), otherwise [`BranchState::NotPushed`] when the remote has no
+    /// branch with the current branch's name, or the ahead/behind counts when
+    /// it does.
+    pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
+        let head = match self.inner.head() {
+            Ok(head) if head.is_branch() => head,
+            _ => return Ok(None),
+        };
+        let branch = head.shorthand()?.to_string();
+        branch_state(&self.inner, &branch, remote)
     }
 
     /// The default remote for the current branch of the main worktree.
@@ -447,6 +545,37 @@ impl Worktree {
             Err(err) => return Err(err),
         };
         default_remote(&self.repo, branch.as_deref())
+    }
+
+    /// Whether the worktree has uncommitted changes or untracked files — the
+    /// equivalent of `git status --porcelain` being non-empty.
+    ///
+    /// Ignored files do not count, just as `git status` does not list them.
+    pub fn is_dirty(&self) -> Result<bool> {
+        Ok(!self
+            .repo
+            .statuses(Some(&mut porcelain_status_options()))?
+            .is_empty())
+    }
+
+    /// How the branch this worktree is checked out on compares with its copy
+    /// on `remote`.
+    ///
+    /// `None` when the worktree is on a detached `HEAD` (there is no branch to
+    /// compare), otherwise the same states as [`GitKeeper::sync_status`].
+    pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
+        let branch = match self.branch() {
+            // `name()` borrows the temporary branch, so convert to an owned
+            // String inside the arm.
+            Ok(branch) => branch.name()?.map(str::to_string),
+            // A detached worktree has no branch to compare.
+            Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(branch) = branch else {
+            return Ok(None);
+        };
+        branch_state(&self.repo, &branch, remote)
     }
 
     /// Reset this worktree's branch to point at `reference` and restore the
@@ -1959,6 +2088,242 @@ mod push_tests {
             repo.git_stdout(&["config", "branch.feature.remote"]),
             "upstream",
             "the upstream remote is recorded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sync_status_tests {
+    use crate::testutil::TestRepo;
+    use crate::{BranchState, GitKeeper, Worktree};
+
+    /// Create a feature worktree based on origin/main (as of now) and return it.
+    fn created(repo: &mut TestRepo) -> Worktree {
+        repo.add_origin("main");
+        repo.keeper().create("feature", None, false).unwrap()
+    }
+
+    #[test]
+    fn unpushed_branch_is_not_pushed() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            Some(BranchState::NotPushed),
+            "a branch the remote does not have is not pushed"
+        );
+    }
+
+    #[test]
+    fn pushed_branch_is_in_sync() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+
+        wt.push("origin", false).unwrap();
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            Some(BranchState::AheadBehind {
+                ahead: 0,
+                behind: 0
+            }),
+            "a freshly pushed branch is in sync; note this also requires the push \
+             to leave a refs/remotes/origin/feature tracking ref behind"
+        );
+    }
+
+    #[test]
+    fn local_commits_after_the_push_count_as_ahead() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+        wt.push("origin", false).unwrap();
+        let wt_str = wt.path().to_str().unwrap();
+        repo.git_run(&["-C", wt_str, "commit", "--allow-empty", "-q", "-m", "ahead"]);
+        repo.git_run(&[
+            "-C",
+            wt_str,
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "ahead again",
+        ]);
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            Some(BranchState::AheadBehind {
+                ahead: 2,
+                behind: 0
+            }),
+            "the two local commits count as ahead"
+        );
+    }
+
+    #[test]
+    fn remote_commits_beyond_the_push_count_as_behind() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+        wt.push("origin", false).unwrap();
+
+        // A commit landing on origin/feature without moving the local branch.
+        repo.git_run(&["switch", "-q", "-c", "advance", "origin/feature"]);
+        repo.write_file("remote.txt", "remote content");
+        repo.commit_all("remote commit");
+        repo.git_run(&["push", "-q", "origin", "advance:refs/heads/feature"]);
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.git_run(&["branch", "-q", "-D", "advance"]);
+        repo.git_run(&["fetch", "-q", "origin"]);
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            Some(BranchState::AheadBehind {
+                ahead: 0,
+                behind: 1
+            }),
+            "the remote-only commit counts as behind"
+        );
+    }
+
+    #[test]
+    fn diverged_branch_is_ahead_and_behind() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+        wt.push("origin", false).unwrap();
+        let wt_str = wt.path().to_str().unwrap();
+        repo.git_run(&["-C", wt_str, "commit", "--allow-empty", "-q", "-m", "ahead"]);
+
+        repo.git_run(&["switch", "-q", "-c", "advance", "origin/feature"]);
+        repo.write_file("remote.txt", "remote content");
+        repo.commit_all("remote commit");
+        repo.git_run(&["push", "-q", "origin", "advance:refs/heads/feature"]);
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.git_run(&["branch", "-q", "-D", "advance"]);
+        repo.git_run(&["fetch", "-q", "origin"]);
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            Some(BranchState::AheadBehind {
+                ahead: 1,
+                behind: 1
+            }),
+            "one commit on each side counts as ahead and behind"
+        );
+    }
+
+    #[test]
+    fn detached_worktree_has_no_branch_to_compare() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+        repo.git_run(&["-C", wt.path().to_str().unwrap(), "switch", "--detach"]);
+
+        let gk = GitKeeper::discover(wt.path()).unwrap();
+        let wt = gk
+            .managed_worktrees()
+            .unwrap()
+            .map(|wt| wt.unwrap())
+            .next()
+            .unwrap();
+
+        assert_eq!(
+            wt.sync_status("origin").unwrap(),
+            None,
+            "a detached worktree has no branch and so no sync status"
+        );
+    }
+
+    #[test]
+    fn gitkeeper_sync_status_is_for_the_current_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // An unpushed local commit on main.
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+
+        let gk = repo.keeper();
+        assert_eq!(
+            gk.sync_status("origin").unwrap(),
+            Some(BranchState::AheadBehind {
+                ahead: 1,
+                behind: 0
+            }),
+            "the current branch (main) is compared against origin/main"
+        );
+    }
+
+    #[test]
+    fn detached_head_has_no_sync_status() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "--detach"]);
+
+        assert_eq!(
+            repo.keeper().sync_status("origin").unwrap(),
+            None,
+            "a detached HEAD has no branch to compare"
+        );
+    }
+
+    #[test]
+    fn is_dirty_reflects_uncommitted_and_untracked_files() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+        let path = wt.path().to_path_buf();
+
+        assert!(!wt.is_dirty().unwrap(), "a fresh worktree is clean");
+
+        std::fs::write(path.join("README.md"), "uncommitted").unwrap();
+        assert!(
+            wt.is_dirty().unwrap(),
+            "a modified tracked file counts as dirty"
+        );
+    }
+
+    #[test]
+    fn is_dirty_counts_untracked_files_like_porcelain_status() {
+        let mut repo = TestRepo::new("main");
+        let wt = created(&mut repo);
+
+        std::fs::write(wt.path().join("untracked.txt"), "new").unwrap();
+
+        assert!(
+            wt.is_dirty().unwrap(),
+            "an untracked file counts as dirty, like `git status --porcelain`"
+        );
+    }
+
+    #[test]
+    fn ignored_files_do_not_count_as_dirty() {
+        let mut repo = TestRepo::new("main");
+
+        repo.write_file(".gitignore", "ignored.log\n");
+        repo.commit_all("add gitignore");
+        repo.write_file("ignored.log", "junk");
+
+        assert!(
+            !repo.keeper().is_dirty().unwrap(),
+            "ignored files must not count as dirty, like `git status`"
+        );
+
+        repo.write_file("untracked.log", "new");
+        assert!(
+            repo.keeper().is_dirty().unwrap(),
+            "untracked files must still count as dirty, like `git status`"
+        );
+    }
+
+    #[test]
+    fn gitkeeper_is_dirty_reflects_the_main_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        assert!(!repo.keeper().is_dirty().unwrap(), "a fresh repo is clean");
+
+        std::fs::write(repo.path().join("README.md"), "uncommitted").unwrap();
+        assert!(
+            repo.keeper().is_dirty().unwrap(),
+            "uncommitted changes are dirty"
         );
     }
 }

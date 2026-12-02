@@ -9,7 +9,7 @@
 
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
-use gitkeeper::GitKeeper;
+use gitkeeper::{BranchState, GitKeeper};
 
 /// The default entry point. Calls `main status`.
 #[command]
@@ -43,13 +43,17 @@ fn status(
     }
 
     let repo = GitKeeper::discover(".")?;
-    let remote = match remote {
-        Some(remote) => remote,
+    // The remote for the main section: what was given, or the repo's default.
+    let main_remote = match &remote {
+        Some(remote) => remote.clone(),
         None => repo.default_remote()?,
     };
-    let remote_head = format!("refs/remotes/{remote}/HEAD");
+    let remote_head = format!("refs/remotes/{main_remote}/HEAD");
 
-    println!("==== {} ====", repo.current_branch()?);
+    // The main branch is not meant to be pushed, so its push state is not
+    // reported.
+    let notes = branch_notes(repo.is_dirty()?, repo.sync_status(&main_remote)?, false);
+    println!("==== {}{} ====", repo.current_branch()?, notes);
     print_commits(&repo, &remote_head, "HEAD")?;
 
     // TODO fetch PR status and other branch details
@@ -57,7 +61,18 @@ fn status(
     for worktree in repo.managed_worktrees()? {
         let worktree = worktree?;
         let worktree_name = worktree.name()?.unwrap_or_default();
-        println!("\n==== {} ====", worktree_name);
+        let worktree_remote = match &remote {
+            Some(remote) => remote.clone(),
+            // Without an explicit remote, compare against the worktree's own
+            // branch remote, the same remote `gk push` would push to.
+            None => worktree.default_remote()?,
+        };
+        let notes = branch_notes(
+            worktree.is_dirty()?,
+            worktree.sync_status(&worktree_remote)?,
+            true,
+        );
+        println!("\n==== {worktree_name}{notes} ====");
         print_commits(
             &repo,
             &remote_head,
@@ -66,6 +81,56 @@ fn status(
     }
 
     Ok(())
+}
+
+/// The short status notes for a branch header, like `gk` prints: uncommitted
+/// changes and how the branch sits against its remote copy.
+///
+/// Empty when there is nothing to report, otherwise the notes joined with
+/// `", "` in brackets, e.g. ` [dirty, pushed]`.
+///
+/// `report_push_state` controls whether the pushed / not-pushed states are
+/// noted: worktrees are the branches meant to be pushed, so the state is
+/// useful there, while the main branch is not meant to be pushed and the
+/// state is just noise. Ahead/behind counts are always reported, but a zero
+/// side is omitted: ` [ahead 1]` rather than ` [ahead 1, behind 0]`.
+fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool) -> String {
+    let mut notes = Vec::new();
+    if dirty {
+        notes.push("dirty".to_string());
+    }
+    let sync_note = match sync {
+        // A detached `HEAD` has no branch to compare, so there is nothing to
+        // say.
+        None => None,
+        Some(BranchState::NotPushed) if report_push_state => Some("not pushed".to_string()),
+        Some(BranchState::AheadBehind { ahead, behind })
+            if report_push_state && ahead == 0 && behind == 0 =>
+        {
+            Some("pushed".to_string())
+        }
+        Some(BranchState::AheadBehind { ahead, behind }) if ahead > 0 || behind > 0 => {
+            let mut parts = Vec::new();
+            if ahead > 0 {
+                parts.push(format!("ahead {ahead}"));
+            }
+            if behind > 0 {
+                parts.push(format!("behind {behind}"));
+            }
+            Some(parts.join(", "))
+        }
+        // The main branch is not meant to be pushed, so its pushed and
+        // not-pushed states are not reported.
+        _ => None,
+    };
+    if let Some(note) = sync_note {
+        notes.push(note);
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join(", "))
+    }
 }
 
 #[allow(unused)]
@@ -355,7 +420,9 @@ fn update(
     prune: bool,
 ) -> Result<(), git2::Error> {
     if !branch.is_empty() || interactive || force || push || prune {
-        unimplemented!("gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented");
+        unimplemented!(
+            "gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented"
+        );
     }
     let mut repo = GitKeeper::discover(".")?;
     let remote = match remote {
@@ -467,7 +534,73 @@ fn prompt_new_branch_name() -> Result<Option<String>, git2::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::reorder_selected;
+    use super::{branch_notes, reorder_selected};
+    use gitkeeper::BranchState;
+
+    fn ahead_behind(ahead: usize, behind: usize) -> BranchState {
+        BranchState::AheadBehind { ahead, behind }
+    }
+
+    #[test]
+    fn worktree_notes_cover_dirty_and_push_state() {
+        // Worktrees are meant to be pushed, so their push state is reported.
+        assert_eq!(branch_notes(false, None, true), "");
+        assert_eq!(branch_notes(true, None, true), " [dirty]");
+        assert_eq!(
+            branch_notes(false, Some(BranchState::NotPushed), true),
+            " [not pushed]"
+        );
+        assert_eq!(
+            branch_notes(true, Some(BranchState::NotPushed), true),
+            " [dirty, not pushed]"
+        );
+        assert_eq!(
+            branch_notes(false, Some(ahead_behind(0, 0)), true),
+            " [pushed]"
+        );
+        assert_eq!(
+            branch_notes(true, Some(ahead_behind(1, 2)), true),
+            " [dirty, ahead 1, behind 2]"
+        );
+    }
+
+    #[test]
+    fn worktree_notes_omit_the_zero_side_of_ahead_behind() {
+        assert_eq!(
+            branch_notes(false, Some(ahead_behind(1, 0)), true),
+            " [ahead 1]"
+        );
+        assert_eq!(
+            branch_notes(false, Some(ahead_behind(0, 3)), true),
+            " [behind 3]"
+        );
+        assert_eq!(
+            branch_notes(true, Some(ahead_behind(2, 0)), true),
+            " [dirty, ahead 2]"
+        );
+    }
+
+    #[test]
+    fn main_notes_hide_the_push_state() {
+        // The main branch is not meant to be pushed, so its push state is
+        // noise: only dirty and non-zero ahead/behind counts are reported.
+        assert_eq!(branch_notes(false, None, false), "");
+        assert_eq!(branch_notes(true, None, false), " [dirty]");
+        assert_eq!(branch_notes(false, Some(BranchState::NotPushed), false), "");
+        assert_eq!(branch_notes(false, Some(ahead_behind(0, 0)), false), "");
+        assert_eq!(
+            branch_notes(false, Some(ahead_behind(1, 0)), false),
+            " [ahead 1]"
+        );
+        assert_eq!(
+            branch_notes(false, Some(ahead_behind(0, 3)), false),
+            " [behind 3]"
+        );
+        assert_eq!(
+            branch_notes(true, Some(ahead_behind(1, 2)), false),
+            " [dirty, ahead 1, behind 2]"
+        );
+    }
 
     /// `items` is newest-first (as `commits_in_range` returns it); the result
     /// must be oldest-first so the picks replay in the order they were made.
