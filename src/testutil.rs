@@ -115,12 +115,19 @@ impl TestRepo {
     /// so `refs/remotes/origin/<branch>` and `refs/remotes/origin/HEAD` exist
     /// (the state left behind by a `git clone`).
     pub fn add_origin(&mut self, branch: &str) {
-        let origin = tempfile::tempdir().unwrap();
-        let origin_path = origin.path();
+        self.add_remote("origin", branch);
+    }
+
+    /// Add a bare remote named `name`, push `branch` to it and set the remote's
+    /// HEAD, so `refs/remotes/<name>/<branch>` and `refs/remotes/<name>/HEAD`
+    /// exist (the state left behind by a `git clone`).
+    pub fn add_remote(&mut self, name: &str, branch: &str) {
+        let remote = tempfile::tempdir().unwrap();
+        let remote_path = remote.path();
 
         let out = Command::new("git")
             .args(["init", "-q", "--bare"])
-            .current_dir(origin_path)
+            .current_dir(remote_path)
             .output()
             .expect("failed to spawn git");
         assert!(
@@ -129,11 +136,11 @@ impl TestRepo {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        self.git_run(&["remote", "add", "origin", origin_path.to_str().unwrap()]);
-        self.git_run(&["push", "-q", "origin", branch]);
-        self.git_run(&["fetch", "-q", "origin"]);
-        self.git_run(&["remote", "set-head", "origin", branch]);
-        self.origins.push(origin);
+        self.git_run(&["remote", "add", name, remote_path.to_str().unwrap()]);
+        self.git_run(&["push", "-q", name, branch]);
+        self.git_run(&["fetch", "-q", name]);
+        self.git_run(&["remote", "set-head", name, branch]);
+        self.origins.push(remote);
     }
 }
 

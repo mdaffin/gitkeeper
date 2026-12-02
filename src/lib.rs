@@ -16,6 +16,58 @@ fn io_err_to_git2(err: std::io::Error) -> git2::Error {
     )
 }
 
+/// Resolve the default remote of a repository.
+///
+/// The signals consulted, in order:
+///
+/// 1. `branch.<branch>.remote` — the branch's upstream (when `branch` is given).
+/// 2. `remote.pushDefault` — git's explicit default remote.
+/// 3. A remote with a `refs/remotes/<name>/HEAD` ref, as set by `git clone`
+///    or `git remote set-head`; `origin` wins when several have one.
+/// 4. The sole remote, when there is exactly one.
+///
+/// Fails with [`git2::ErrorCode::NotFound`] when none of the signals applies.
+fn default_remote(repo: &Repository, branch: Option<&str>) -> Result<String> {
+    if let Some(branch) = branch {
+        let key = format!("branch.{branch}.remote");
+        if let Ok(name) = repo.config()?.get_string(&key) {
+            return Ok(name);
+        }
+    }
+    if let Ok(name) = repo.config()?.get_string("remote.pushDefault") {
+        return Ok(name);
+    }
+    let remotes: Vec<String> = repo
+        .remotes()?
+        .iter()
+        .map(|name| name.ok().flatten())
+        .flatten()
+        .map(str::to_string)
+        .collect();
+    let with_head: Vec<&String> = remotes
+        .iter()
+        .filter(|name| {
+            repo.refname_to_id(&format!("refs/remotes/{name}/HEAD"))
+                .is_ok()
+        })
+        .collect();
+    if let Some(name) = with_head.iter().find(|name| **name == "origin") {
+        return Ok(name.to_string());
+    }
+    if with_head.len() == 1 {
+        return Ok(with_head[0].to_string());
+    }
+    if remotes.len() == 1 {
+        return Ok(remotes[0].clone());
+    }
+    Err(git2::Error::new(
+        git2::ErrorCode::NotFound,
+        git2::ErrorClass::Config,
+        "no default remote found: add a remote, set its default branch \
+         (`git remote set-head <remote> <branch>`), or set `remote.pushDefault`",
+    ))
+}
+
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {
     inner: Repository,
@@ -48,11 +100,41 @@ impl GitKeeper {
         Ok(head.shorthand()?.to_string())
     }
 
+    /// The default remote for the current branch of the main worktree.
+    ///
+    /// Considers the current branch's upstream (`branch.<name>.remote`)
+    /// first, then the same repository-level signals as
+    /// [`Worktree::default_remote`]. A detached or unborn `HEAD` has no
+    /// branch, so the lookup starts from the repository-level signals.
+    pub fn default_remote(&self) -> Result<String> {
+        let head = match self.inner.head() {
+            Ok(head) => head,
+            Err(err) => {
+                if matches!(
+                    err.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) {
+                    return default_remote(&self.inner, None);
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let branch = if head.is_branch() {
+            Some(head.shorthand()?.to_string())
+        } else {
+            None
+        };
+        default_remote(&self.inner, branch.as_deref())
+    }
+
     /// Create a new branch and worktree managed by gitkeeper.
     ///
-    /// A branch `name` is created at `from` (by default
-    /// `refs/remotes/origin/HEAD`) and checked out in a worktree under
-    /// [`Self::data_dir`], with `/` in the name replaced by `-`.
+    /// A branch `name` is created at `from` (by default the default
+    /// remote's default branch, `refs/remotes/<remote>/HEAD` where
+    /// `<remote>` is [`Self::default_remote`]) and checked out in a
+    /// worktree under [`Self::data_dir`], with `/` in the name replaced
+    /// by `-`.
     ///
     /// With `force`, an existing branch is replaced and an existing
     /// worktree is reused: its branch and working tree are reset to the
@@ -62,13 +144,15 @@ impl GitKeeper {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
 
-        // TODO this should not be hard coded to origin
-        let reference = from.unwrap_or("refs/remotes/origin/HEAD");
+        let reference = match from {
+            Some(from) => from.to_string(),
+            None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
+        };
 
         if force {
             match self.managed_worktree(&worktree_name) {
                 Ok(worktree) => {
-                    worktree.hard_reset_to(reference)?;
+                    worktree.hard_reset_to(&reference)?;
                     return Ok(worktree);
                 }
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {}
@@ -76,7 +160,7 @@ impl GitKeeper {
             };
         }
 
-        let base_commit = self.inner.revparse_single(reference)?.peel_to_commit()?;
+        let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
 
         // Remember whether we created a new branch, so that if the worktree then
         // fails to be created we roll the branch back instead of leaving it
@@ -338,6 +422,33 @@ impl Worktree {
             .find_branch(self.repo.head()?.shorthand()?, git2::BranchType::Local)
     }
 
+    /// The default remote for the branch this worktree has checked out.
+    ///
+    /// Considers the branch's upstream (`branch.<name>.remote`) first, then
+    /// `remote.pushDefault`, a remote with a `refs/remotes/<name>/HEAD` ref
+    /// (set by `git clone` or `git remote set-head`), and the sole remote
+    /// when there is exactly one. Fails with [`git2::ErrorCode::NotFound`]
+    /// when none applies.
+    ///
+    /// A detached worktree has no branch, so the lookup starts from the
+    /// repository-level signals.
+    pub fn default_remote(&self) -> Result<String> {
+        let branch = match self.branch() {
+            Ok(branch) => branch.name()?.map(str::to_string),
+            // A detached (or unborn) worktree has no branch to look up.
+            Err(err)
+                if matches!(
+                    err.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) =>
+            {
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        default_remote(&self.repo, branch.as_deref())
+    }
+
     /// Reset this worktree's branch to point at `reference` and restore the
     /// index and working tree to match it — the equivalent of
     /// `git reset --hard <ref>`.
@@ -444,8 +555,8 @@ impl Worktree {
         Ok(())
     }
 
-    /// Push this worktree's branch to `origin`, setting it as the branch's
-    /// upstream — the equivalent of `git push --set-upstream origin <branch>`.
+    /// Push this worktree's branch to `remote`, setting it as the branch's
+    /// upstream — the equivalent of `git push --set-upstream <remote> <branch>`.
     ///
     /// With `force`, a force refspec is used. This is a plain force (libgit2 has
     /// no force-with-lease), so the remote branch is overwritten even if it has
@@ -454,7 +565,7 @@ impl Worktree {
     ///
     /// Pushes the branch the worktree is checked out on; a detached worktree has
     /// no branch and so cannot be pushed.
-    pub fn push(&self, force: bool) -> Result<()> {
+    pub fn push(&self, remote: &str, force: bool) -> Result<()> {
         let name = self
             .branch()?
             .name()?
@@ -467,26 +578,28 @@ impl Worktree {
             })?
             .to_string();
 
-        let mut remote = self.repo.find_remote("origin")?;
+        let remote_name = remote;
+        let mut remote = self.repo.find_remote(remote_name)?;
         let refspec = if force {
             format!("+refs/heads/{name}:refs/heads/{name}")
         } else {
             format!("refs/heads/{name}:refs/heads/{name}")
         };
         remote.push(&[refspec], None)?;
+        drop(remote);
 
-        // Record the upstream, like `git push --set-upstream origin <name>`.
+        // Record the upstream, like `git push --set-upstream <remote> <name>`.
         let mut config = self.repo.config()?;
-        config.set_str(&format!("branch.{name}.remote"), "origin")?;
+        config.set_str(&format!("branch.{name}.remote"), remote_name)?;
         config.set_str(
             &format!("branch.{name}.merge"),
             &format!("refs/heads/{name}"),
         )?;
 
         if force {
-            println!("pushed {name} to origin (force)");
+            println!("pushed {name} to {remote_name} (force)");
         } else {
-            println!("pushed {name} to origin");
+            println!("pushed {name} to {remote_name}");
         }
         Ok(())
     }
@@ -659,6 +772,20 @@ mod create_branch_tests {
             gk.current_branch().unwrap(),
             "feature",
             "the worktree is checked out on the new branch"
+        );
+    }
+
+    #[test]
+    fn creates_branch_and_worktree_from_a_non_origin_default_remote() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin` at all
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "upstream/main"]),
+            "the new branch is based on the default remote's default branch"
         );
     }
 
@@ -1611,12 +1738,140 @@ mod commits_in_range_tests {
 }
 
 #[cfg(test)]
+mod default_remote_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn discovers_a_single_remote_that_is_not_named_origin() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "upstream");
+    }
+
+    #[test]
+    fn prefers_origin_when_several_remotes_have_a_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.add_remote("origin", "main");
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "origin");
+    }
+
+    #[test]
+    fn branch_upstream_wins() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["config", "branch.main.remote", "upstream"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "upstream",
+            "the current branch's upstream wins over the repository-level signals"
+        );
+    }
+
+    #[test]
+    fn push_default_wins_over_default_branch_refs() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["config", "remote.pushDefault", "upstream"]);
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "upstream");
+    }
+
+    #[test]
+    fn errors_when_there_are_no_remotes() {
+        let repo = TestRepo::new("main");
+
+        assert!(repo.keeper().default_remote().is_err());
+    }
+
+    #[test]
+    fn errors_when_no_signal_applies() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("one", "main");
+        repo.add_remote("two", "main");
+        // Remove both default-branch refs, leaving two remotes and no signal.
+        repo.git_run(&["remote", "set-head", "--delete", "one"]);
+        repo.git_run(&["remote", "set-head", "--delete", "two"]);
+
+        assert!(repo.keeper().default_remote().is_err());
+    }
+
+    #[test]
+    fn worktree_considers_its_own_branch_not_the_main_worktrees() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        repo.git_run(&["config", "branch.main.remote", "upstream"]);
+        repo.git_run(&["config", "branch.feature.remote", "origin"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "upstream",
+            "the main worktree's current branch decides its default remote"
+        );
+        assert_eq!(
+            wt.default_remote().unwrap(),
+            "origin",
+            "the worktree's own branch decides its default remote"
+        );
+    }
+
+    #[test]
+    fn detached_main_worktree_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.git_run(&["switch", "--detach"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "origin",
+            "with no branch, the repository-level signals decide"
+        );
+    }
+
+    #[test]
+    fn detached_worktree_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        repo.git_run(&["-C", wt.path().to_str().unwrap(), "switch", "--detach"]);
+
+        assert_eq!(
+            wt.default_remote().unwrap(),
+            "origin",
+            "with no branch, the repository-level signals decide"
+        );
+    }
+
+    #[test]
+    fn unborn_head_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        // Delete the branch while HEAD still points at it, leaving an unborn HEAD.
+        repo.git_run(&["update-ref", "-d", "refs/heads/main"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "origin",
+            "with no commits yet, the repository-level signals decide"
+        );
+    }
+}
+
+#[cfg(test)]
 mod push_tests {
     use crate::testutil::TestRepo;
 
-    /// The sha of a branch as seen on `origin`, read with `ls-remote`.
-    fn remote_sha(repo: &TestRepo, name: &str) -> String {
-        repo.git_stdout(&["ls-remote", "origin", &format!("refs/heads/{name}")])
+    /// The sha of a branch as seen on `remote`, read with `ls-remote`.
+    fn remote_sha(repo: &TestRepo, remote: &str, name: &str) -> String {
+        repo.git_stdout(&["ls-remote", remote, &format!("refs/heads/{name}")])
             .split_whitespace()
             .next()
             .unwrap()
@@ -1629,10 +1884,10 @@ mod push_tests {
         repo.add_origin("main");
         let wt = repo.keeper().create("feature", None, false).unwrap();
 
-        wt.push(false).unwrap();
+        wt.push("origin", false).unwrap();
 
         assert_eq!(
-            remote_sha(&repo, "feature"),
+            remote_sha(&repo, "origin", "feature"),
             repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
             "origin/feature should equal the local branch"
         );
@@ -1661,22 +1916,49 @@ mod push_tests {
         repo.commit_all("origin-only commit");
         let ahead = repo.git_stdout(&["rev-parse", "main"]);
         repo.git_run(&["push", "-q", "origin", "main:refs/heads/feature"]);
-        assert_eq!(remote_sha(&repo, "feature"), ahead);
+        assert_eq!(remote_sha(&repo, "origin", "feature"), ahead);
 
         // A plain (non-force) push must not clobber an ahead remote branch.
-        let _ = wt.push(false);
+        let _ = wt.push("origin", false);
         assert_eq!(
-            remote_sha(&repo, "feature"),
+            remote_sha(&repo, "origin", "feature"),
             ahead,
             "a non-force push must leave an ahead remote branch untouched"
         );
 
         // A force push overwrites origin/feature with the local branch.
-        wt.push(true).unwrap();
+        wt.push("origin", true).unwrap();
         assert_eq!(
-            remote_sha(&repo, "feature"),
+            remote_sha(&repo, "origin", "feature"),
             local_feature,
             "force push overwrites the remote branch"
+        );
+    }
+
+    #[test]
+    fn push_pushes_to_and_records_the_given_remote() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        wt.push("upstream", false).unwrap();
+
+        assert_eq!(
+            remote_sha(&repo, "upstream", "feature"),
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            "upstream/feature should equal the local branch"
+        );
+        assert!(
+            !repo
+                .git_stdout(&["ls-remote", "origin"])
+                .contains("refs/heads/feature"),
+            "origin/feature must not be created"
+        );
+        assert_eq!(
+            repo.git_stdout(&["config", "branch.feature.remote"]),
+            "upstream",
+            "the upstream remote is recorded"
         );
     }
 }

@@ -14,10 +14,10 @@ use gitkeeper::GitKeeper;
 /// The default entry point. Calls `main status`.
 #[command]
 fn main(
-    /// The remote whose default branch is used as the base
+    /// The remote whose default branch is used as the base, defaults to the
+    /// repo's default remote
     #[flag(-r)]
-    #[default("origin")]
-    remote: String,
+    remote: Option<String>,
 ) -> Result<(), git2::Error> {
     status(remote)
 }
@@ -25,10 +25,10 @@ fn main(
 /// Display all gitkeeper worktrees with which commits are on them
 #[command]
 fn status(
-    /// The remote whose default branch is used as the base
+    /// The remote whose default branch is used as the base, defaults to the
+    /// repo's default remote
     #[flag(-r)]
-    #[default("origin")]
-    remote: String,
+    remote: Option<String>,
 ) -> Result<(), git2::Error> {
     fn print_commits(repo: &GitKeeper, from: &str, to: &str) -> Result<(), git2::Error> {
         for commit in repo.commits_in_range(from, to)? {
@@ -43,6 +43,10 @@ fn status(
     }
 
     let repo = GitKeeper::discover(".")?;
+    let remote = match remote {
+        Some(remote) => remote,
+        None => repo.default_remote()?,
+    };
     let remote_head = format!("refs/remotes/{remote}/HEAD");
 
     println!("==== {} ====", repo.current_branch()?);
@@ -130,10 +134,12 @@ fn cherry_pick(
     };
 
     // When no commits are given, list the commits on the current branch that are
-    // ahead of the upstream default branch and let the user choose which to pick.
+    // ahead of the default remote's default branch and let the user choose which
+    // to pick.
     let commits = if commits.is_empty() {
+        let default_branch = format!("refs/remotes/{}/HEAD", repo.default_remote()?);
         let commits: Vec<git2::Commit> = repo
-            .commits_in_range("refs/remotes/origin/HEAD", "HEAD")?
+            .commits_in_range(&default_branch, "HEAD")?
             .collect::<Result<Vec<_>, _>>()?;
         if commits.is_empty() {
             println!("No commits to select. They might already be on the branch '{branch}'.");
@@ -200,7 +206,8 @@ fn push(
     };
     let worktree_name = branch.replace('/', "-");
     let worktree = repo.managed_worktree(&worktree_name)?;
-    worktree.push(force)?;
+    let remote = worktree.default_remote()?;
+    worktree.push(&remote, force)?;
     Ok(())
 }
 
@@ -331,10 +338,9 @@ fn update(
     /// Update main and these branches only, defaults to all branches
     #[rest]
     branch: Vec<String>,
-    /// The remote the branch belongs to
+    /// The remote the branch belongs to, defaults to the repo's default remote
     #[flag(-r)]
-    #[default("origin")]
-    remote: String,
+    remote: Option<String>,
     /// Make a list of commits and let the user modify these before rebasing main
     #[flag(-i)]
     interactive: bool,
@@ -352,6 +358,10 @@ fn update(
         unimplemented!("gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented");
     }
     let mut repo = GitKeeper::discover(".")?;
+    let remote = match remote {
+        Some(remote) => remote,
+        None => repo.default_remote()?,
+    };
     repo.pull(&remote)?;
     Ok(())
 }
