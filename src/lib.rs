@@ -1,5 +1,6 @@
 //! Discover git repositories and enumerate the gitkeeper worktrees they manage.
 
+pub mod auth;
 pub mod color;
 
 #[cfg(test)]
@@ -415,7 +416,9 @@ impl GitKeeper {
 
         let remote_name = remote;
         let mut remote = self.inner.find_remote(remote_name)?;
-        remote.fetch::<&str>(&[], Some(&mut git2::FetchOptions::new()), None)?;
+        let mut fetch = git2::FetchOptions::new();
+        fetch.remote_callbacks(auth::remote_callbacks(self.inner.config()?));
+        remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
         drop(remote);
 
         let upstream = self
@@ -752,7 +755,9 @@ impl Worktree {
         } else {
             format!("refs/heads/{name}:refs/heads/{name}")
         };
-        remote.push(&[refspec], None)?;
+        let mut push = git2::PushOptions::new();
+        push.remote_callbacks(auth::remote_callbacks(self.repo.config()?));
+        remote.push(&[refspec], Some(&mut push))?;
         drop(remote);
 
         // Record the upstream, like `git push --set-upstream <remote> <name>`.
@@ -2672,5 +2677,398 @@ mod pull_tests {
             repo.git_stdout(&["status", "--porcelain"]).is_empty(),
             "the worktree is untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use crate::auth::{CredentialGate, prompt_disabled, resolve_credentials};
+    use git2::{Config, ConfigLevel, CredentialType, ErrorCode};
+    use std::path::Path;
+
+    const URL: &str = "https://example.com/repo.git";
+
+    /// A hermetic configuration: a fresh [`Config`] holding a single temp
+    /// file with the given `key = value` settings, so the real user's
+    /// configuration is never read.
+    fn test_config(settings: &[(&str, &str)]) -> (Config, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::new().unwrap();
+        config
+            .add_file(&tmp.path().join("config"), ConfigLevel::App, false)
+            .unwrap();
+        for (key, value) in settings {
+            config.set_str(key, value).unwrap();
+        }
+        (config, tmp)
+    }
+
+    /// An inline `credential.helper` value that touches `marker` when it
+    /// runs, then prints the given username and, optionally, password — a
+    /// marker proving the helper was (or was not) reached.
+    fn helper_that_touches(
+        marker: &Path,
+        username: &str,
+        password: Option<&str>,
+    ) -> String {
+        let mut body = format!("touch {}", marker.display());
+        body.push_str(&format!("; echo username={username}"));
+        if let Some(password) = password {
+            body.push_str(&format!("; echo password={password}"));
+        }
+        // POSIX sh requires `;` or `&` before a closing `}` of a brace group.
+        format!("!f() {{ {body}; }}; f")
+    }
+
+    /// An inline `credential.helper` value that only prints a password when
+    /// the `username=` line on its stdin matches `expected_username` — an
+    /// oracle proving which username gitkeeper handed to the helper.
+    fn helper_oracle(expected_username: &str) -> String {
+        format!(
+            "!f() {{ if grep -q '^username={expected_username}$'; then \
+             echo username={expected_username}; echo password=oraclepassword; fi }}; f"
+        )
+    }
+
+    fn assert_userpass(cred: &git2::Cred) {
+        assert_eq!(
+            cred.credtype(),
+            CredentialType::USER_PASS_PLAINTEXT.bits(),
+            "expected a username/password credential"
+        );
+    }
+
+    fn assert_ssh_key(cred: &git2::Cred) {
+        assert_eq!(
+            cred.credtype(),
+            CredentialType::SSH_KEY.bits(),
+            "expected an ssh-agent key credential"
+        );
+    }
+
+    #[test]
+    fn configured_pair_beats_incomplete_host_level_and_helper() {
+        // Bind the tempdir: dropping it would delete the marker's parent.
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[
+            ("credential.https://example.com/repo.git.username", "exactuser"),
+            ("credential.https://example.com/repo.git.password", "exactpassword"),
+            // An incomplete host level: a username without a password.
+            ("credential.https://example.com.username", "hostuser"),
+            (
+                "credential.helper",
+                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+            ),
+        ]);
+
+        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        assert_userpass(&cred);
+        assert!(
+            !marker.exists(),
+            "the helper must not run when a pair is configured"
+        );
+    }
+
+    #[test]
+    fn configured_pair_at_host_level() {
+        // Bind the tempdir: dropping it would delete the marker's parent.
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[
+            ("credential.https://example.com.username", "hostuser"),
+            ("credential.https://example.com.password", "hostpassword"),
+            (
+                "credential.helper",
+                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+            ),
+        ]);
+
+        // A non-standard port keeps the exact-URL key distinct from the host.
+        let url = "https://example.com:8443/repo.git";
+        let cred = resolve_credentials(&config, url, None, false).unwrap();
+        assert_userpass(&cred);
+        assert!(
+            !marker.exists(),
+            "the helper must not run when a pair is configured"
+        );
+    }
+
+    #[test]
+    fn configured_pair_skips_incomplete_exact_level() {
+        // Bind the tempdir: dropping it would delete the marker's parent.
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[
+            // An incomplete exact level: a username without a password.
+            ("credential.https://example.com/repo.git.username", "exactuser"),
+            ("credential.https://example.com.username", "hostuser"),
+            ("credential.https://example.com.password", "hostpassword"),
+            (
+                "credential.helper",
+                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+            ),
+        ]);
+
+        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        assert_userpass(&cred);
+        assert!(
+            !marker.exists(),
+            "the helper must not run when a pair is configured"
+        );
+    }
+
+    #[test]
+    fn helper_receives_exact_username_over_host() {
+        let (config, _) = test_config(&[
+            ("credential.https://example.com/repo.git.username", "exactuser"),
+            ("credential.https://example.com.username", "hostuser"),
+            ("credential.helper", &helper_oracle("exactuser")),
+        ]);
+
+        let cred = resolve_credentials(&config, URL, None, false)
+            .expect("the helper matched the exact-level username");
+        assert_userpass(&cred);
+    }
+
+    #[test]
+    fn helper_receives_host_username_fallback() {
+        let (config, _) = test_config(&[
+            ("credential.https://example.com.username", "hostuser"),
+            ("credential.helper", &helper_oracle("hostuser")),
+        ]);
+
+        let cred = resolve_credentials(&config, URL, None, false)
+            .expect("the helper matched the host-level username");
+        assert_userpass(&cred);
+    }
+
+    #[test]
+    fn helper_pair_is_used() {
+        // Bind the tempdir: dropping it would delete the marker's parent.
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+        )]);
+
+        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        assert_userpass(&cred);
+        assert!(
+            marker.exists(),
+            "the helper must run when no pair is configured"
+        );
+    }
+
+    #[test]
+    fn helper_username_alone_falls_through() {
+        // Bind the tempdir: dropping it would delete the marker's parent.
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            &helper_that_touches(&marker, "helperuser", None),
+        )]);
+
+        let err = resolve_credentials(&config, URL, None, false)
+            .err()
+            .expect("a username without a password is not a credential");
+        assert_eq!(err.code(), ErrorCode::Auth);
+        assert!(
+            marker.exists(),
+            "the helper ran and supplied only a username"
+        );
+    }
+
+    #[test]
+    fn no_credentials_when_prompting_disabled() {
+        let (config, _) = test_config(&[]);
+
+        let err = resolve_credentials(&config, URL, None, false)
+            .err()
+            .expect("no credentials and no prompting");
+        assert_eq!(err.code(), ErrorCode::Auth);
+        assert!(
+            err.message().contains("GIT_TERMINAL_PROMPT"),
+            "the error should point at the environment variable: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn git_terminal_prompt_values_that_disable_prompting() {
+        // Falsy values (case-insensitive, surrounding whitespace ignored).
+        assert!(prompt_disabled(""));
+        assert!(prompt_disabled("0"));
+        assert!(prompt_disabled("false"));
+        assert!(prompt_disabled("FALSE"));
+        assert!(prompt_disabled("no"));
+        assert!(prompt_disabled("OFF"));
+        assert!(prompt_disabled(" False "));
+        // Truthy values keep prompting enabled.
+        assert!(!prompt_disabled("1"));
+        assert!(!prompt_disabled("true"));
+        assert!(!prompt_disabled("yes"));
+        assert!(!prompt_disabled("on"));
+        // An unrecognized non-empty value is treated as enabled (lenient;
+        // git would abort with a parse error here).
+        assert!(!prompt_disabled("banana"));
+    }
+
+    #[test]
+    fn ssh_url_uses_agent_key() {
+        let (config, _) = test_config(&[]);
+
+        let cred = resolve_credentials(&config, "ssh://git@example.com/repo.git", Some("git"), false)
+            .unwrap();
+        assert_ssh_key(&cred);
+    }
+
+    #[test]
+    fn scp_like_url_uses_agent_key() {
+        let (config, _) = test_config(&[]);
+
+        let cred = resolve_credentials(
+            &config,
+            "git@example.com:gitkeeper/repo.git",
+            Some("git"),
+            false,
+        )
+        .unwrap();
+        assert_ssh_key(&cred);
+    }
+
+    #[test]
+    fn ssh_username_from_host_config() {
+        let (config, _) = test_config(&[("credential.ssh://example.com.username", "git")]);
+
+        let cred = resolve_credentials(
+            &config,
+            "ssh://example.com/repo.git",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_ssh_key(&cred);
+    }
+
+    /// An IPv6 literal host (`[::1]`) is kept whole when deriving the
+    /// `protocol://host` configuration level, so `credential.ssh://[::1].*` is
+    /// found. (F5)
+    #[test]
+    fn ssh_ipv6_host_uses_host_config() {
+        let (config, _) = test_config(&[("credential.ssh://[::1].username", "git")]);
+
+        let cred = resolve_credentials(&config, "ssh://[::1]:2222/repo.git", None, false).unwrap();
+        assert_ssh_key(&cred);
+    }
+
+    #[test]
+    fn ssh_username_from_global_config() {
+        let (config, _) = test_config(&[("credential.username", "git")]);
+
+        let cred = resolve_credentials(
+            &config,
+            "ssh://example.com/repo.git",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_ssh_key(&cred);
+    }
+
+    #[test]
+    fn ssh_without_username_and_prompting_disabled_errors() {
+        let (config, _) = test_config(&[]);
+
+        let err = resolve_credentials(&config, "ssh://example.com/repo.git", None, false)
+            .err()
+            .expect("no username to authenticate with");
+        assert_eq!(err.code(), ErrorCode::Auth);
+    }
+
+    /// libgit2's ssh transport re-invokes the credentials callback while
+    /// authentication keeps failing (`GIT_EAUTH`), so a deterministic
+    /// callback would spin forever. The first attempt for a
+    /// `(url, username)` pair is allowed through; a retry for the same pair —
+    /// exactly what the retry loop does — must return a definitive error
+    /// instead. (F1)
+    #[test]
+    fn gate_breaks_ssh_retry_loop() {
+        let mut gate = CredentialGate::new();
+
+        // The first attempt is recorded and allowed through.
+        gate.record("ssh://git@example.com/repo.git", Some("git"))
+            .expect("the first attempt is recorded, not an error");
+
+        // A retry for the same (url, username) fails, breaking the loop.
+        let err = gate
+            .record("ssh://git@example.com/repo.git", Some("git"))
+            .expect_err("a repeated attempt must fail with an authentication error");
+        assert_eq!(err.code(), ErrorCode::Auth);
+
+        // A different username is a fresh attempt and is allowed through.
+        gate.record("ssh://git@example.com/repo.git", Some("other"))
+            .expect("a different username is a new attempt");
+    }
+
+    /// An `https` URL with a port and a `user@` must not be misrouted to the
+    /// ssh-agent as if it were scp-like. With prompting disabled and no
+    /// credentials, it must fail rather than yield an ssh-key credential. (F3)
+    #[test]
+    fn https_url_with_user_and_port_is_not_scp_like() {
+        let (config, _) = test_config(&[]);
+
+        let err = resolve_credentials(
+            &config,
+            "https://user@example.com:443/repo.git",
+            Some("user"),
+            false,
+        )
+        .err()
+        .expect("an https URL with a port must not be treated as scp-like/ssh");
+        assert_eq!(err.code(), ErrorCode::Auth);
+    }
+
+    /// A userless scp-like URL (`host:path`) routes to the ssh-agent, as
+    /// libgit2 and git accept it. (F3)
+    #[test]
+    fn userless_scp_like_routes_to_agent() {
+        let (config, _) = test_config(&[]);
+
+        let cred = resolve_credentials(&config, "localhost:2022/repo.git", Some("git"), false)
+            .expect("a userless scp-like URL must be treated as ssh");
+        assert_ssh_key(&cred);
+    }
+
+    /// A userless scp-like URL with no username and prompting disabled fails
+    /// with an authentication error (it is not silently handed to the agent).
+    #[test]
+    fn userless_scp_like_without_username_errors() {
+        let (config, _) = test_config(&[]);
+
+        let err = resolve_credentials(&config, "localhost:2022/repo.git", None, false)
+            .err()
+            .expect("no username and no prompting means no ssh credential");
+        assert_eq!(err.code(), ErrorCode::Auth);
+    }
+
+    /// The username embedded in the URL beats a configured
+    /// `credential.username` when seeding a helper: the helper must receive
+    /// the URL's username on stdin. (F6)
+    #[test]
+    fn url_username_beats_configured_username_for_helper() {
+        let (config, _) = test_config(&[
+            ("credential.username", "configuser"),
+            ("credential.helper", &helper_oracle("urluser")),
+        ]);
+
+        // The oracle only emits a password if it saw `username=urluser` on
+        // stdin; if the configured username won instead it would emit nothing
+        // and resolution would fall through to an error.
+        let cred = resolve_credentials(&config, URL, Some("urluser"), false)
+            .expect("the helper received the URL-embedded username");
+        assert_userpass(&cred);
     }
 }
