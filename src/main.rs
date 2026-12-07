@@ -4,7 +4,6 @@
 //! This file declares the top-level command signatures so their command-line shape matches `gk`.
 //! In the script the public commands are the `main <name>` defs; since defcmd's root is implied,
 //! `main cherry-pick` here becomes `#[command("cherry-pick")]` and is invoked as `gk cherry-pick`.
-//! The bodies are `unimplemented!()` until their milestone implements them.
 #![warn(missing_docs)]
 
 use defcmd::command;
@@ -236,7 +235,7 @@ fn cherry_pick(
     // Acquire the worktree: create the branch + worktree (base = `--stack`, else
     // the default branch) when `--create-branch` is set, otherwise use the
     // existing managed worktree. `--force` only applies to the create path; on
-    // its own it is a no-op (its push `--force-with-lease` role is unimplemented).
+    // its own it is a no-op.
     let worktree = if create_branch {
         repo.create(&branch, stack.as_deref(), force)?
     } else {
@@ -442,9 +441,6 @@ fn reparent(
 
 /// Update the current branch of the main worktree from the remote by rebasing
 /// its commits on top of it — the equivalent of `git pull --rebase --autostash`.
-///
-/// This milestone only supports the bare form (no branch arguments, no flags);
-/// the flags and branch selection belong to a later milestone.
 #[command]
 fn update(
     /// Update main and these branches only, defaults to all branches
