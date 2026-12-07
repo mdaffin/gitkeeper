@@ -196,20 +196,6 @@ stacked on top.
 | `--push`      | `-p`  | Push each rebuilt branch with `--force-with-lease`.                |
 | `--force`     | `-f`  | Rebuild even if the branch has commits not on main, dropping them. |
 
-### `gk list`
-
-List the branches gitkeeper manages.
-
-### `gk rebase`
-
-Rebase your main worktree onto an upstream branch.
-
-| Flag            | Short | Description                                                         |
-| --------------- | ----- | ------------------------------------------------------------------- |
-| `--branch`      | `-b`  | The branch to rebase onto. Defaults to the detected default branch. |
-| `--remote`      | `-r`  | The remote to pull from. Defaults to `origin`.                      |
-| `--interactive` | `-i`  | Edit the commits before rebasing.                                   |
-
 ### `gk run-in`
 
 Run a git command inside the worktree of a specific branch.
@@ -244,4 +230,4 @@ you; it only picks commits _off_ it for the branches it manages.
 
 **Can I use branches outside of gitkeeper?**
 Yes, but only gitkeeper-managed worktrees are tracked and auto-detected. Run
-`gk list` to see what it manages.
+`gk status` to see what it manages.
