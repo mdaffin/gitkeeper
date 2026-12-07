@@ -149,8 +149,7 @@ fn default_remote(repo: &Repository, branch: Option<&str>) -> Result<String> {
     let remotes: Vec<String> = repo
         .remotes()?
         .iter()
-        .map(|name| name.ok().flatten())
-        .flatten()
+        .filter_map(|name| name.ok().flatten())
         .map(str::to_string)
         .collect();
     let with_head: Vec<&String> = remotes
@@ -472,17 +471,15 @@ impl GitKeeper {
 
         match result {
             Ok(()) => {
-                if stashed {
-                    if let Err(err) = self.inner.stash_pop(0, None) {
-                        return Err(git2::Error::new(
-                            git2::ErrorCode::GenericError,
-                            git2::ErrorClass::Stash,
-                            format!(
-                                "updated {branch} but could not restore the stashed changes \
+                if stashed && let Err(err) = self.inner.stash_pop(0, None) {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::GenericError,
+                        git2::ErrorClass::Stash,
+                        format!(
+                            "updated {branch} but could not restore the stashed changes \
                                  (they remain in the stash list): {err}"
-                            ),
-                        ));
-                    }
+                        ),
+                    ));
                 }
 
                 println!(
@@ -714,17 +711,15 @@ impl Worktree {
     /// changes or untracked files — like `git worktree remove` with or
     /// without `--force`.
     pub fn remove(self, force: bool) -> Result<()> {
-        if !force {
-            if !self.repo.statuses(None)?.is_empty() {
-                return Err(git2::Error::new(
-                    git2::ErrorCode::GenericError,
-                    git2::ErrorClass::Worktree,
-                    format!(
-                        "cannot remove {}: the worktree has uncommitted changes or untracked files; use force to remove it anyway",
-                        self.worktree.name()?.unwrap_or_default()
-                    ),
-                ));
-            }
+        if !force && !self.repo.statuses(None)?.is_empty() {
+            return Err(git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Worktree,
+                format!(
+                    "cannot remove {}: the worktree has uncommitted changes or untracked files; use force to remove it anyway",
+                    self.worktree.name()?.unwrap_or_default()
+                ),
+            ));
         }
 
         let mut branch = self.branch()?;
@@ -840,10 +835,7 @@ impl Iterator for ManagedWorktrees<'_> {
                     Ok(repo) => repo,
                     Err(err) => return Some(Err(err)),
                 };
-                return Some(Ok(Worktree {
-                    repo: repo,
-                    worktree: worktree,
-                }));
+                return Some(Ok(Worktree { repo, worktree }));
             }
         }
         None
@@ -2702,8 +2694,8 @@ mod pull_tests {
 #[cfg(test)]
 mod auth_tests {
     use crate::auth::{
-        approve, remote_callbacks, resolve_and_capture, ssl_no_verify,
-        CredentialGate, prompt_disabled, resolve_credentials,
+        CredentialGate, approve, prompt_disabled, remote_callbacks, resolve_and_capture,
+        resolve_credentials, ssl_no_verify,
     };
     use git2::{Config, ConfigLevel, CredentialType, ErrorCode};
     use std::path::Path;
@@ -2729,11 +2721,7 @@ mod auth_tests {
     /// An inline `credential.helper` value that touches `marker` when it
     /// runs, then prints the given username and, optionally, password — a
     /// marker proving the helper was (or was not) reached.
-    fn helper_that_touches(
-        marker: &Path,
-        username: &str,
-        password: Option<&str>,
-    ) -> String {
+    fn helper_that_touches(marker: &Path, username: &str, password: Option<&str>) -> String {
         let mut body = format!("touch {}", marker.display());
         body.push_str(&format!("; echo username={username}"));
         if let Some(password) = password {
@@ -2761,9 +2749,7 @@ mod auth_tests {
         let path = tmp.path().join("config");
         std::fs::write(&path, contents).unwrap();
         let mut config = Config::new().unwrap();
-        config
-            .add_file(&path, ConfigLevel::App, false)
-            .unwrap();
+        config.add_file(&path, ConfigLevel::App, false).unwrap();
         (config, tmp)
     }
 
@@ -2817,8 +2803,14 @@ mod auth_tests {
         let marker_dir = tempfile::tempdir().unwrap();
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[
-            ("credential.https://example.com/repo.git.username", "exactuser"),
-            ("credential.https://example.com/repo.git.password", "exactpassword"),
+            (
+                "credential.https://example.com/repo.git.username",
+                "exactuser",
+            ),
+            (
+                "credential.https://example.com/repo.git.password",
+                "exactpassword",
+            ),
             // An incomplete host level: a username without a password.
             ("credential.https://example.com.username", "hostuser"),
             // The exact-URL level is in scope only because the path is
@@ -2869,7 +2861,10 @@ mod auth_tests {
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[
             // An incomplete exact level: a username without a password.
-            ("credential.https://example.com/repo.git.username", "exactuser"),
+            (
+                "credential.https://example.com/repo.git.username",
+                "exactuser",
+            ),
             ("credential.https://example.com.username", "hostuser"),
             ("credential.https://example.com.password", "hostpassword"),
             // The exact-URL level is in scope only because the path is
@@ -2892,7 +2887,10 @@ mod auth_tests {
     #[test]
     fn helper_receives_exact_username_over_host() {
         let (config, _) = test_config(&[
-            ("credential.https://example.com/repo.git.username", "exactuser"),
+            (
+                "credential.https://example.com/repo.git.username",
+                "exactuser",
+            ),
             ("credential.https://example.com.username", "hostuser"),
             // The exact-URL level is in scope only because the path is
             // part of the credential scope (useHttpPath defaults to false).
@@ -2994,8 +2992,13 @@ mod auth_tests {
     fn ssh_url_uses_agent_key() {
         let (config, _) = test_config(&[]);
 
-        let cred = resolve_credentials(&config, "ssh://git@example.com/repo.git", Some("git"), false)
-            .unwrap();
+        let cred = resolve_credentials(
+            &config,
+            "ssh://git@example.com/repo.git",
+            Some("git"),
+            false,
+        )
+        .unwrap();
         assert_ssh_key(&cred);
     }
 
@@ -3017,13 +3020,7 @@ mod auth_tests {
     fn ssh_username_from_host_config() {
         let (config, _) = test_config(&[("credential.ssh://example.com.username", "git")]);
 
-        let cred = resolve_credentials(
-            &config,
-            "ssh://example.com/repo.git",
-            None,
-            false,
-        )
-        .unwrap();
+        let cred = resolve_credentials(&config, "ssh://example.com/repo.git", None, false).unwrap();
         assert_ssh_key(&cred);
     }
 
@@ -3042,13 +3039,7 @@ mod auth_tests {
     fn ssh_username_from_global_config() {
         let (config, _) = test_config(&[("credential.username", "git")]);
 
-        let cred = resolve_credentials(
-            &config,
-            "ssh://example.com/repo.git",
-            None,
-            false,
-        )
-        .unwrap();
+        let cred = resolve_credentials(&config, "ssh://example.com/repo.git", None, false).unwrap();
         assert_ssh_key(&cred);
     }
 
@@ -3153,10 +3144,7 @@ mod auth_tests {
     #[test]
     fn approve_feeds_the_credential_to_the_helper() {
         let out = tempfile::tempdir().unwrap();
-        let (config, _) = test_config(&[(
-            "credential.helper",
-            &helper_recorder(out.path()),
-        )]);
+        let (config, _) = test_config(&[("credential.helper", &helper_recorder(out.path()))]);
 
         approve(&config, URL, "alice", "s3cret");
 
@@ -3279,7 +3267,10 @@ mod auth_tests {
             .expect("a username without a password is not a credential");
         assert_eq!(err.code(), ErrorCode::Auth);
         assert!(first.exists(), "a helper before the empty value ran");
-        assert!(!after.exists(), "a helper after the empty value must not run");
+        assert!(
+            !after.exists(),
+            "a helper after the empty value must not run"
+        );
     }
 
     /// Each helper receives the credential accumulated so far on stdin, as
@@ -3401,10 +3392,7 @@ mod auth_tests {
     /// leaves the scope, so the helper receives no `path=` line.
     #[test]
     fn use_http_path_defaults_to_false() {
-        let (config, _) = test_config(&[(
-            "credential.helper",
-            &helper_path_oracle(None),
-        )]);
+        let (config, _) = test_config(&[("credential.helper", &helper_path_oracle(None))]);
 
         let cred = resolve_credentials(&config, URL, None, false)
             .expect("the helper saw no path= line on stdin");
@@ -3451,7 +3439,10 @@ mod auth_tests {
     fn use_http_path_true_at_the_url_level() {
         let (config, _) = test_config(&[
             ("credential.useHttpPath", "false"),
-            ("credential.https://example.com/repo.git.useHttpPath", "true"),
+            (
+                "credential.https://example.com/repo.git.useHttpPath",
+                "true",
+            ),
             (
                 "credential.https://example.com.helper",
                 &helper_path_oracle(None),
@@ -3480,7 +3471,10 @@ mod auth_tests {
     fn git_url_keeps_its_path_even_with_use_http_path_false() {
         let (config, _) = test_config(&[
             ("credential.useHttpPath", "false"),
-            ("credential.helper", &helper_path_oracle(Some("group/repo.git"))),
+            (
+                "credential.helper",
+                &helper_path_oracle(Some("group/repo.git")),
+            ),
         ]);
 
         let url = "git://example.com/group/repo.git";
@@ -3496,7 +3490,10 @@ mod auth_tests {
     fn scp_like_urls_keep_their_path() {
         let (config, _) = test_config(&[
             ("credential.useHttpPath", "false"),
-            ("credential.helper", &helper_path_oracle(Some("gitkeeper/repo.git"))),
+            (
+                "credential.helper",
+                &helper_path_oracle(Some("gitkeeper/repo.git")),
+            ),
         ]);
 
         let url = "git@example.com:gitkeeper/repo.git";

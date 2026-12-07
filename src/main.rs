@@ -178,7 +178,7 @@ fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool)
     notes
 }
 
-#[allow(unused)]
+#[allow(unused, clippy::too_many_arguments)]
 /// Pick commits from master and apply them on a branch
 #[command]
 fn cherry_pick(

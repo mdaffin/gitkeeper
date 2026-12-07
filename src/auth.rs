@@ -86,9 +86,7 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use git2::{
-    CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks,
-};
+use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks};
 
 /// Resolve a credential for `url` in git's order of precedence: a configured
 /// username/password pair, a `credential.helper`, the ssh-agent (for `ssh://`
@@ -440,7 +438,13 @@ fn helper_get(config: &Config, scope: &str, username: Option<&str>) -> Option<(S
     let mut password = None;
     let parts = url_parts(scope);
     for cmd in helper_commands(config, scope) {
-        let (u, p) = run_helper_cmd(&cmd, &parts, username.as_deref(), password.as_deref(), "get");
+        let (u, p) = run_helper_cmd(
+            &cmd,
+            &parts,
+            username.as_deref(),
+            password.as_deref(),
+            "get",
+        );
         if let Some(u) = u {
             username = Some(u);
         }
@@ -463,9 +467,7 @@ fn helper_get(config: &Config, scope: &str, username: Option<&str>) -> Option<(S
 fn url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
     if let Some((proto, rest)) = url.split_once("://") {
         let (authority, path) = match rest.split_once('/') {
-            Some((authority, path)) if !path.is_empty() => {
-                (authority, Some(path.to_string()))
-            }
+            Some((authority, path)) if !path.is_empty() => (authority, Some(path.to_string())),
             _ => (rest, None),
         };
         let host = authority.split('@').next_back().unwrap_or("");
@@ -475,7 +477,9 @@ fn url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
             path,
         );
     }
-    if let Some((head, path)) = url.split_once(':') && !path.is_empty() {
+    if let Some((head, path)) = url.split_once(':')
+        && !path.is_empty()
+    {
         let host = head.split('@').next_back().unwrap_or("");
         return (
             Some("ssh".to_string()),
@@ -587,7 +591,10 @@ pub(crate) fn ssl_no_verify_enabled(config: &Config, url: &str) -> bool {
 /// is to verify.
 fn config_ssl_no_verify(config: &Config, url: &str) -> bool {
     for base in credential_bases(url) {
-        if config.get_bool(&format!("http.{base}.sslVerify")).is_ok_and(|flag| !flag) {
+        if config
+            .get_bool(&format!("http.{base}.sslVerify"))
+            .is_ok_and(|flag| !flag)
+        {
             return true;
         }
     }
@@ -596,8 +603,7 @@ fn config_ssl_no_verify(config: &Config, url: &str) -> bool {
 
 /// Prompt for the username, pre-filled with `default` when there is one.
 fn prompt_username(default: Option<&str>, url: &str) -> Result<String, Error> {
-    let mut prompt = dialoguer::Input::<String>::new()
-        .with_prompt(format!("Username for '{url}'"));
+    let mut prompt = dialoguer::Input::<String>::new().with_prompt(format!("Username for '{url}'"));
     if let Some(default) = default {
         prompt = prompt.default(default.to_string());
     }
@@ -759,7 +765,13 @@ pub fn remote_callbacks(config: Config) -> Auth {
     let slot_creds = Arc::clone(&slot);
     let mut gate = CredentialGate::new();
     callbacks.credentials(move |url, username_from_url, _allowed_types| {
-        resolve_and_capture(&config_creds, &slot_creds, &mut gate, url, username_from_url)
+        resolve_and_capture(
+            &config_creds,
+            &slot_creds,
+            &mut gate,
+            url,
+            username_from_url,
+        )
     });
 
     let config_cert = Rc::clone(&config);
