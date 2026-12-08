@@ -2280,6 +2280,126 @@ mod parent_metadata_tests {
         let err = gk.base_commit("feature").unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
     }
+
+    /// Env var that marks a re-exec'd child process. When it is set, a test
+    /// runs its body directly instead of re-exec'ing.
+    const IN_CHILD_MARKER: &str = "GITKEEPER_TEST_IN_CHILD";
+
+    /// Run `body` in a child process whose `HOME` and `XDG_CONFIG_HOME` point
+    /// at fresh temp dirs, so that anything written to a global config lands
+    /// somewhere observable instead of the developer's real `~/.gitconfig`.
+    ///
+    /// The environment is deliberately not mutated in-process: `set_var` is
+    /// `unsafe` in edition 2024, it races with the other tests running in
+    /// parallel threads, and libgit2 caches sysdir state. Instead, when the
+    /// marker is unset this re-execs the test binary with `--exact <test_name>`
+    /// and the marker set; the child sees the marker and runs `body` directly.
+    fn run_with_clean_global_config(test_name: &str, body: impl FnOnce()) {
+        if std::env::var_os(IN_CHILD_MARKER).is_some() {
+            body();
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args(["--exact", test_name])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env(IN_CHILD_MARKER, "1")
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn child test `{test_name}`: {e}"));
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test `{test_name}` failed:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+        // Guard against the child silently running zero tests (e.g. a stale
+        // `test_name` after a rename): require that exactly one test passed.
+        assert!(
+            stdout.contains("1 passed;"),
+            "child test `{test_name}` did not run:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn writes_land_in_local_config() {
+        run_with_clean_global_config("parent_metadata_tests::writes_land_in_local_config", || {
+            let repo = TestRepo::new("main");
+            let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+            let oid_str = oid.to_string();
+            let gk = repo.keeper();
+
+            gk.set_parent("feature", Some("main")).unwrap();
+            gk.set_base_commit("feature", oid).unwrap();
+
+            // Both keys landed in the repository's local config.
+            let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
+            assert!(
+                local.contains("gk-parent = main"),
+                "local config is missing `gk-parent`:\n{local}"
+            );
+            assert!(
+                local.contains(&format!("gk-base-commit = {oid_str}")),
+                "local config is missing `gk-base-commit`:\n{local}"
+            );
+
+            // Nothing leaked into a global config: with `HOME` and
+            // `XDG_CONFIG_HOME` pointed at fresh temp dirs, neither global
+            // config file should have been created at all.
+            let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+            let xdg = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap());
+            assert!(
+                !home.join(".gitconfig").exists(),
+                "`$HOME/.gitconfig` was created"
+            );
+            assert!(
+                !xdg.join("git/config").exists(),
+                "`$XDG_CONFIG_HOME/git/config` was created"
+            );
+
+            // Unsetting removes the parent key from the local file.
+            gk.set_parent("feature", None).unwrap();
+            let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
+            assert!(
+                !local.contains("gk-parent"),
+                "`gk-parent` is still present after unset:\n{local}"
+            );
+            assert_eq!(gk.parent("feature").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn local_write_shadows_global_value() {
+        run_with_clean_global_config(
+            "parent_metadata_tests::local_write_shadows_global_value",
+            || {
+                // Pre-write a value for the same key into the global config.
+                let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+                std::fs::write(
+                    home.join(".gitconfig"),
+                    "[branch \"feature\"]\n\tgk-parent = global-parent\n",
+                )
+                .unwrap();
+
+                let repo = TestRepo::new("main");
+                let gk = repo.keeper();
+
+                gk.set_parent("feature", Some("local-parent")).unwrap();
+
+                // Reads consult every level, highest priority first, so the
+                // value just written to the local config wins over the global one.
+                assert_eq!(
+                    gk.parent("feature").unwrap().as_deref(),
+                    Some("local-parent"),
+                    "the local write did not shadow the global value"
+                );
+            },
+        );
+    }
 }
 
 #[cfg(test)]
