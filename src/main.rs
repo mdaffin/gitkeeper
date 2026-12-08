@@ -188,7 +188,7 @@ fn cherry_pick(
     /// Force branch creation and pushing
     #[flag(-f)]
     force: bool,
-    /// Base the new branch on this one allowing stacked PRs in gh
+    /// Base the new branch on this branch name
     #[flag(-s)]
     stack: Option<String>,
     /// Create the branch and worktree before doing the cherry-pick
@@ -378,7 +378,7 @@ fn pr(
 fn create(
     /// The name of the branch to create
     branch: String,
-    /// The branch to base the new one ontop of
+    /// The branch name to base the new one on: the local branch of that name if it exists, otherwise the branch of the same name on the default remote
     #[flag]
     from: Option<String>,
     /// Force recreation of the branch/worktree if they already exist
