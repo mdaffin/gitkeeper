@@ -367,7 +367,9 @@ fn pr(
     no_web: bool,
 ) -> Result<(), gitkeeper::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+    unimplemented!(
+        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, and --force-with-lease"
+    );
     Ok(())
 }
 
@@ -403,7 +405,9 @@ fn remove(
 ) -> Result<(), gitkeeper::Error> {
     let repo = GitKeeper::discover(".")?;
     if empty {
-        unimplemented!();
+        unimplemented!(
+            "gk remove: --empty (remove all empty branches and worktrees) is not yet implemented; only `gk remove [-f] <branch>...` is supported, removing the named branches"
+        );
     }
     let mut failed: Vec<String> = Vec::new();
     for name in &branch {
@@ -460,7 +464,9 @@ fn reparent(
     force: bool,
 ) -> Result<(), gitkeeper::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+    unimplemented!(
+        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --push, and --force"
+    );
     Ok(())
 }
 
@@ -506,7 +512,9 @@ fn update(
 #[command]
 fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), gitkeeper::Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!();
+    unimplemented!(
+        "gk run-in: running a git command inside a branch's worktree is not yet implemented; the whole command is deferred (it takes no flags)"
+    );
     Ok(())
 }
 
