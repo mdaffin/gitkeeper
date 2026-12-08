@@ -334,6 +334,10 @@ impl GitKeeper {
     /// worktree is reused: its branch and working tree are reset to the
     /// base reference. Without `force`, an existing branch or worktree is
     /// an error.
+    ///
+    /// With `force`, the recorded parent metadata is updated to match the
+    /// new base: the parent is set or cleared per `from`, and the base
+    /// commit is rewritten.
     pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
@@ -343,18 +347,23 @@ impl GitKeeper {
             None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
         };
 
+        let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
+
         if force {
             match self.managed_worktree(&worktree_name) {
                 Ok(worktree) => {
                     worktree.hard_reset_to(&reference)?;
+                    // The branch's base has changed, so rewrite both keys:
+                    // the parent set or cleared per `from`, and the new base
+                    // commit in place of the stale bookmark.
+                    self.set_parent(name, from)?;
+                    self.set_base_commit(name, base_commit.id())?;
                     return Ok(worktree);
                 }
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {}
                 Err(err) => return Err(err),
             };
         }
-
-        let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
 
         // Remember whether we created a new branch, so that if the worktree then
         // fails to be created we roll the branch back instead of leaving it
@@ -1521,6 +1530,59 @@ mod create_branch_tests {
             repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "rev-parse", "HEAD"]),
             repo.git_stdout(&["rev-parse", "refs/heads/topic"]),
             "the force path resets the worktree's branch to the resolved branch"
+        );
+    }
+
+    #[test]
+    fn force_updates_metadata_when_from_changes() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Put `topic` at the initial commit, then move `main` ahead of it, so
+        // that the base rewrite on the force path is observable.
+        repo.git_run(&["branch", "topic"]);
+        repo.write_file("second.txt", "second");
+        repo.commit_all("second commit");
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        repo.keeper().create("feature", Some("main"), true).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap().as_deref(),
+            Some("main"),
+            "the force path updates the parent to the new `from`"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap()),
+            "the force path rewrites the base commit to the new base"
+        );
+    }
+
+    #[test]
+    fn force_clears_parent_when_from_is_none() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "topic"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        repo.keeper().create("feature", None, true).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "the force path clears the parent when `from` is not given"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "the force path rewrites the base commit"
         );
     }
 }
