@@ -733,10 +733,10 @@ impl Worktree {
     /// Push this worktree's branch to `remote`, setting it as the branch's
     /// upstream — the equivalent of `git push --set-upstream <remote> <branch>`.
     ///
-    /// With `force`, a force refspec is used. This is a plain force (libgit2 has
-    /// no force-with-lease), so the remote branch is overwritten even if it has
-    /// moved. Without it, a non-force push is attempted and rejected by the
-    /// server if it would clobber newer commits.
+    /// With `force`, the push behaves like `git push --force-with-lease`: it is
+    /// refused when the remote branch no longer matches the commit recorded in
+    /// `refs/remotes/{remote}/{branch}`. Without `force`, the server rejects
+    /// any push that would clobber newer commits.
     ///
     /// Pushes the branch the worktree is checked out on; a detached worktree has
     /// no branch and so cannot be pushed.
@@ -760,7 +760,31 @@ impl Worktree {
         } else {
             format!("refs/heads/{name}:refs/heads/{name}")
         };
-        let auth = remote_callbacks(self.repo.config()?);
+        let mut auth = remote_callbacks(self.repo.config()?);
+        if force {
+            let expected = self
+                .repo
+                .refname_to_id(&format!("refs/remotes/{remote_name}/{name}"))
+                .ok();
+            let lease_name = name.clone();
+            let lease_remote = remote_name.to_string();
+            auth.callbacks.push_negotiation(move |updates| {
+                let stale = updates.iter().any(|update| match expected {
+                    Some(expected) => update.src() != expected,
+                    None => !update.src().is_zero(),
+                });
+                if stale {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::GenericError,
+                        git2::ErrorClass::Reference,
+                        format!(
+                            "cannot push {lease_name} to {lease_remote}: the remote branch has moved since the last fetch (stale info); fetch {lease_remote} and try again"
+                        ),
+                    ));
+                }
+                Ok(())
+            });
+        }
         let mut push = git2::PushOptions::new();
         push.remote_callbacks(auth.callbacks);
         remote.push(&[refspec], Some(&mut push))?;
@@ -2094,15 +2118,13 @@ mod push_tests {
         let wt = repo.keeper().create("feature", None, false).unwrap();
         let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
 
-        // Put origin/feature ahead of local feature: commit on main and push it
-        // to the feature ref, so a plain push would be non-fast-forward.
+        // Put origin/feature ahead of local feature so a plain push is non-fast-forward.
         repo.write_file("origin-extra.txt", "ahead");
         repo.commit_all("origin-only commit");
         let ahead = repo.git_stdout(&["rev-parse", "main"]);
         repo.git_run(&["push", "-q", "origin", "main:refs/heads/feature"]);
         assert_eq!(remote_sha(&repo, "origin", "feature"), ahead);
 
-        // A plain (non-force) push must not clobber an ahead remote branch.
         let _ = wt.push("origin", false);
         assert_eq!(
             remote_sha(&repo, "origin", "feature"),
@@ -2110,12 +2132,84 @@ mod push_tests {
             "a non-force push must leave an ahead remote branch untouched"
         );
 
-        // A force push overwrites origin/feature with the local branch.
+        repo.git_run(&["fetch", "-q", "origin"]);
+
         wt.push("origin", true).unwrap();
         assert_eq!(
             remote_sha(&repo, "origin", "feature"),
             local_feature,
             "force push overwrites the remote branch"
+        );
+    }
+
+    #[test]
+    fn push_force_creates_a_new_remote_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        wt.push("origin", true).unwrap();
+
+        assert_eq!(
+            remote_sha(&repo, "origin", "feature"),
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            "the force push creates the remote branch"
+        );
+    }
+
+    #[test]
+    fn push_force_refuses_when_the_remote_moved_since_the_last_fetch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        wt.push("origin", false).unwrap();
+        let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
+
+        // A raw push from this repo updates the tracking ref too, so pin it
+        // back to the commit we last saw.
+        repo.write_file("origin-extra.txt", "ahead");
+        repo.commit_all("origin-only commit");
+        let ahead = repo.git_stdout(&["rev-parse", "main"]);
+        repo.git_run(&["push", "-q", "origin", "main:refs/heads/feature"]);
+        repo.git_run(&[
+            "update-ref",
+            "refs/remotes/origin/feature",
+            local_feature.as_str(),
+        ]);
+
+        let err = wt.push("origin", true).unwrap_err();
+        assert!(
+            err.message().contains("stale info"),
+            "expected a stale-info rejection, got: {err}"
+        );
+        assert_eq!(
+            remote_sha(&repo, "origin", "feature"),
+            ahead,
+            "the refused push must leave the remote branch untouched"
+        );
+    }
+
+    #[test]
+    fn push_force_refuses_when_the_remote_exists_but_the_tracking_ref_does_not() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        repo.write_file("origin-extra.txt", "remote only");
+        repo.commit_all("origin-only commit");
+        let ahead = repo.git_stdout(&["rev-parse", "main"]);
+        repo.git_run(&["push", "-q", "origin", "main:refs/heads/feature"]);
+        repo.git_run(&["update-ref", "-d", "refs/remotes/origin/feature"]);
+
+        let err = wt.push("origin", true).unwrap_err();
+        assert!(
+            err.message().contains("stale info"),
+            "expected a stale-info rejection, got: {err}"
+        );
+        assert_eq!(
+            remote_sha(&repo, "origin", "feature"),
+            ahead,
+            "the refused push must leave the remote branch untouched"
         );
     }
 
