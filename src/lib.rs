@@ -326,6 +326,10 @@ impl GitKeeper {
     /// to the local branch of that name if it exists, and otherwise to the
     /// branch of the same name on the default remote.
     ///
+    /// `create` records `branch.<name>.gk-base-commit` for the new branch,
+    /// and `branch.<name>.gk-parent` when `from` is given, in the
+    /// repository's local config.
+    ///
     /// With `force`, an existing branch is replaced and an existing
     /// worktree is reused: its branch and working tree are reset to the
     /// base reference. Without `force`, an existing branch or worktree is
@@ -375,7 +379,14 @@ impl GitKeeper {
         })();
 
         match result {
-            Ok(worktree) => Ok(worktree),
+            Ok(worktree) => {
+                // Record the parent metadata only once the worktree exists,
+                // so a failed worktree creation cannot leave orphaned keys
+                // behind on the rollback path below.
+                self.set_parent(name, from)?;
+                self.set_base_commit(name, base_commit.id())?;
+                Ok(worktree)
+            }
             Err(err) => {
                 if new_branch {
                     // Best-effort cleanup; the original error is what we report.
@@ -1169,6 +1180,113 @@ mod create_branch_tests {
     }
 
     #[test]
+    fn records_parent_and_base_commit_when_from_is_given() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap().as_deref(),
+            Some("main"),
+            "the parent is recorded as the branch name given, not the resolved refname"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap()),
+            "the base commit is the commit `feature` was created at"
+        );
+    }
+
+    #[test]
+    fn records_base_commit_without_from() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "a branch based on the default branch has no recorded parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "the base commit is the commit `feature` was created at"
+        );
+    }
+
+    #[test]
+    fn stale_parent_is_cleared_when_recreating_without_from() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Leave stale keys behind, pointing at a commit that is not the default
+        // base: git does not delete `branch.<name>.*` when a branch is deleted,
+        // so keys can outlive the branch they describe.
+        repo.git_run(&["branch", "topic"]);
+        repo.write_file("topic-only.txt", "topic");
+        repo.commit_all("topic moves ahead");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+        let stale_oid = repo.git_stdout(&["rev-parse", "refs/heads/topic"]);
+        assert_ne!(
+            stale_oid,
+            repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]),
+            "test setup: the stale bookmark must differ from the fresh base"
+        );
+        repo.git_run(&["config", "branch.feature.gk-parent", "topic"]);
+        repo.git_run(&["config", "branch.feature.gk-base-commit", &stale_oid]);
+
+        // The branch `feature` does not exist, so this takes the fresh-create
+        // path with the stale keys left behind.
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "a fresh create without `from` clears a stale parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "a fresh create overwrites the stale base commit"
+        );
+    }
+
+    #[test]
+    fn slashed_branch_name_records_keys_under_branch_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper()
+            .create("feature/foo", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature/foo").unwrap().as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature/foo").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap())
+        );
+        assert_eq!(
+            repo.keeper().parent("feature-foo").unwrap(),
+            None,
+            "the keys live under the branch name, not the mangled worktree name"
+        );
+        assert_eq!(repo.keeper().base_commit("feature-foo").unwrap(), None);
+    }
+
+    #[test]
     fn removes_new_branch_when_worktree_creation_fails() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
@@ -1189,6 +1307,16 @@ mod create_branch_tests {
         assert!(
             repo.has_branch("feature-foo"),
             "a pre-existing branch must be left alone"
+        );
+        assert_eq!(
+            repo.keeper().parent("feature/foo").unwrap(),
+            None,
+            "a failed worktree creation leaves no parent key behind"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature/foo").unwrap(),
+            None,
+            "a failed worktree creation leaves no base-commit key behind"
         );
     }
 
