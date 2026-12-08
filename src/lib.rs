@@ -176,6 +176,30 @@ fn default_remote(repo: &Repository, branch: Option<&str>) -> Result<String> {
     ))
 }
 
+/// The config key holding the parent branch name of `branch`. The branch
+/// name goes into the key verbatim — a name containing `/` is stored
+/// unchanged; only _worktree_ names have `/` replaced by `-`.
+fn parent_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-parent")
+}
+
+/// The config key holding the base commit of `branch`; the branch name goes
+/// in verbatim, as for [`parent_key`].
+fn base_commit_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-base-commit")
+}
+
+/// Delete `key` from `config`, tolerating its absence: libgit2 reports
+/// `GIT_ENOTFOUND` for a key that does not exist, and unsetting something
+/// that is already unset is a no-op rather than an error.
+fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result<()> {
+    match config.remove(key) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {
     inner: Repository,
@@ -384,6 +408,71 @@ impl GitKeeper {
         walk.push(to)?;
         walk.hide(from)?;
         Ok(walk.map(move |oid| self.inner.find_commit(oid?)))
+    }
+
+    /// The name of the branch `branch` is stacked on, from the config key
+    /// `branch.<name>.gk-parent`, or `None` when no parent is recorded —
+    /// which is the case for a branch based on the default branch.
+    pub fn parent(&self, branch: &str) -> Result<Option<String>> {
+        let config = self.inner.config()?;
+        match config.get_string(&parent_key(branch)) {
+            Ok(parent) => Ok(Some(parent)),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Record `parent` as the branch `branch` is stacked on, under the config
+    /// key `branch.<name>.gk-parent`, overwriting any previous value. `None`
+    /// unsets the key; unsetting a branch that has no parent is a no-op.
+    pub fn set_parent(&self, branch: &str, parent: Option<&str>) -> Result<()> {
+        let mut config = self.inner.config()?;
+        match parent {
+            Some(parent) => config.set_str(&parent_key(branch), parent),
+            None => remove_key_tolerating_missing(&mut config, &parent_key(branch)),
+        }
+    }
+
+    /// The commit `branch` was based on, from the config key
+    /// `branch.<name>.gk-base-commit`, or `None` when no base commit is
+    /// recorded.
+    ///
+    /// The stored value is a bookmark in _this_ branch's own history, marking
+    /// where its own commits start — the commit the branch was actually based
+    /// on — not the parent's current tip. The branch's own commits are
+    /// exactly `gk-base-commit..branch`, and the bookmark survives the parent
+    /// being rewritten. A stored value that is not a valid commit oid is an
+    /// error, not `None`: a corrupt bookmark must not masquerade as "unset".
+    pub fn base_commit(&self, branch: &str) -> Result<Option<git2::Oid>> {
+        let config = self.inner.config()?;
+        let key = base_commit_key(branch);
+        let value = match config.get_string(&key) {
+            Ok(value) => value,
+            Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        git2::Oid::from_str(&value).map(Some).map_err(|_| {
+            git2::Error::new(
+                git2::ErrorCode::Invalid,
+                git2::ErrorClass::Config,
+                format!("{branch}: {key} is not a valid commit oid: {value}"),
+            )
+        })
+    }
+
+    /// Record `oid` as the commit `branch` was based on, under the config key
+    /// `branch.<name>.gk-base-commit`, overwriting any previous value.
+    pub fn set_base_commit(&self, branch: &str, oid: git2::Oid) -> Result<()> {
+        let mut config = self.inner.config()?;
+        config.set_str(&base_commit_key(branch), &oid.to_string())
+    }
+
+    /// Remove both parent-metadata keys of `branch` (`gk-parent` and
+    /// `gk-base-commit`). A no-op when the branch has neither.
+    pub fn clear_parent_metadata(&self, branch: &str) -> Result<()> {
+        let mut config = self.inner.config()?;
+        remove_key_tolerating_missing(&mut config, &parent_key(branch))?;
+        remove_key_tolerating_missing(&mut config, &base_commit_key(branch))
     }
 
     /// Update the current branch from `remote` by rebasing the local commits
@@ -2070,6 +2159,126 @@ mod default_remote_tests {
             "origin",
             "with no commits yet, the repository-level signals decide"
         );
+    }
+}
+
+#[cfg(test)]
+mod parent_metadata_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn parent_round_trips() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        assert_eq!(gk.parent("feature").unwrap(), None);
+
+        gk.set_parent("feature", Some("main")).unwrap();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
+
+        // Overwriting replaces the previous value.
+        gk.set_parent("feature", Some("other")).unwrap();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("other"));
+
+        // Unsetting reads back as `None`.
+        gk.set_parent("feature", None).unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn set_parent_unset_is_noop() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        // The branch never had a parent; unsetting must not error.
+        gk.set_parent("feature", None).unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn base_commit_round_trips() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        let gk = repo.keeper();
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+
+        gk.set_base_commit("feature", oid).unwrap();
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
+
+        // Overwriting replaces the previous value.
+        repo.write_file("b.txt", "2");
+        repo.commit_all("third");
+        let other = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+        gk.set_base_commit("feature", other).unwrap();
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(other));
+
+        // Clearing removes both keys.
+        gk.set_parent("feature", Some("main")).unwrap();
+        gk.clear_parent_metadata("feature").unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn clear_parent_metadata_noop_when_absent() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        // A branch with neither key: clearing is a no-op, not an error.
+        gk.clear_parent_metadata("feature").unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn metadata_survives_reopen() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        {
+            let gk = repo.keeper();
+            gk.set_parent("feature", Some("main")).unwrap();
+            gk.set_base_commit("feature", oid).unwrap();
+        }
+
+        // A freshly discovered keeper reads both keys back, proving the
+        // writes reached disk.
+        let gk = repo.keeper();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
+    }
+
+    #[test]
+    fn slashed_branch_name_stored_as_is() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        let gk = repo.keeper();
+        // A branch name containing `/` goes into the key unchanged; only
+        // worktree names get `/` replaced by `-`.
+        gk.set_parent("feature/foo", Some("main")).unwrap();
+        assert_eq!(gk.parent("feature/foo").unwrap().as_deref(), Some("main"));
+        gk.set_base_commit("feature/foo", oid).unwrap();
+        assert_eq!(gk.base_commit("feature/foo").unwrap(), Some(oid));
+    }
+
+    #[test]
+    fn invalid_base_commit_is_an_error() {
+        let repo = TestRepo::new("main");
+        // Shelling out to `git` for setup is allowed in tests.
+        repo.git_run(&["config", "branch.feature.gk-base-commit", "not-an-oid"]);
+
+        let gk = repo.keeper();
+        // A corrupt bookmark is an error, not `None`.
+        let err = gk.base_commit("feature").unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::Invalid);
     }
 }
 
