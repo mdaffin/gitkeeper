@@ -314,6 +314,39 @@ impl GitKeeper {
         ))
     }
 
+    /// The full refname of the branch `branch` is stacked on, or `None` when no
+    /// parent is recorded for it — the case for a branch based on the default
+    /// branch.
+    ///
+    /// A recorded parent is a branch name, resolved local-then-remote exactly
+    /// like [`Self::create`]'s `from`: the local branch of that name wins, and
+    /// otherwise the branch of the same name on the default remote
+    /// ([`Self::default_remote`]) is used.
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent exists
+    /// nowhere, naming the branch, the missing parent, and pointing at `gk
+    /// reparent` — not a bare revision-parse failure.
+    pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
+        let Some(parent) = self.parent(branch)? else {
+            // No parent recorded, so nothing is looked up: a branch based on
+            // the default branch has no parent to resolve.
+            return Ok(None);
+        };
+        match self.resolve_branch_ref(&parent) {
+            Ok(reference) => Ok(Some(reference)),
+            // A parent found nowhere is reported as such, telling the user what
+            // to do about it rather than showing a revparse failure.
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Reference,
+                format!(
+                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote; use `gk reparent` to point it at a branch that does exist"
+                ),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Create a new branch and worktree managed by gitkeeper.
     ///
     /// A branch `name` is created based on `from` (by default the default
@@ -2719,6 +2752,100 @@ mod parent_metadata_tests {
                     "the local write did not shadow the global value"
                 );
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod parent_ref_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn no_parent_is_none() {
+        let repo = TestRepo::new("main");
+
+        // No remote is configured at all, so this also pins that resolving a
+        // branch without a recorded parent never consults one.
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap(),
+            None,
+            "a branch based on the default branch has no parent ref"
+        );
+    }
+
+    #[test]
+    fn resolves_local_parent() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["branch", "topic"]);
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/heads/topic"),
+            "a parent that exists locally resolves to the local branch; no remote is \
+             configured, so the local hit must come before any remote lookup"
+        );
+    }
+
+    #[test]
+    fn resolves_remote_only_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin`
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+        repo.git_run(&["branch", "-D", "topic"]); // only the remote copy remains
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/remotes/upstream/topic"),
+            "a parent that exists only on the default remote resolves there"
+        );
+    }
+
+    #[test]
+    fn missing_parent_names_the_branch_and_suggests_reparent() {
+        let mut repo = TestRepo::new("main");
+        // A default remote exists, so the failure is about the missing parent
+        // and not about a missing remote.
+        repo.add_origin("main");
+        repo.keeper().set_parent("feature", Some("ghost")).unwrap();
+
+        let err = repo.keeper().parent_ref("feature").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "a parent found nowhere must be reported with NotFound"
+        );
+        let message = err.message();
+        for expected in ["feature", "ghost", "reparent"] {
+            assert!(
+                message.contains(expected),
+                "the missing-parent error must mention `{expected}`, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_parent_wins_over_remote_of_same_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+
+        // Move the local branch past the remote copy of the same name.
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/heads/topic"),
+            "the local branch wins over the remote branch of the same name, which points \
+             at a different commit"
         );
     }
 }
