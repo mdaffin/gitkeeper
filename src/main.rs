@@ -178,7 +178,7 @@ fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool)
     notes
 }
 
-#[allow(unused, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 /// Pick commits from master and apply them on a branch
 #[command]
 fn cherry_pick(
@@ -213,6 +213,31 @@ fn cherry_pick(
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), gitkeeper::Error> {
+    // Fail loudly on the deferred flags before anything else, so a failing
+    // invocation discovers nothing, prompts for nothing, and creates nothing.
+    let mut deferred: Vec<&str> = Vec::new();
+    if push {
+        deferred.push("--push");
+    }
+    if pr {
+        deferred.push("--pr");
+    }
+    if draft {
+        deferred.push("--draft");
+    }
+    if no_web {
+        deferred.push("--no-web");
+    }
+    if stacked_prs {
+        deferred.push("--stacked-prs");
+    }
+    if !deferred.is_empty() {
+        unimplemented!(
+            "gk cherry-pick: {} not yet implemented; GitHub/PR support is deferred and --push is not wired up; only picking commits onto a branch (-b, -f, -s, -c, and explicit commits) is supported",
+            deferred.join(", ")
+        );
+    }
+
     let repo = GitKeeper::discover(".")?;
 
     // Resolve the target branch. Without `-b`: create a new one (typed name)
