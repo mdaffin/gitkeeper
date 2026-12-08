@@ -347,6 +347,50 @@ impl GitKeeper {
         }
     }
 
+    /// The managed branches stacked directly on `branch`, sorted by name.
+    ///
+    /// A branch with no children — or one that is not managed at all, having
+    /// no worktree and no recorded parent — yields an empty `Vec` rather than
+    /// an error.
+    ///
+    /// Only direct children are returned, not grandchildren: a branch stacked
+    /// on one of `branch`'s children is not included.
+    pub fn children(&self, branch: &str) -> Result<Vec<String>> {
+        let mut children = Vec::new();
+        for worktree in self.managed_worktrees()? {
+            let worktree = worktree?;
+            // The worktree's name is the branch name with `/` replaced by `-`,
+            // so the config key cannot be derived from it; the checked-out
+            // branch's name is the branch name the key uses.
+            let checked_out = match worktree.branch() {
+                Ok(branch) => branch,
+                // A detached (or unborn) worktree has no branch to look up.
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(name) = checked_out.name()? else {
+                // A branch with no name has nothing to look up.
+                continue;
+            };
+            // `parent` reads the repository's local config, the same file
+            // every worktree shares.
+            if self.parent(name)?.as_deref() == Some(branch) {
+                children.push(name.to_string());
+            }
+        }
+        // Worktree iteration order is not guaranteed stable, so sort by branch
+        // name for a deterministic result.
+        children.sort();
+        Ok(children)
+    }
+
     /// Create a new branch and worktree managed by gitkeeper.
     ///
     /// A branch `name` is created based on `from` (by default the default
@@ -2846,6 +2890,115 @@ mod parent_ref_tests {
             Some("refs/heads/topic"),
             "the local branch wins over the remote branch of the same name, which points \
              at a different commit"
+        );
+    }
+}
+
+#[cfg(test)]
+mod children_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn chain_returns_only_direct_children() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("A").unwrap(),
+            vec!["B".to_string()],
+            "B is stacked directly on A"
+        );
+        assert_eq!(
+            repo.keeper().children("B").unwrap(),
+            vec!["C".to_string()],
+            "C is stacked directly on B"
+        );
+        assert_eq!(
+            repo.keeper().children("C").unwrap(),
+            Vec::<String>::new(),
+            "C has no children stacked on it"
+        );
+    }
+
+    #[test]
+    fn managed_branch_without_children_is_empty() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().children("feature").unwrap(),
+            Vec::<String>::new(),
+            "a leaf branch has nothing stacked on it"
+        );
+    }
+
+    #[test]
+    fn unmanaged_branch_is_empty() {
+        let repo = TestRepo::new("main");
+
+        assert_eq!(
+            repo.keeper().children("ghost").unwrap(),
+            Vec::<String>::new(),
+            "a branch that is not managed at all yields an empty Vec, not an error"
+        );
+    }
+
+    #[test]
+    fn stale_parent_without_worktree_is_ignored() {
+        let repo = TestRepo::new("main");
+        repo.keeper().set_parent("ghost", Some("main")).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "a gk-parent for a branch with no managed worktree is not a live child"
+        );
+    }
+
+    #[test]
+    fn slashed_child_name_is_found() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature/nested", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            vec!["feature/nested".to_string()],
+            "the branch name keeps its `/`, not the mangled worktree name \
+             `feature-nested`"
+        );
+    }
+
+    #[test]
+    fn children_are_sorted() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("zeta", Some("main"), false).unwrap();
+        repo.keeper().create("alpha", Some("main"), false).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()],
+            "children are sorted by name, not creation or iteration order"
+        );
+    }
+
+    #[test]
+    fn detached_managed_worktree_is_skipped() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+        repo.git_run(&["-C", ".git/gitkeeper/feature", "checkout", "-q", "--detach"]);
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "a detached managed worktree is skipped, not a confusing failure"
         );
     }
 }
