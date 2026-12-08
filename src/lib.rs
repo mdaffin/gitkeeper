@@ -286,13 +286,45 @@ impl GitKeeper {
         default_remote(&self.inner, branch.as_deref())
     }
 
+    /// Resolve a branch name to a full refname, local branch first.
+    ///
+    /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
+    /// refname is not accepted. The local branch wins over a remote branch
+    /// of the same name; otherwise the branch of that name on the default
+    /// remote is used (`refs/remotes/<remote>/<name>` where `<remote>` is
+    /// [`Self::default_remote`]).
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
+    /// remote branch with this name exists.
+    fn resolve_branch_ref(&self, name: &str) -> Result<String> {
+        let local = format!("refs/heads/{name}");
+        // Any error means "no such branch", not just NotFound: a malformed
+        // name must not leak a different error code.
+        if self.inner.refname_to_id(&local).is_ok() {
+            return Ok(local);
+        }
+        let remote = format!("refs/remotes/{}/{}", self.default_remote()?, name);
+        if self.inner.refname_to_id(&remote).is_ok() {
+            return Ok(remote);
+        }
+        Err(git2::Error::new(
+            git2::ErrorCode::NotFound,
+            git2::ErrorClass::Reference,
+            format!("no branch `{name}`: looked for {local} and {remote}"),
+        ))
+    }
+
     /// Create a new branch and worktree managed by gitkeeper.
     ///
-    /// A branch `name` is created at `from` (by default the default
+    /// A branch `name` is created based on `from` (by default the default
     /// remote's default branch, `refs/remotes/<remote>/HEAD` where
     /// `<remote>` is [`Self::default_remote`]) and checked out in a
     /// worktree under [`Self::data_dir`], with `/` in the name replaced
     /// by `-`.
+    ///
+    /// `from` is a branch name, not an arbitrary revision: it is resolved
+    /// to the local branch of that name if it exists, and otherwise to the
+    /// branch of the same name on the default remote.
     ///
     /// With `force`, an existing branch is replaced and an existing
     /// worktree is reused: its branch and working tree are reset to the
@@ -303,7 +335,7 @@ impl GitKeeper {
         let path = self.data_dir().join(&worktree_name);
 
         let reference = match from {
-            Some(from) => from.to_string(),
+            Some(from) => self.resolve_branch_ref(from)?,
             None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
         };
 
@@ -1262,6 +1294,105 @@ mod create_branch_tests {
         assert!(
             expected.join(".git").exists(),
             "worktree is created under the parent repo's data dir, not inside the worktree"
+        );
+    }
+
+    #[test]
+    fn bases_on_remote_branch_when_local_is_absent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin`
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+        repo.git_run(&["branch", "-D", "topic"]); // only the remote copy remains
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/remotes/upstream/topic"]),
+            "a branch that exists only on the default remote is the base"
+        );
+    }
+
+    #[test]
+    fn local_branch_wins_over_remote_of_same_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+
+        // Move the local branch past the remote copy of the same name.
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/topic"]),
+            "the local branch wins over the remote branch of the same name"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/remotes/upstream/topic"]),
+            "local and remote point at different commits; the local one is used"
+        );
+    }
+
+    #[test]
+    fn rejects_values_that_are_not_branch_names() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // A second commit, so `HEAD~1` would resolve under revparse semantics.
+        repo.write_file("second.txt", "second");
+        repo.commit_all("second commit");
+
+        let sha = repo.git_stdout(&["rev-parse", "HEAD"]);
+        for value in [sha.as_str(), "HEAD~1", "does-not-exist"] {
+            let err = repo
+                .keeper()
+                .create("feature", Some(value), false)
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                git2::ErrorCode::NotFound,
+                "`{value}` is not a branch name, so it must be rejected with NotFound"
+            );
+        }
+    }
+
+    #[test]
+    fn force_resets_to_resolved_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "topic"]);
+
+        let wt = repo
+            .keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        let wt_path = wt.path().to_path_buf();
+
+        // Advance the local `topic` past where `feature` was based.
+        repo.write_file("topic-advance.txt", "newer");
+        repo.commit_all("topic moves ahead");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), true)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/topic"]),
+            "the force path resets the worktree's branch to the resolved branch"
         );
     }
 }
