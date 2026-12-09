@@ -42,7 +42,7 @@ pub fn yellow(text: impl AsRef<str>) -> console::StyledObject<String> {
     Style::new().yellow().apply_to(text.as_ref().to_string())
 }
 
-/// Green — branches in sync with their remote, and confirmations of a done action.
+/// Green — branches in sync with their remote, and confirmations of completed actions.
 pub fn green(text: impl AsRef<str>) -> console::StyledObject<String> {
     Style::new().green().apply_to(text.as_ref().to_string())
 }

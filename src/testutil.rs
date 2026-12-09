@@ -12,7 +12,7 @@ pub struct TestRepo {
 }
 
 impl TestRepo {
-    /// Create a repo with one commit on `default_branch` with a single commit on it.
+    /// Initializes a repository on `default_branch` with a single initial commit.
     pub fn new(default_branch: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let repo = TestRepo {
@@ -30,28 +30,29 @@ impl TestRepo {
         repo
     }
 
-    /// Writes the contents to file inside the test repo
+    /// Writes contents to a file inside the repo, creating or truncating it.
     pub fn write_file(&self, file: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
         std::fs::write(self.tmp.path().join(file), contents).unwrap();
     }
 
-    /// Make a change and commit it so we have commits to work on.
+    /// Stages all changes in the repo and commits them.
     pub fn commit_all(&self, msg: impl AsRef<str>) {
         self.git_run(&["add", "-A"]);
         self.git_run(&["commit", "-q", "-m", msg.as_ref()]);
     }
 
-    /// Get the path to the test repo
+    /// Path to the repo root.
     pub fn path(&self) -> &Path {
         self.tmp.path()
     }
 
-    /// A GitKeeper discovered at the repo root.
+    /// Discovers and returns a `GitKeeper` rooted at the repo; panics if
+    /// discovery fails.
     pub fn keeper(&self) -> GitKeeper {
         GitKeeper::discover(self.path()).unwrap()
     }
 
-    /// Shell out to the real `git` binary at the repo directory.
+    /// Runs `git` with `args` in the repo root, panicking if it fails.
     pub fn git_run(&self, args: &[&str]) {
         let output = Command::new("git")
             .args(args)
@@ -66,7 +67,8 @@ impl TestRepo {
         );
     }
 
-    /// Run a (read-only) git command and return its trimmed stdout.
+    /// Runs a read-only git command in the repo root and returns trimmed
+    /// stdout; panics if it fails.
     pub fn git_stdout(&self, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
@@ -98,12 +100,15 @@ impl TestRepo {
             .success()
     }
 
-    /// Create a new branch and worktree under .git/gitkeeper/NAME
+    /// Creates a branch `name` and a managed worktree at `.git/gitkeeper/<name>`,
+    /// returning its path.
     pub fn add_worktree(&self, name: &str) -> PathBuf {
         self.add_unmanaged_worktree(Path::new(".git/gitkeeper").join(name), name)
     }
 
-    /// Create an unmanaged worktree (ie one outside of .git/gitkeeper) with any branch
+    /// Creates a worktree at the given path (anywhere in the repo, not
+    /// necessarily under `.git/gitkeeper`) on `branch`, creating or resetting
+    /// that branch, and returns the path.
     pub fn add_unmanaged_worktree(&self, name: impl AsRef<Path>, branch: &str) -> PathBuf {
         let path = self.path().join(name);
         let str_path = path.to_str().unwrap();
@@ -144,6 +149,8 @@ impl TestRepo {
     }
 }
 
+/// A randomly generated branch name that git accepts, for quickcheck
+/// property tests (1–3 `/`-separated segments).
 #[derive(Debug, Clone)]
 pub struct Branch(String);
 

@@ -55,7 +55,8 @@
 //! `store` verb — git's client-side `approve` maps to the helper's `store`
 //! operation — and the credential the transfer used, so that, e.g.,
 //! `git credential-store` remembers it. A failed transfer never runs
-//! `erase`; gitkeeper leaves that to the user.
+//! `erase`; git runs it when a credential is rejected, and gitkeeper
+//! leaves that to the user.
 //!
 //! ## Notes on helper execution
 //!
@@ -72,8 +73,6 @@
 //! * For an X.509 certificate the transport passes only the hostname, so
 //!   the per-host `http.<protocol>://<host>.sslVerify` lookup assumes the
 //!   `https` scheme — the one gitkeeper's https remotes use.
-//! * A failed transfer never runs the helpers' `erase` verb; git runs it
-//!   when a credential is rejected.
 //!
 //! [`remote_callbacks`] builds the credentials and certificate-check
 //! callbacks for a fetch or push, remembering the credential a transfer

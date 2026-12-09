@@ -1,16 +1,14 @@
-//! Port of the `./gk` Nushell script, using defcmd where every `#[command]` function is a
-//! subcommand whose signature is the command line.
-//!
-//! This file declares the top-level command signatures so their command-line shape matches `gk`.
-//! In the script the public commands are the `main <name>` defs; since defcmd's root is implied,
-//! `main cherry-pick` here becomes `#[command("cherry-pick")]` and is invoked as `gk cherry-pick`.
+//! Port of the `./gk` Nushell script: every `#[command]` function is a subcommand whose
+//! signature is the command line, so the CLI shape matches `gk`. The script's `main <name>`
+//! defs become subcommands of defcmd's root `main`: `fn cherry_pick` is invoked as
+//! `gk cherry-pick`.
 #![warn(missing_docs)]
 
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
 use gitkeeper::{BranchState, GitKeeper, color};
 
-/// The default entry point. Calls `main status`.
+/// The default entry point: with no subcommand, runs `status`.
 #[command]
 fn main(
     /// The remote whose default branch is used as the base, defaults to the
@@ -21,7 +19,7 @@ fn main(
     status(remote)
 }
 
-/// Display all gitkeeper worktrees with which commits are on them
+/// Display all gitkeeper worktrees and which commits each one holds
 #[command]
 fn status(
     /// The remote whose default branch is used as the base, defaults to the
@@ -137,17 +135,14 @@ fn header(branch: &str, notes: &[Note]) -> String {
     }
 }
 
-/// The short status notes for a branch header, like `gk` prints: uncommitted
-/// changes and how the branch sits against its remote copy.
+/// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
+/// empty when there is nothing to report.
 ///
-/// Empty when there is nothing to report, otherwise the notes in order, e.g.
-/// `[dirty, pushed]`.
-///
-/// `report_push_state` controls whether the pushed / not-pushed states are
-/// noted: worktrees are the branches meant to be pushed, so the state is
-/// useful there, while the main branch is not meant to be pushed and the
-/// state is just noise. Ahead/behind counts are always reported, but a zero
-/// side is omitted: `ahead 1` rather than `ahead 1, behind 0`.
+/// `report_push_state` selects whether the pushed / not-pushed states are
+/// noted: worktrees are meant to be pushed, so the state is useful there,
+/// while the main branch is not meant to be pushed and the state is noise.
+/// Ahead/behind counts are always reported, with a zero side omitted:
+/// `ahead 1`, not `ahead 1, behind 0`.
 fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool) -> Vec<Note> {
     let mut notes = Vec::new();
     if dirty {
@@ -179,7 +174,11 @@ fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool)
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Pick commits from master and apply them on a branch
+/// Pick commits and apply them on a branch.
+///
+/// ```console
+/// $ gk cherry-pick -b my-branch <commit>...
+/// ```
 #[command]
 fn cherry_pick(
     /// The branch to cherry-pick onto
@@ -209,7 +208,7 @@ fn cherry_pick(
     /// Create a branch and PR for each commit, each based on the one before, instead of using a single branch
     #[flag]
     stacked_prs: bool,
-    /// List of commits to cherry pick. If omitted then an interactive list is given to select the branches.
+    /// Commits to cherry-pick. If omitted then an interactive list is shown to select them.
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), gitkeeper::Error> {
@@ -331,7 +330,6 @@ fn push(
 ) -> Result<(), gitkeeper::Error> {
     let repo = GitKeeper::discover(".")?;
 
-    // Without `-b`, ask which managed branch to push.
     let branch = match branch {
         Some(branch) => branch,
         None => match prompt_branch(&repo)? {
@@ -520,8 +518,8 @@ fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), gitkeeper::Er
     Ok(())
 }
 
-/// Wrap an error in a [`gitkeeper::Error`], so the interactive prompts report
-/// failures like the rest of this command.
+/// Wrap an error in a [`gitkeeper::Error`], so interactive prompts report
+/// failures like the rest of the CLI.
 fn err_to_error<E: std::fmt::Display>(err: E) -> gitkeeper::Error {
     git2::Error::new(
         git2::ErrorCode::GenericError,
@@ -531,8 +529,8 @@ fn err_to_error<E: std::fmt::Display>(err: E) -> gitkeeper::Error {
     .into()
 }
 
-/// Reorder `selected` (indices into a newest-first `items` list) so the picks
-/// come back oldest-first — the order they should be cherry-picked.
+/// Return the items at `selected` (indices into a newest-first `items` list),
+/// oldest-first — the order they should be cherry-picked.
 fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     let mut idx = selected.to_vec();
     idx.sort_unstable();

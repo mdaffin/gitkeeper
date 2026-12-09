@@ -1,4 +1,6 @@
-//! Discover git repositories and enumerate the gitkeeper worktrees they manage.
+//! Manage stacked branches across the gitkeeper worktrees of a git repository:
+//! discover a repository, create and enumerate its worktrees, and track each
+//! branch's parent and remote sync state.
 
 pub mod auth;
 pub mod color;
@@ -232,8 +234,8 @@ impl GitKeeper {
         Ok(head.shorthand()?.to_string())
     }
 
-    /// Whether the main worktree has uncommitted changes or untracked files —
-    /// the equivalent of `git status --porcelain` being non-empty.
+    /// Whether the current worktree has uncommitted changes or untracked files
+    /// — the equivalent of `git status --porcelain` being non-empty.
     ///
     /// Ignored files do not count, just as `git status` does not list them.
     pub fn is_dirty(&self) -> Result<bool> {
@@ -258,7 +260,7 @@ impl GitKeeper {
         branch_state(&self.inner, &branch, remote)
     }
 
-    /// The default remote for the current branch of the main worktree.
+    /// The default remote for the current branch.
     ///
     /// Considers the current branch's upstream (`branch.<name>.remote`)
     /// first, then the same repository-level signals as
@@ -323,19 +325,15 @@ impl GitKeeper {
     /// otherwise the branch of the same name on the default remote
     /// ([`Self::default_remote`]) is used.
     ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent exists
-    /// nowhere, naming the branch, the missing parent, and pointing at `gk
-    /// reparent` — not a bare revision-parse failure.
+    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
+    /// exists nowhere; the error names the branch, the missing parent, and
+    /// points at `gk reparent`.
     pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
         let Some(parent) = self.parent(branch)? else {
-            // No parent recorded, so nothing is looked up: a branch based on
-            // the default branch has no parent to resolve.
             return Ok(None);
         };
         match self.resolve_branch_ref(&parent) {
             Ok(reference) => Ok(Some(reference)),
-            // A parent found nowhere is reported as such, telling the user what
-            // to do about it rather than showing a revparse failure.
             Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
                 git2::ErrorCode::NotFound,
                 git2::ErrorClass::Reference,
@@ -418,30 +416,34 @@ impl GitKeeper {
         Ok(())
     }
 
-    /// Create a new branch and worktree managed by gitkeeper.
+    /// Create a new branch and a gitkeeper-managed worktree for it.
     ///
-    /// A branch `name` is created based on `from` (by default the default
-    /// remote's default branch, `refs/remotes/<remote>/HEAD` where
-    /// `<remote>` is [`Self::default_remote`]) and checked out in a
-    /// worktree under [`Self::data_dir`], with `/` in the name replaced
-    /// by `-`.
-    ///
-    /// `from` is a branch name, not an arbitrary revision: it is resolved
+    /// The branch `name` is created based on `from` and checked out in a
+    /// worktree under [`Self::data_dir`], with `/` in the name replaced by
+    /// `-`. `from` is a branch name, not an arbitrary revision: it resolves
     /// to the local branch of that name if it exists, and otherwise to the
-    /// branch of the same name on the default remote.
+    /// branch of the same name on the default remote; with `None`, the base
+    /// is the default remote's default branch (`refs/remotes/<remote>/HEAD`
+    /// where `<remote>` is [`Self::default_remote`]).
     ///
-    /// `create` records `branch.<name>.gk-base-commit` for the new branch,
-    /// and `branch.<name>.gk-parent` when `from` is given, in the
-    /// repository's local config.
+    /// Records `branch.<name>.gk-base-commit` for the new branch, and
+    /// `branch.<name>.gk-parent` when `from` is given, in the repository's
+    /// local config. With `force`, an existing branch is replaced and an
+    /// existing worktree is reused: its branch and working tree are reset to
+    /// the base reference and the recorded metadata is updated to match.
+    /// Without `force`, an existing branch or worktree is an error.
     ///
-    /// With `force`, an existing branch is replaced and an existing
-    /// worktree is reused: its branch and working tree are reset to the
-    /// base reference. Without `force`, an existing branch or worktree is
-    /// an error.
-    ///
-    /// With `force`, the recorded parent metadata is updated to match the
-    /// new base: the parent is set or cleared per `from`, and the base
-    /// commit is rewritten.
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let gk = GitKeeper::discover(".")?;
+    /// // `feature`, based on the default remote's default branch.
+    /// gk.create("feature", None, false)?;
+    /// // `feature/child`, stacked directly on `feature`.
+    /// gk.create("feature/child", Some("feature"), false)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
@@ -638,14 +640,23 @@ impl GitKeeper {
     /// Uncommitted changes to tracked files are stashed before the rebase and
     /// popped back afterwards; untracked and ignored files are left in place.
     ///
-    /// This only updates the current branch of the main worktree. A detached
-    /// `HEAD` has no branch to update and is an error, as is a branch with no
-    /// upstream on `remote`.
+    /// This updates only the branch `HEAD` points at. A detached `HEAD` has
+    /// no branch to update and is an error, as is a branch with no upstream
+    /// on `remote`.
     ///
     /// When a rebased commit cannot be applied cleanly, the rebase is
     /// aborted, the branch, index, and working tree are restored to their
     /// state before the call (including any stashed changes), and the
     /// original error is returned.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let mut gk = GitKeeper::discover(".")?;
+    /// gk.pull("origin")?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn pull(&mut self, remote: &str) -> Result<()> {
         let head = self.inner.head()?;
         if !head.is_branch() {
@@ -788,7 +799,7 @@ impl GitKeeper {
 }
 
 impl Worktree {
-    /// Open a repo for the given worktree.
+    /// Open the repository for the given worktree.
     fn open(worktree: git2::Worktree) -> Result<Worktree> {
         let repo = git2::Repository::open_from_worktree(&worktree)?;
         Ok(Worktree { repo, worktree })
@@ -894,6 +905,18 @@ impl Worktree {
     /// When a pick fails, the branch, index, and working tree are restored
     /// to their state before the call, discarding the picks already made,
     /// and the original error is returned.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let gk = GitKeeper::discover(".")?;
+    /// let wt = gk.managed_worktree("feature")?;
+    /// // Pick main's tip onto this worktree's branch.
+    /// let picked = wt.cherry_pick(["refs/heads/main"])?;
+    /// # let _ = picked;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn cherry_pick(
         &self,
         commits: impl IntoIterator<Item = impl AsRef<str>>,
@@ -911,9 +934,7 @@ impl Worktree {
                 let mut index = self.repo.index()?;
                 let tree_id = index.write_tree()?;
                 if tree_id == head.tree()?.id() {
-                    // No changes on top of the current head (e.g. the commit
-                    // is already applied), so skip it rather than making an
-                    // empty commit.
+                    // Already applied, so skip rather than make an empty commit.
                     continue;
                 }
 
@@ -936,9 +957,7 @@ impl Worktree {
         match result {
             Ok(picked) => Ok(picked),
             Err(err) => {
-                // Best-effort rollback: restore the branch, index, and
-                // working tree to the original head, discarding partial
-                // picks. The original error is what we report.
+                // Best-effort rollback; the original error is what we report.
                 if let Ok(commit) = self.repo.find_commit(original) {
                     let _ = self
                         .repo
@@ -985,6 +1004,16 @@ impl Worktree {
     ///
     /// Pushes the branch the worktree is checked out on; a detached worktree has
     /// no branch and so cannot be pushed.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let gk = GitKeeper::discover(".")?;
+    /// let wt = gk.managed_worktree("feature")?;
+    /// wt.push("origin", false)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn push(&self, remote: &str, force: bool) -> Result<()> {
         let name = self
             .branch()?
