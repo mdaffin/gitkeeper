@@ -539,6 +539,34 @@ fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     picked
 }
 
+/// Order the requested branch names for removal so that, within the requested
+/// set, a child comes before its parent: removing the child first reparents
+/// its children while the parent still exists, and removing the parent
+/// afterwards converges rather than leaving a dangling intermediate.
+///
+/// `parent_of` reports each name's recorded parent. A name is orderable once
+/// no other remaining name is stacked on it; the first such name, in the given
+/// order, is taken next. A cycle cannot be fully ordered — pathological
+/// metadata, not constructible through the CLI alone — so the rest keeps the
+/// given order rather than panicking.
+#[allow(dead_code)] // wired into `remove` once removal reparents children
+fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut remaining: Vec<String> = names.to_vec();
+    let mut ordered = Vec::new();
+    while let Some(pos) = remaining.iter().position(|name| {
+        // Orderable once nothing still remaining is stacked on it: those
+        // members must be removed first.
+        !remaining
+            .iter()
+            .any(|other| other != name && parent_of(other).as_deref() == Some(name.as_str()))
+    }) {
+        ordered.push(remaining.remove(pos));
+    }
+    // Whatever is left is in a cycle: keep the given order, don't panic.
+    ordered.extend(remaining);
+    ordered
+}
+
 /// The branch a managed worktree is checked out on, or its worktree name when
 /// the worktree is on a detached `HEAD` and so has no branch.
 fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
@@ -611,7 +639,7 @@ fn prompt_new_branch_name() -> Result<Option<String>, gitkeeper::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, branch_notes, header, reorder_selected};
+    use super::{Note, branch_notes, header, removal_order, reorder_selected};
     use gitkeeper::BranchState;
 
     fn ahead_behind(ahead: usize, behind: usize) -> BranchState {
@@ -720,5 +748,98 @@ mod tests {
         );
         assert_eq!(reorder_selected(&items, &[1]), vec!["middle"]);
         assert_eq!(reorder_selected(&items, &[]), Vec::<&str>::new());
+    }
+
+    /// Given order is `[A, B]` with B's recorded parent `A`: B is stacked on A,
+    /// so B must be removed first — reparenting its children while A still
+    /// exists — and A is removed afterwards.
+    #[test]
+    fn chain_removal_orders_children_before_parents() {
+        let parents = |name: &str| match name {
+            "B" => Some("A".to_string()),
+            "C" => Some("B".to_string()),
+            _ => None,
+        };
+        let two = removal_order(&["A".to_string(), "B".to_string()], parents);
+        assert_eq!(
+            two,
+            vec!["B".to_string(), "A".to_string()],
+            "the child comes before the parent it is stacked on"
+        );
+        let three = removal_order(
+            &["A".to_string(), "B".to_string(), "C".to_string()],
+            parents,
+        );
+        assert_eq!(
+            three,
+            vec!["C".to_string(), "B".to_string(), "A".to_string()],
+            "a three-branch chain orders from the leaf down"
+        );
+    }
+
+    /// Names with no parent, or whose recorded parent is outside the requested
+    /// set, are orderable immediately and keep the given order.
+    #[test]
+    fn independent_branches_keep_the_given_order() {
+        let parents = |name: &str| match name {
+            "x" | "y" | "z" => Some("main".to_string()),
+            _ => None,
+        };
+        let names = vec!["x".to_string(), "y".to_string(), "z".to_string()];
+        assert_eq!(
+            removal_order(&names, parents),
+            names,
+            "parents outside the set block nothing, so the given order holds"
+        );
+        // Interleaving a chain among independent names: the blocked parent is
+        // emitted after its child, and the independent names keep their order.
+        let interleaved = vec![
+            "x".to_string(),
+            "A".to_string(),
+            "B".to_string(),
+            "y".to_string(),
+        ];
+        let chain_parents = |name: &str| match name {
+            "B" => Some("A".to_string()),
+            _ => Some("main".to_string()),
+        };
+        assert_eq!(
+            removal_order(&interleaved, chain_parents),
+            vec![
+                "x".to_string(),
+                "B".to_string(),
+                "A".to_string(),
+                "y".to_string()
+            ],
+            "A waits for its child B; x and y are unaffected"
+        );
+    }
+
+    /// A cycle cannot be fully ordered — pathological metadata, not
+    /// constructible through the CLI alone — so the members keep the given
+    /// order rather than panicking.
+    #[test]
+    fn cycles_keep_the_given_order_without_panicking() {
+        let cycle_parents = |name: &str| match name {
+            "A" => Some("B".to_string()),
+            "B" => Some("A".to_string()),
+            _ => None,
+        };
+        let cycle = removal_order(&["A".to_string(), "B".to_string()], cycle_parents);
+        assert_eq!(
+            cycle,
+            vec!["A".to_string(), "B".to_string()],
+            "a two-branch cycle returns the given order, no panic"
+        );
+        let self_parents = |name: &str| match name {
+            "X" => Some("X".to_string()),
+            _ => None,
+        };
+        let self_loop = removal_order(&["X".to_string()], self_parents);
+        assert_eq!(
+            self_loop,
+            vec!["X".to_string()],
+            "a self-loop does not deadlock: the member is never blocked by itself"
+        );
     }
 }
