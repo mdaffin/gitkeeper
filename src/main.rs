@@ -409,13 +409,15 @@ fn remove(
             "gk remove: --empty (remove all empty branches and worktrees) is not yet implemented; only `gk remove [-f] <branch>...` is supported, removing the named branches"
         );
     }
-    let mut failed: Vec<String> = Vec::new();
+    // Read each branch's recorded parent up front: the ordering needs them,
+    // and a config read failure must fail loudly rather than be swallowed.
+    let mut parents = std::collections::HashMap::new();
     for name in &branch {
-        let worktree_name = name.replace('/', "-");
-        let result = repo
-            .managed_worktree(&worktree_name)
-            .and_then(|worktree| worktree.remove(force));
-        // TODO needs support for reparenting the child branches
+        parents.insert(name.clone(), repo.parent(name)?);
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for name in removal_order(&branch, |name| parents.get(name).cloned().flatten()) {
+        let result = repo.remove_and_reparent(&name, force);
         if let Err(err) = result {
             let detail = if err.code() == git2::ErrorCode::NotFound {
                 "no such managed worktree or branch".to_string()
@@ -549,7 +551,6 @@ fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
 /// order, is taken next. A cycle cannot be fully ordered — pathological
 /// metadata, not constructible through the CLI alone — so the rest keeps the
 /// given order rather than panicking.
-#[allow(dead_code)] // wired into `remove` once removal reparents children
 fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut remaining: Vec<String> = names.to_vec();
     let mut ordered = Vec::new();
