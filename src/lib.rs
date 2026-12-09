@@ -391,6 +391,33 @@ impl GitKeeper {
         Ok(children)
     }
 
+    /// Remove the managed branch `branch`, then reparent its children onto
+    /// the branch's own parent.
+    ///
+    /// The removed branch's recorded parent is read, and its children
+    /// enumerated, before the removal — once the worktree is pruned and the
+    /// branch deleted, both are gone. After a successful removal each child's
+    /// `gk-parent` is set to the removed branch's parent, or unset when the
+    /// removed branch had none, so the child falls back to the default branch.
+    /// The child's `gk-base-commit` is kept: it is a bookmark in the child's
+    /// own history and stays valid across a reparent.
+    ///
+    /// A failed removal — a dirty worktree without `force`, or no managed
+    /// worktree — leaves the children's metadata untouched.
+    pub fn remove_and_reparent(&self, branch: &str, force: bool) -> Result<()> {
+        // Read before the removal: `Worktree::remove` deletes the branch and
+        // with it the `branch.<name>.gk-parent` key, and once the worktree is
+        // pruned the branch is no longer anyone's child.
+        let parent = self.parent(branch)?;
+        let children = self.children(branch)?;
+        let worktree_name = branch.replace('/', "-");
+        self.managed_worktree(&worktree_name)?.remove(force)?;
+        for child in children {
+            self.set_parent(&child, parent.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// Create a new branch and worktree managed by gitkeeper.
     ///
     /// A branch `name` is created based on `from` (by default the default
@@ -2999,6 +3026,179 @@ mod children_tests {
             repo.keeper().children("main").unwrap(),
             Vec::<String>::new(),
             "a detached managed worktree is skipped, not a confusing failure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remove_reparent_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn removing_a_middle_branch_reparents_its_child() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+        let c_base = repo.keeper().base_commit("C").unwrap();
+
+        repo.keeper().remove_and_reparent("B", false).unwrap();
+
+        assert!(!repo.has_branch("B"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("A".to_string()),
+            "C is reparented to the removed branch's own parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("C").unwrap(),
+            c_base,
+            "C's base commit is a bookmark in its own history and is kept"
+        );
+        assert_eq!(
+            repo.keeper().children("A").unwrap(),
+            vec!["C".to_string()],
+            "C is now stacked directly on A"
+        );
+    }
+
+    #[test]
+    fn removing_a_branch_without_a_parent_unsets_its_children_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        let b_base = repo.keeper().base_commit("B").unwrap();
+
+        repo.keeper().remove_and_reparent("A", false).unwrap();
+
+        assert!(!repo.has_branch("A"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("B").unwrap(),
+            None,
+            "B's parent is unset, so B falls back to the default branch"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("B").unwrap(),
+            b_base,
+            "B's base commit is kept"
+        );
+    }
+
+    #[test]
+    fn removing_a_childless_branch_writes_no_metadata() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("other", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+        let other_parent = repo.keeper().parent("other").unwrap();
+        let other_base = repo.keeper().base_commit("other").unwrap();
+
+        repo.keeper().remove_and_reparent("feature", false).unwrap();
+
+        assert!(!repo.has_branch("feature"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "deleting the branch removed its whole config section"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            None,
+            "the branch's base commit is gone with it"
+        );
+        assert_eq!(
+            repo.keeper().parent("other").unwrap(),
+            other_parent,
+            "a sibling's metadata is untouched"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("other").unwrap(),
+            other_base,
+            "a sibling's base commit is untouched"
+        );
+    }
+
+    #[test]
+    fn a_dirty_worktree_without_force_leaves_children_untouched() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+        let c_base = repo.keeper().base_commit("C").unwrap();
+        repo.write_file(".git/gitkeeper/B/dirty.txt", "x");
+
+        let err = repo.keeper().remove_and_reparent("B", false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::GenericError);
+        assert!(repo.has_branch("B"), "the refused removal leaves B alone");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("B".to_string()),
+            "C still points at B, which still exists"
+        );
+        assert_eq!(repo.keeper().base_commit("C").unwrap(), c_base);
+
+        repo.keeper().remove_and_reparent("B", true).unwrap();
+
+        assert!(!repo.has_branch("B"), "the forced removal succeeds");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("A".to_string()),
+            "the force path reaches the same reparenting"
+        );
+    }
+
+    #[test]
+    fn a_missing_managed_worktree_is_a_not_found_error() {
+        let repo = TestRepo::new("main");
+
+        let err = repo
+            .keeper()
+            .remove_and_reparent("ghost", false)
+            .unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "nothing changed: no panic, no config writes"
+        );
+    }
+
+    #[test]
+    fn one_failure_does_not_stop_the_others() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("bad", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("badchild", Some("bad"), false)
+            .unwrap();
+        repo.keeper().create("good", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("goodchild", Some("good"), false)
+            .unwrap();
+        let goodchild_base = repo.keeper().base_commit("goodchild").unwrap();
+        repo.write_file(".git/gitkeeper/bad/dirty.txt", "x");
+
+        let err = repo.keeper().remove_and_reparent("bad", false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::GenericError);
+        assert_eq!(
+            repo.keeper().parent("badchild").unwrap(),
+            Some("bad".to_string()),
+            "the failed removal leaves its child pointing at the branch that survives"
+        );
+
+        repo.keeper().remove_and_reparent("good", false).unwrap();
+
+        assert!(!repo.has_branch("good"));
+        assert_eq!(
+            repo.keeper().parent("goodchild").unwrap(),
+            Some("main".to_string()),
+            "goodchild is reparented to good's parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("goodchild").unwrap(),
+            goodchild_base,
+            "goodchild's base commit is kept"
         );
     }
 }
