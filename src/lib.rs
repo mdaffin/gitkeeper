@@ -3947,8 +3947,8 @@ mod pull_tests {
 #[cfg(test)]
 mod auth_tests {
     use crate::auth::{
-        CredentialGate, approve, prompt_disabled, remote_callbacks, resolve_and_capture,
-        resolve_credentials, ssl_no_verify,
+        CredentialGate, approve, prompt_disabled, remote_callbacks, resolve, resolve_and_capture,
+        ssl_no_verify,
     };
     use git2::{Config, ConfigLevel, CredentialType, ErrorCode};
     use std::path::Path;
@@ -4075,7 +4075,7 @@ mod auth_tests {
             ),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        let cred = resolve(&config, URL, None, false).unwrap().cred;
         assert_userpass(&cred);
         assert!(
             !marker.exists(),
@@ -4099,7 +4099,7 @@ mod auth_tests {
 
         // A non-standard port keeps the exact-URL key distinct from the host.
         let url = "https://example.com:8443/repo.git";
-        let cred = resolve_credentials(&config, url, None, false).unwrap();
+        let cred = resolve(&config, url, None, false).unwrap().cred;
         assert_userpass(&cred);
         assert!(
             !marker.exists(),
@@ -4129,7 +4129,7 @@ mod auth_tests {
             ),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        let cred = resolve(&config, URL, None, false).unwrap().cred;
         assert_userpass(&cred);
         assert!(
             !marker.exists(),
@@ -4151,8 +4151,9 @@ mod auth_tests {
             ("credential.helper", &helper_oracle("exactuser")),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helper matched the exact-level username");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helper matched the exact-level username")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4163,8 +4164,9 @@ mod auth_tests {
             ("credential.helper", &helper_oracle("hostuser")),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helper matched the host-level username");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helper matched the host-level username")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4178,7 +4180,7 @@ mod auth_tests {
             &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
         )]);
 
-        let cred = resolve_credentials(&config, URL, None, false).unwrap();
+        let cred = resolve(&config, URL, None, false).unwrap().cred;
         assert_userpass(&cred);
         assert!(
             marker.exists(),
@@ -4196,7 +4198,7 @@ mod auth_tests {
             &helper_that_touches(&marker, "helperuser", None),
         )]);
 
-        let err = resolve_credentials(&config, URL, None, false)
+        let err = resolve(&config, URL, None, false)
             .err()
             .expect("a username without a password is not a credential");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4210,7 +4212,7 @@ mod auth_tests {
     fn no_credentials_when_prompting_disabled() {
         let (config, _) = test_config(&[]);
 
-        let err = resolve_credentials(&config, URL, None, false)
+        let err = resolve(&config, URL, None, false)
             .err()
             .expect("no credentials and no prompting");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4245,13 +4247,14 @@ mod auth_tests {
     fn ssh_url_uses_agent_key() {
         let (config, _) = test_config(&[]);
 
-        let cred = resolve_credentials(
+        let cred = resolve(
             &config,
             "ssh://git@example.com/repo.git",
             Some("git"),
             false,
         )
-        .unwrap();
+        .unwrap()
+        .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4259,13 +4262,14 @@ mod auth_tests {
     fn scp_like_url_uses_agent_key() {
         let (config, _) = test_config(&[]);
 
-        let cred = resolve_credentials(
+        let cred = resolve(
             &config,
             "git@example.com:gitkeeper/repo.git",
             Some("git"),
             false,
         )
-        .unwrap();
+        .unwrap()
+        .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4273,7 +4277,9 @@ mod auth_tests {
     fn ssh_username_from_host_config() {
         let (config, _) = test_config(&[("credential.ssh://example.com.username", "git")]);
 
-        let cred = resolve_credentials(&config, "ssh://example.com/repo.git", None, false).unwrap();
+        let cred = resolve(&config, "ssh://example.com/repo.git", None, false)
+            .unwrap()
+            .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4284,7 +4290,9 @@ mod auth_tests {
     fn ssh_ipv6_host_uses_host_config() {
         let (config, _) = test_config(&[("credential.ssh://[::1].username", "git")]);
 
-        let cred = resolve_credentials(&config, "ssh://[::1]:2222/repo.git", None, false).unwrap();
+        let cred = resolve(&config, "ssh://[::1]:2222/repo.git", None, false)
+            .unwrap()
+            .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4292,7 +4300,9 @@ mod auth_tests {
     fn ssh_username_from_global_config() {
         let (config, _) = test_config(&[("credential.username", "git")]);
 
-        let cred = resolve_credentials(&config, "ssh://example.com/repo.git", None, false).unwrap();
+        let cred = resolve(&config, "ssh://example.com/repo.git", None, false)
+            .unwrap()
+            .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4300,7 +4310,7 @@ mod auth_tests {
     fn ssh_without_username_and_prompting_disabled_errors() {
         let (config, _) = test_config(&[]);
 
-        let err = resolve_credentials(&config, "ssh://example.com/repo.git", None, false)
+        let err = resolve(&config, "ssh://example.com/repo.git", None, false)
             .err()
             .expect("no username to authenticate with");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4338,7 +4348,7 @@ mod auth_tests {
     fn https_url_with_user_and_port_is_not_scp_like() {
         let (config, _) = test_config(&[]);
 
-        let err = resolve_credentials(
+        let err = resolve(
             &config,
             "https://user@example.com:443/repo.git",
             Some("user"),
@@ -4355,8 +4365,9 @@ mod auth_tests {
     fn userless_scp_like_routes_to_agent() {
         let (config, _) = test_config(&[]);
 
-        let cred = resolve_credentials(&config, "localhost:2022/repo.git", Some("git"), false)
-            .expect("a userless scp-like URL must be treated as ssh");
+        let cred = resolve(&config, "localhost:2022/repo.git", Some("git"), false)
+            .expect("a userless scp-like URL must be treated as ssh")
+            .cred;
         assert_ssh_key(&cred);
     }
 
@@ -4366,7 +4377,7 @@ mod auth_tests {
     fn userless_scp_like_without_username_errors() {
         let (config, _) = test_config(&[]);
 
-        let err = resolve_credentials(&config, "localhost:2022/repo.git", None, false)
+        let err = resolve(&config, "localhost:2022/repo.git", None, false)
             .err()
             .expect("no username and no prompting means no ssh credential");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4385,8 +4396,9 @@ mod auth_tests {
         // The oracle only emits a password if it saw `username=urluser` on
         // stdin; if the configured username won instead it would emit nothing
         // and resolution would fall through to an error.
-        let cred = resolve_credentials(&config, URL, Some("urluser"), false)
-            .expect("the helper received the URL-embedded username");
+        let cred = resolve(&config, URL, Some("urluser"), false)
+            .expect("the helper received the URL-embedded username")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4487,8 +4499,9 @@ mod auth_tests {
              \thelper = \"!f() { echo username=second; echo password=secondpw; }; f\"\n",
         );
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the second helper supplies both parts");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the second helper supplies both parts")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4515,7 +4528,7 @@ mod auth_tests {
 
         // The first helper supplies only a username; the helper after the
         // empty value must not run to complete the credential.
-        let err = resolve_credentials(&config, URL, None, false)
+        let err = resolve(&config, URL, None, false)
             .err()
             .expect("a username without a password is not a credential");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4545,8 +4558,9 @@ mod auth_tests {
         );
         let (config, _) = test_config_raw(&raw);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helpers together supply both parts");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helpers together supply both parts")
+            .cred;
         assert_userpass(&cred);
 
         // The username comes from the second helper, the password from the
@@ -4647,8 +4661,9 @@ mod auth_tests {
     fn use_http_path_defaults_to_false() {
         let (config, _) = test_config(&[("credential.helper", &helper_path_oracle(None))]);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helper saw no path= line on stdin");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helper saw no path= line on stdin")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4661,8 +4676,9 @@ mod auth_tests {
             ("credential.helper", &helper_path_oracle(Some("repo.git"))),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helper saw path=repo.git on stdin");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helper saw path=repo.git on stdin")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4679,8 +4695,9 @@ mod auth_tests {
             ),
         ]);
 
-        let cred = resolve_credentials(&config, URL, None, false)
-            .expect("the helper saw no path= line on stdin");
+        let cred = resolve(&config, URL, None, false)
+            .expect("the helper saw no path= line on stdin")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4704,7 +4721,7 @@ mod auth_tests {
 
         // The URL-level `true` keeps the path in scope for repo.git, so
         // the host-level helper, which expects no `path=` line, fails it.
-        let err = resolve_credentials(&config, URL, None, false)
+        let err = resolve(&config, URL, None, false)
             .err()
             .expect("the no-path helper fails when the path is in scope");
         assert_eq!(err.code(), ErrorCode::Auth);
@@ -4712,8 +4729,9 @@ mod auth_tests {
         // A different path on the same host falls back to the global
         // `false` (path stripped), so the no-path helper resolves it.
         let url = "https://example.com/other.git";
-        let cred = resolve_credentials(&config, url, None, false)
-            .expect("the path is out of scope for the other URL");
+        let cred = resolve(&config, url, None, false)
+            .expect("the path is out of scope for the other URL")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4731,8 +4749,9 @@ mod auth_tests {
         ]);
 
         let url = "git://example.com/group/repo.git";
-        let cred = resolve_credentials(&config, url, None, false)
-            .expect("the helper saw the git:// path on stdin");
+        let cred = resolve(&config, url, None, false)
+            .expect("the helper saw the git:// path on stdin")
+            .cred;
         assert_userpass(&cred);
     }
 
@@ -4750,8 +4769,9 @@ mod auth_tests {
         ]);
 
         let url = "git@example.com:gitkeeper/repo.git";
-        let cred = resolve_credentials(&config, url, Some("git"), false)
-            .expect("the helper saw the scp-like path on stdin");
+        let cred = resolve(&config, url, Some("git"), false)
+            .expect("the helper saw the scp-like path on stdin")
+            .cred;
         assert_userpass(&cred);
     }
 

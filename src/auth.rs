@@ -87,22 +87,6 @@ use std::sync::{Arc, Mutex};
 
 use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks};
 
-/// Resolve a credential for `url` in git's order of precedence: a configured
-/// username/password pair, a `credential.helper`, the ssh-agent (for `ssh://`
-/// and scp-like URLs), or an interactive prompt.
-///
-/// `username_from_url` is the username embedded in the URL, if any. When no
-/// source applies and `may_prompt` is false, an [`ErrorCode::Auth`] error is
-/// returned.
-pub fn resolve_credentials(
-    config: &Config,
-    url: &str,
-    username_from_url: Option<&str>,
-    may_prompt: bool,
-) -> Result<Cred, Error> {
-    resolve(config, url, username_from_url, may_prompt).map(|resolved| resolved.cred)
-}
-
 /// The credential for `url`, resolved in git's order of precedence, plus —
 /// when it is a username/password pair — that pair, remembered so
 /// [`approve`] can hand it to the helpers after a successful transfer.
@@ -166,7 +150,7 @@ pub(crate) fn resolve(
 /// The outcome of [`resolve`]: the credential itself plus, when it is a
 /// username/password pair, that pair.
 pub(crate) struct Resolved {
-    cred: Cred,
+    pub(crate) cred: Cred,
     userpass: Option<(String, String)>,
 }
 
