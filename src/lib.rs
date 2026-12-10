@@ -3,7 +3,6 @@
 //! branch's parent and remote sync state.
 
 pub(crate) mod auth;
-pub mod color;
 
 #[cfg(test)]
 mod testutil;
@@ -20,39 +19,6 @@ fn io_err_to_git2(err: std::io::Error) -> git2::Error {
         git2::ErrorClass::Os,
         err.to_string(),
     )
-}
-
-/// An error gitkeeper reports to the user: a [`git2::Error`] whose message is
-/// written in red when the stderr terminal supports colors.
-///
-/// Commands return this so their failures stand out from the data they print;
-/// any [`git2::Error`] converts into it with `?` or `.into()`.
-#[derive(Debug)]
-pub struct Error(git2::Error);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // defcmd reports errors with the alternate Display (`{:#}`), so the
-        // detailed form gets the same treatment as the plain one.
-        let message = if f.alternate() {
-            format!("{:#}", self.0)
-        } else {
-            self.0.to_string()
-        };
-        write!(f, "{}", color::red_stderr(message))
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-impl From<git2::Error> for Error {
-    fn from(error: git2::Error) -> Self {
-        Error(error)
-    }
 }
 
 /// Status options matching `git status --porcelain`: modified and untracked
@@ -94,6 +60,20 @@ impl BranchState {
             }
         )
     }
+}
+
+/// What [`GitKeeper::pull`] did to the current branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    /// The branch already contained everything from the remote.
+    UpToDate,
+    /// The branch was rebased onto `{remote}/{branch}`.
+    Updated {
+        /// The branch that was updated.
+        branch: String,
+        /// The remote it was updated from.
+        remote: String,
+    },
 }
 
 /// Compare `branch` with `refs/remotes/{remote}/{branch}`: how many commits
@@ -326,8 +306,7 @@ impl GitKeeper {
     /// ([`Self::default_remote`]) is used.
     ///
     /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
-    /// exists nowhere; the error names the branch, the missing parent, and
-    /// points at `gk reparent`.
+    /// exists nowhere; the error names the branch and the missing parent.
     pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
         let Some(parent) = self.parent(branch)? else {
             return Ok(None);
@@ -338,7 +317,7 @@ impl GitKeeper {
                 git2::ErrorCode::NotFound,
                 git2::ErrorClass::Reference,
                 format!(
-                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote; use `gk reparent` to point it at a branch that does exist"
+                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote"
                 ),
             )),
             Err(err) => Err(err),
@@ -649,6 +628,9 @@ impl GitKeeper {
     /// state before the call (including any stashed changes), and the
     /// original error is returned.
     ///
+    /// Returns which of [`PullOutcome::UpToDate`] or
+    /// [`PullOutcome::Updated`] happened, so the caller can report it.
+    ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
@@ -657,7 +639,7 @@ impl GitKeeper {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn pull(&mut self, remote: &str) -> Result<()> {
+    pub fn pull(&mut self, remote: &str) -> Result<PullOutcome> {
         let head = self.inner.head()?;
         if !head.is_branch() {
             return Err(git2::Error::new(
@@ -702,8 +684,7 @@ impl GitKeeper {
             })?;
 
         if head_id == upstream || self.inner.merge_base(head_id, upstream)? == upstream {
-            println!("{}", color::cyan("already up to date"));
-            return Ok(());
+            return Ok(PullOutcome::UpToDate);
         }
 
         let mut stashed = false;
@@ -738,11 +719,10 @@ impl GitKeeper {
                     ));
                 }
 
-                println!(
-                    "{}",
-                    color::green(format!("updated {branch} from {remote_name}/{branch}"))
-                );
-                Ok(())
+                Ok(PullOutcome::Updated {
+                    branch,
+                    remote: remote_name.to_string(),
+                })
             }
             Err(err) => {
                 // The rebase was already aborted inside `run_rebase`, so the
@@ -1080,12 +1060,6 @@ impl Worktree {
             &format!("refs/heads/{name}"),
         )?;
 
-        let message = if force {
-            format!("pushed {name} to {remote_name} (force)")
-        } else {
-            format!("pushed {name} to {remote_name}")
-        };
-        println!("{}", color::green(message));
         Ok(())
     }
 }
@@ -2864,7 +2838,7 @@ mod parent_ref_tests {
     }
 
     #[test]
-    fn missing_parent_names_the_branch_and_suggests_reparent() {
+    fn missing_parent_names_the_branch_and_parent() {
         let mut repo = TestRepo::new("main");
         // A default remote exists, so the failure is about the missing parent
         // and not about a missing remote.
@@ -2878,7 +2852,7 @@ mod parent_ref_tests {
             "a parent found nowhere must be reported with NotFound"
         );
         let message = err.message();
-        for expected in ["feature", "ghost", "reparent"] {
+        for expected in ["feature", "ghost"] {
             assert!(
                 message.contains(expected),
                 "the missing-parent error must mention `{expected}`, got: {message}"

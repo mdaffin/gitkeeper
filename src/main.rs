@@ -6,7 +6,35 @@
 
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
-use gitkeeper::{BranchState, GitKeeper, color};
+use gitkeeper::{BranchState, GitKeeper, PullOutcome};
+
+mod color;
+
+/// An error the CLI reports to the user: a [`git2::Error`] whose message is
+/// written in red when the stderr terminal supports colors.
+///
+/// Commands return this so their failures stand out from the data they print;
+/// any [`git2::Error`] converts into it with `?` or `.into()`.
+#[derive(Debug)]
+struct Error(git2::Error);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", color::red_stderr(self.0.to_string()))
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl From<git2::Error> for Error {
+    fn from(error: git2::Error) -> Self {
+        Error(error)
+    }
+}
 
 /// The default entry point: with no subcommand, runs `status`.
 #[command]
@@ -15,7 +43,7 @@ fn main(
     /// repo's default remote
     #[flag(-r)]
     remote: Option<String>,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     status(remote)
 }
 
@@ -26,8 +54,8 @@ fn status(
     /// repo's default remote
     #[flag(-r)]
     remote: Option<String>,
-) -> Result<(), gitkeeper::Error> {
-    fn print_commits(repo: &GitKeeper, from: &str, to: &str) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
+    fn print_commits(repo: &GitKeeper, from: &str, to: &str) -> Result<(), Error> {
         for commit in repo.commits_in_range(from, to)? {
             let commit = commit?;
             println!(
@@ -211,7 +239,7 @@ fn cherry_pick(
     /// Commits to cherry-pick. If omitted then an interactive list is shown to select them.
     #[rest]
     commits: Vec<String>,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     // Fail loudly on the deferred flags before anything else, so a failing
     // invocation discovers nothing, prompts for nothing, and creates nothing.
     let mut deferred: Vec<&str> = Vec::new();
@@ -327,7 +355,7 @@ fn push(
     /// Force the push, overwriting the remote branch even if it has moved
     #[flag(-f)]
     force: bool,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
 
     let branch = match branch {
@@ -341,6 +369,11 @@ fn push(
     let worktree = repo.managed_worktree(&worktree_name)?;
     let remote = worktree.default_remote()?;
     worktree.push(&remote, force)?;
+    let suffix = if force { " (force)" } else { "" };
+    println!(
+        "{}",
+        color::green(format!("pushed {branch} to {remote}{suffix}"))
+    );
     Ok(())
 }
 
@@ -363,7 +396,7 @@ fn pr(
     /// Create the PR directly instead of opening it in the browser
     #[flag]
     no_web: bool,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
         "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, and --force-with-lease"
@@ -382,7 +415,7 @@ fn create(
     /// Force recreation of the branch/worktree if they already exist
     #[flag(-f)]
     force: bool,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     repo.create(&branch, from.as_deref(), force)?;
     Ok(())
@@ -400,7 +433,7 @@ fn remove(
     /// Specific branches to remove
     #[rest]
     branch: Vec<String>,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     if empty {
         unimplemented!(
@@ -426,16 +459,16 @@ fn remove(
         }
     }
     if !failed.is_empty() {
-        for line in &failed {
-            eprintln!("{}", color::red_stderr(line));
-        }
+        // The aggregate error carries every per-branch failure, so defcmd
+        // prints each one exactly once.
         return Err(git2::Error::new(
             git2::ErrorCode::GenericError,
             git2::ErrorClass::Worktree,
             format!(
-                "{} of {} worktree(s) failed to remove",
+                "{} of {} worktree(s) failed to remove:\n{}",
                 failed.len(),
-                branch.len()
+                branch.len(),
+                failed.join("\n")
             ),
         )
         .into());
@@ -462,7 +495,7 @@ fn reparent(
     /// Rebuild branches even if they have commits that are not on main, dropping those commits
     #[flag(-f)]
     force: bool,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
         "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --push, and --force"
@@ -492,7 +525,7 @@ fn update(
     /// Remove branches that are empty or already merged upstream instead of updating them
     #[flag]
     prune: bool,
-) -> Result<(), gitkeeper::Error> {
+) -> Result<(), Error> {
     if !branch.is_empty() || interactive || force || push || prune {
         unimplemented!(
             "gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented"
@@ -503,14 +536,20 @@ fn update(
         Some(remote) => remote,
         None => repo.default_remote()?,
     };
-    repo.pull(&remote)?;
+    match repo.pull(&remote)? {
+        PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
+        PullOutcome::Updated { branch, remote } => println!(
+            "{}",
+            color::green(format!("updated {branch} from {remote}/{branch}"))
+        ),
+    }
     Ok(())
 }
 
 #[allow(unused)]
 /// Run the git command in the worktree associated with the given branch
 #[command]
-fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), gitkeeper::Error> {
+fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
         "gk run-in: running a git command inside a branch's worktree is not yet implemented; the whole command is deferred (it takes no flags)"
@@ -518,9 +557,9 @@ fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), gitkeeper::Er
     Ok(())
 }
 
-/// Wrap an error in a [`gitkeeper::Error`], so interactive prompts report
+/// Wrap an error in an [`Error`], so interactive prompts report
 /// failures like the rest of the CLI.
-fn err_to_error<E: std::fmt::Display>(err: E) -> gitkeeper::Error {
+fn err_to_error<E: std::fmt::Display>(err: E) -> Error {
     git2::Error::new(
         git2::ErrorCode::GenericError,
         git2::ErrorClass::Os,
@@ -593,7 +632,7 @@ fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
 /// Ask the user which managed branch to cherry-pick onto, listing the branches
 /// of the managed worktrees. Returns the chosen branch, or `None` when there is
 /// no branch to pick or the user cancels — both reported as "nothing to do".
-fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, gitkeeper::Error> {
+fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, Error> {
     let mut branches: Vec<String> = Vec::new();
     for worktree in repo.managed_worktrees()? {
         branches.push(worktree_branch(&worktree?));
@@ -623,7 +662,7 @@ fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, gitkeeper::Error> {
 
 /// Prompt the user to type the name of a new branch to create. Returns the
 /// entered name, or `None` when it comes back blank.
-fn prompt_new_branch_name() -> Result<Option<String>, gitkeeper::Error> {
+fn prompt_new_branch_name() -> Result<Option<String>, Error> {
     let name = Input::<String>::new()
         .with_prompt("Branch name")
         .interact_text()
