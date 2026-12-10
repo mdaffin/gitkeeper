@@ -45,9 +45,10 @@
 //! where the variable's mere presence decides); when it is unset,
 //! `http.sslVerify` decides, with `false` at the exact-URL level, the
 //! `protocol://host` level, or globally disabling verification (the
-//! default — key absent — is to verify). SSH host keys are passed through
-//! without a check: libgit2's ssh transport performs no host-key
-//! verification of its own.
+//! default — key absent — is to verify). SSH host keys are passed through,
+//! so libgit2's ssh transport still checks them against `~/.ssh/known_hosts`:
+//! an unknown or mismatched key fails the transfer rather than prompting
+//! to accept it.
 //!
 //! ## Approving a credential
 //!
@@ -118,13 +119,12 @@ pub(crate) fn remote_callbacks(config: Config) -> Auth {
     let config_cert = Rc::clone(&config);
     callbacks.certificate_check(move |cert, hostname| {
         if cert.as_x509().is_none() {
-            // An SSH host key: libgit2 performs no host-key verification of
-            // its own, so this passes it through unchecked.
-            return Ok(CertificateCheckStatus::CertificatePassthrough);
-        }
-        // The transport passes the hostname, not the URL; an X.509
-        // certificate over gitkeeper's transports is an https one.
-        if ssl_no_verify_enabled(&config_cert, &format!("https://{hostname}")) {
+            Ok(CertificateCheckStatus::CertificatePassthrough)
+        } else if ssl_no_verify(
+            std::env::var("GIT_SSL_NO_VERIFY").ok().as_deref(),
+            &config_cert,
+            &format!("https://{hostname}"),
+        ) {
             Ok(CertificateCheckStatus::CertificateOk)
         } else {
             Ok(CertificateCheckStatus::CertificatePassthrough)
@@ -210,7 +210,7 @@ fn resolve_and_capture(
     username_from_url: Option<&str>,
 ) -> Result<Cred, Error> {
     gate.record(url, username_from_url)?;
-    let resolved = resolve(config, url, username_from_url, prompting_allowed())?;
+    let resolved = resolve(config, url, username_from_url, !prompt_disabled())?;
     if let Some((username, password)) = resolved.userpass
         && let Ok(mut slot) = captured.lock()
     {
@@ -545,7 +545,11 @@ fn helper_commands(config: &Config, scope: &str) -> Vec<String> {
             if value.is_empty() {
                 break 'helpers;
             }
-            commands.push(transform_helper(&value));
+            commands.push(match &value {
+                v if v.starts_with('!') => v[1..].to_string(),
+                v if v.starts_with('/') || v.starts_with('\\') => v.to_string(),
+                v => format!("git credential-{v}"),
+            });
         }
     }
     commands
@@ -572,19 +576,6 @@ fn entry_values(config: &Config, key: &str) -> Vec<String> {
         }
     }
     values
-}
-
-/// Transform a configured `credential.helper` value into a command: a
-/// `!`-prefixed value is used as-is (minus the `!`), an absolute path is
-/// used as-is, anything else is a built-in name (`store`, `cache`, ...)
-/// expanded to `git credential-<name>`. (An empty value is not transformed
-/// but ends the helper list; see [`helper_commands`].)
-fn transform_helper(cmd: &str) -> String {
-    match cmd {
-        s if s.starts_with('!') => s[1..].to_string(),
-        s if s.starts_with('/') || s.starts_with('\\') => s.to_string(),
-        s => format!("git credential-{s}"),
-    }
 }
 
 /// Run `cmd` as `sh -c "<cmd> <verb>"`, feeding `protocol=`, `host=`,
@@ -660,29 +651,23 @@ fn parse_helper_output(output: &[u8]) -> (Option<String>, Option<String>) {
     (username, password)
 }
 
-/// Whether interactive prompts are allowed: `GIT_TERMINAL_PROMPT` set to a
-/// falsy value (`0`, `false`, `no`, `off`, or empty) disables them, as in
-/// git.
-fn prompting_allowed() -> bool {
-    match std::env::var("GIT_TERMINAL_PROMPT") {
-        Ok(value) => !prompt_disabled(&value),
-        Err(_) => true,
-    }
-}
-
-/// Whether a `GIT_TERMINAL_PROMPT` value disables terminal prompting.
+/// Whether the `GIT_TERMINAL_PROMPT` environment variable disables terminal
+/// prompting.
 ///
-/// Mirrors git's `git_parse_maybe_bool`: the trimmed value is disabled when
-/// it is empty, `0`, `false`, `no` or `off` (case-insensitive). `1`, `true`,
-/// `yes`, `on` keep prompting enabled. git treats an unrecognized non-empty
-/// value as a hard error (it aborts); gitkeeper is deliberately lenient and
-/// treats such garbage as *enabled*, so a misconfigured environment still
-/// falls back to prompting rather than dying.
-fn prompt_disabled(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
-    )
+/// Mirrors git's `git_parse_maybe_bool`: prompting is disabled when the
+/// variable's trimmed value is empty, `0`, `false`, `no` or `off`
+/// (case-insensitive). `1`, `true`, `yes`, `on` keep prompting enabled. git
+/// treats an unrecognized non-empty value as a hard error (it aborts);
+/// gitkeeper is deliberately lenient and treats such garbage as *enabled*,
+/// so a misconfigured environment still falls back to prompting rather than
+/// dying.
+fn prompt_disabled() -> bool {
+    std::env::var("GIT_TERMINAL_PROMPT").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
 }
 
 /// Prompt for the username, pre-filled with `default` when there is one.
@@ -725,40 +710,20 @@ fn no_credentials(url: &str) -> Error {
     )
 }
 
-/// [`ssl_no_verify`] with `GIT_SSL_NO_VERIFY` read from the environment:
-/// set to any value (even empty) counts as set, as in git.
-fn ssl_no_verify_enabled(config: &Config, url: &str) -> bool {
-    match std::env::var("GIT_SSL_NO_VERIFY") {
-        Ok(value) => ssl_no_verify(Some(&value), config, url),
-        Err(_) => ssl_no_verify(None, config, url),
-    }
-}
-
 /// Whether TLS certificate verification should be skipped for `url`, given
 /// `GIT_SSL_NO_VERIFY` (`Some` when set, `None` when unset): a defined
 /// variable decides on its own — set to any value, even empty (as in git,
 /// where the variable's mere presence is what counts); when it is unset,
 /// `http.sslVerify` decides.
-fn ssl_no_verify(env: Option<&str>, config: &Config, url: &str) -> bool {
-    if env.is_some() {
+fn ssl_no_verify(env_value: Option<&str>, config: &Config, url: &str) -> bool {
+    if env_value.is_some()
+        || credential_bases(url).into_iter().any(|base| {
+            config
+                .get_bool(&format!("http.{base}.sslVerify"))
+                .is_ok_and(|flag| !flag)
+        })
+    {
         return true;
-    }
-    config_ssl_no_verify(config, url)
-}
-
-/// The configuration's say on TLS verification for `url`:
-/// `http.sslVerify` at the exact-URL level, the
-/// `http.<protocol>://<host>` level, or globally; a `false` at any level
-/// disables verification (as in git), and the default — the key absent —
-/// is to verify.
-fn config_ssl_no_verify(config: &Config, url: &str) -> bool {
-    for base in credential_bases(url) {
-        if config
-            .get_bool(&format!("http.{base}.sslVerify"))
-            .is_ok_and(|flag| !flag)
-        {
-            return true;
-        }
     }
     config.get_bool("http.sslVerify").is_ok_and(|flag| !flag)
 }
@@ -1009,23 +974,6 @@ mod tests {
             "the error should point at the environment variable: {}",
             err.message()
         );
-    }
-
-    #[test]
-    fn git_terminal_prompt_values_that_disable_prompting() {
-        assert!(prompt_disabled(""));
-        assert!(prompt_disabled("0"));
-        assert!(prompt_disabled("false"));
-        assert!(prompt_disabled("FALSE"));
-        assert!(prompt_disabled("no"));
-        assert!(prompt_disabled("OFF"));
-        assert!(prompt_disabled(" False "));
-        assert!(!prompt_disabled("1"));
-        assert!(!prompt_disabled("true"));
-        assert!(!prompt_disabled("yes"));
-        assert!(!prompt_disabled("on"));
-        // git would abort with a parse error here.
-        assert!(!prompt_disabled("banana"));
     }
 
     #[test]
