@@ -39,10 +39,18 @@
 //! where the variable's mere presence decides); when it is unset,
 //! `http.sslVerify` decides, with `false` at the exact-URL level, the
 //! `protocol://host` level, or globally disabling verification (the
-//! default — key absent — is to verify). SSH host keys are passed through,
-//! so libgit2's ssh transport still checks them against `~/.ssh/known_hosts`:
-//! an unknown or mismatched key fails the transfer rather than prompting
-//! to accept it.
+//! default — key absent — is to verify).
+//!
+//! ## SSH host keys
+//!
+//! An ssh remote's host key is checked against `~/.ssh/known_hosts` and
+//! `/etc/ssh/ssh_known_hosts`, as git does: hashed entries, wildcard and
+//! negated patterns, and `[host]:port` entries (matched hostname-blind,
+//! the transport reporting no port) are understood. A recorded key that
+//! matches passes; one that differs fails the transfer without prompting;
+//! an unknown host prompts to accept it — unless `GIT_TERMINAL_PROMPT`
+//! disables prompting — and acceptance appends a plain entry to
+//! `~/.ssh/known_hosts`.
 //!
 //! ## Approving a credential
 //!
@@ -76,11 +84,14 @@
 //! used so that [`approve`] can hand it to the helpers.
 
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use git2::cert::CertHostkey;
 use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks};
 
 /// Credentials and certificate-check callbacks that authenticate the way git
@@ -113,9 +124,10 @@ pub(crate) fn remote_callbacks(config: Config) -> Auth {
 
     let config_cert = Rc::clone(&config);
     callbacks.certificate_check(move |cert, hostname| {
-        if cert.as_x509().is_none() {
-            Ok(CertificateCheckStatus::CertificatePassthrough)
-        } else if ssl_no_verify(
+        if let Some(hostkey) = cert.as_hostkey() {
+            return check_ssh_hostkey(hostkey, hostname);
+        }
+        if ssl_no_verify(
             std::env::var("GIT_SSL_NO_VERIFY").ok().as_deref(),
             &config_cert,
             &format!("https://{hostname}"),
@@ -156,9 +168,10 @@ fn store_or_erase(config: &Config, url: &str, username: &str, password: &str, ve
 }
 
 /// A configured authentication setup for one fetch or push: git-style
-/// credential resolution as the credentials callback, plus a certificate
-/// check honoring `GIT_SSL_NO_VERIFY` and `http.sslVerify`, and a record
-/// of the credential the transfer used.
+/// credential resolution as the credentials callback, a certificate check
+/// honoring `GIT_SSL_NO_VERIFY` and `http.sslVerify` for https and
+/// `~/.ssh/known_hosts` for ssh, and a record of the credential the
+/// transfer used.
 ///
 /// Install `callbacks` on `FetchOptions` or `PushOptions` with
 /// `remote_callbacks`; once the transfer succeeds, read
@@ -751,6 +764,502 @@ fn ssl_no_verify(env_value: Option<&str>, config: &Config, url: &str) -> bool {
         return true;
     }
     config.get_bool("http.sslVerify").is_ok_and(|flag| !flag)
+}
+
+/// Check an ssh remote's host key against the known_hosts files, as git
+/// does: a recorded key that matches passes, one that differs fails the
+/// transfer without prompting, and an unknown host prompts to accept it —
+/// unless prompting is disabled — and acceptance is recorded in
+/// `~/.ssh/known_hosts`.
+fn check_ssh_hostkey(
+    hostkey: &CertHostkey<'_>,
+    hostname: &str,
+) -> Result<CertificateCheckStatus, Error> {
+    let Some(blob) = hostkey.hostkey() else {
+        return Err(Error::new(
+            ErrorCode::Certificate,
+            ErrorClass::Callback,
+            format!("the transport did not provide the host key for '{hostname}'"),
+        ));
+    };
+    match lookup_hostkey(&read_known_hosts(&known_hosts_files()), hostname, blob) {
+        HostkeyVerdict::Match => Ok(CertificateCheckStatus::CertificateOk),
+        HostkeyVerdict::Mismatch => Err(Error::new(
+            ErrorCode::Certificate,
+            ErrorClass::Callback,
+            format!(
+                "the host key for '{hostname}' does not match the one recorded in \
+                 known_hosts; remove the stale entry with `ssh-keygen -R {hostname}` \
+                 and try again"
+            ),
+        )),
+        HostkeyVerdict::Unknown => {
+            if prompt_disabled()? {
+                return Err(Error::new(
+                    ErrorCode::Certificate,
+                    ErrorClass::Callback,
+                    format!(
+                        "the host key for '{hostname}' is not in known_hosts and \
+                         terminal prompting is disabled (GIT_TERMINAL_PROMPT)"
+                    ),
+                ));
+            }
+            let fingerprint = format!(
+                "SHA256:{}",
+                base64_encode(&sha256(blob)).trim_end_matches('=')
+            );
+            let key_type = hostkey
+                .hostkey_type()
+                .map_or("Unknown", |key_type| key_type.short_name());
+            let accept = dialoguer::Confirm::new()
+                .with_prompt(format!(
+                    "The authenticity of host '{hostname}' can't be established. \
+                     {key_type} key fingerprint is {fingerprint}. \
+                     Are you sure you want to continue connecting?"
+                ))
+                .default(false)
+                .interact()
+                .map_err(prompt_failed)?;
+            if !accept {
+                return Err(Error::new(
+                    ErrorCode::Certificate,
+                    ErrorClass::Callback,
+                    format!("the host key for '{hostname}' was not accepted"),
+                ));
+            }
+            record_hostkey(hostname, hostkey, blob);
+            Ok(CertificateCheckStatus::CertificateOk)
+        }
+    }
+}
+
+/// Record an accepted host key as a plain entry in `~/.ssh/known_hosts`,
+/// creating the directory when needed. A failure to record is warned about
+/// and otherwise ignored — the transfer proceeds.
+fn record_hostkey(hostname: &str, hostkey: &CertHostkey<'_>, blob: &[u8]) {
+    let Some(path) = user_known_hosts() else {
+        eprintln!("warning: no home directory, the host key for '{hostname}' was not recorded");
+        return;
+    };
+    let Some(key_type) = hostkey.hostkey_type() else {
+        eprintln!(
+            "warning: the host key type for '{hostname}' is unknown, \
+             the key was not recorded"
+        );
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let entry = format!(
+        "{} {} {}\n",
+        hostname.to_lowercase(),
+        key_type.name(),
+        base64_encode(blob)
+    );
+    let appended = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(entry.as_bytes()));
+    if let Err(err) = appended {
+        eprintln!(
+            "warning: could not record the host key for '{hostname}' in '{}': {err}",
+            path.display()
+        );
+    }
+}
+
+/// The known_hosts files consulted for a host key: the user's, then the
+/// system-wide one, as OpenSSH does.
+fn known_hosts_files() -> Vec<PathBuf> {
+    let mut files = Vec::with_capacity(2);
+    if let Some(path) = user_known_hosts() {
+        files.push(path);
+    }
+    files.push(PathBuf::from("/etc/ssh/ssh_known_hosts"));
+    files
+}
+
+/// `~/.ssh/known_hosts`, when the home directory is known.
+fn user_known_hosts() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(Path::new(&home).join(".ssh").join("known_hosts"))
+}
+
+/// A parsed known_hosts entry: the host pattern field — possibly hashed,
+/// possibly a comma-separated list — and the decoded key blob.
+struct HostkeyEntry {
+    pattern: String,
+    blob: Vec<u8>,
+}
+
+/// Read the known_hosts files, skipping lines that are blank, comments,
+/// markers, or do not parse.
+fn read_known_hosts(files: &[PathBuf]) -> Vec<HostkeyEntry> {
+    let mut entries = Vec::new();
+    for file in files {
+        let Ok(contents) = fs::read(file) else {
+            continue;
+        };
+        for line in contents.split(|byte| *byte == b'\n') {
+            if let Ok(line) = str::from_utf8(line) {
+                entries.extend(parse_known_hosts_line(line));
+            }
+        }
+    }
+    entries
+}
+
+/// Parse one known_hosts line — `[marker ]hosts keytype base64blob` — into
+/// an entry; `None` for blank lines, comments, marker lines (`@revoked`,
+/// `@cert-authority`), and lines without a host, a key type, and a
+/// decodable key blob.
+fn parse_known_hosts_line(line: &str) -> Option<HostkeyEntry> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+        return None;
+    }
+    let mut fields = line.split_whitespace();
+    let pattern = fields.next()?.to_string();
+    fields.next()?;
+    let blob = base64_decode(fields.next()?)?;
+    Some(HostkeyEntry { pattern, blob })
+}
+
+/// The outcome of matching a host key against the known_hosts entries: a
+/// recorded key equal to the presented one, entries for the host without
+/// it, or no entries for the host at all.
+#[derive(Debug, PartialEq)]
+enum HostkeyVerdict {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+/// Match `blob` against the entries whose host pattern matches `hostname`
+/// (compared case-insensitively, as OpenSSH does): a recorded key equal to
+/// it is a [`HostkeyVerdict::Match`], host-matching entries without it are
+/// a [`HostkeyVerdict::Mismatch`], and no host-matching entry is
+/// [`HostkeyVerdict::Unknown`].
+fn lookup_hostkey(entries: &[HostkeyEntry], hostname: &str, blob: &[u8]) -> HostkeyVerdict {
+    let mut matched_host = false;
+    for entry in entries {
+        if !host_matches(&entry.pattern, hostname) {
+            continue;
+        }
+        if entry.blob == blob {
+            return HostkeyVerdict::Match;
+        }
+        matched_host = true;
+    }
+    if matched_host {
+        HostkeyVerdict::Mismatch
+    } else {
+        HostkeyVerdict::Unknown
+    }
+}
+
+/// Whether a known_hosts host pattern matches `hostname`, compared
+/// case-insensitively. Hashed entries are compared by HMAC-SHA1 over the
+/// lowercased hostname; plain entries by OpenSSH's pattern list.
+fn host_matches(pattern: &str, hostname: &str) -> bool {
+    let hostname = hostname.to_lowercase();
+    match pattern.strip_prefix("|1|") {
+        Some(hashed) => hashed_host_matches(hashed, &hostname),
+        None => pattern_matches_list(pattern, &hostname),
+    }
+}
+
+/// Whether a hashed host pattern — the `|1|salt|digest` form, salt and
+/// digest both base64 — matches the lowercased `hostname`: the digest is
+/// the HMAC-SHA1 of the hostname under the decoded salt, which must be 20
+/// bytes, as OpenSSH writes it.
+fn hashed_host_matches(hashed: &str, hostname: &str) -> bool {
+    let Some((salt_b64, digest_b64)) = hashed.split_once('|') else {
+        return false;
+    };
+    let Some(salt) = base64_decode(salt_b64) else {
+        return false;
+    };
+    if salt.len() != 20 {
+        return false;
+    }
+    digest_b64 == base64_encode(&hmac_sha1(&salt, hostname.as_bytes()))
+}
+
+/// Whether a comma-separated pattern list matches `hostname`, as OpenSSH's
+/// `match_pattern_list` does: a negated (`!`) pattern that matches rejects
+/// the hostname outright, otherwise a positive match accepts it. Each
+/// pattern is matched case-insensitively, with a port stripped from it —
+/// the transport reports no port, so `[host]:port` entries match
+/// hostname-blind.
+fn pattern_matches_list(patterns: &str, hostname: &str) -> bool {
+    let mut matched = false;
+    for raw in patterns.split(',') {
+        let pattern = strip_port(raw).to_lowercase();
+        if pattern.is_empty() {
+            continue;
+        }
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if glob_match(negated, hostname) {
+                return false;
+            }
+        } else if glob_match(&pattern, hostname) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Strip a port from a host pattern: `[host]:port` and `[addr]:port`
+/// reduce to the bracketed part, a bare `[addr]` drops its brackets (the
+/// hostname the transport reports never carries them), and `host:port`
+/// reduces to the host.
+fn strip_port(pattern: &str) -> &str {
+    if let Some(inner) = pattern.strip_prefix('[') {
+        return inner.split_once(']').map_or(pattern, |(inner, _)| inner);
+    }
+    pattern.split_once(':').map_or(pattern, |(host, _)| host)
+}
+
+/// Whether OpenSSH's `match_pattern` glob — `*` matches any run of
+/// characters, `?` any one — matches `s`.
+fn glob_match(pattern: &str, s: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = s.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < s.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == s[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, t));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|char| *char == '*')
+}
+
+/// SHA-1 of `data`, as OpenSSH hashes hostnames for hashed known_hosts
+/// entries.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h = [
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    let mut message = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.into_iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut digest = [0u8; 20];
+    for (slot, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// SHA-256 of `data`, for the host-key fingerprint the accept prompt shows.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for (i, word) in w.into_iter().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut digest = [0u8; 32];
+    for (slot, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// HMAC-SHA1 of `data` under `key`, as OpenSSH's hashed known_hosts
+/// entries are keyed.
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        key_block[..20].copy_from_slice(&sha1(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = Vec::with_capacity(BLOCK + data.len());
+    let mut opad = Vec::with_capacity(BLOCK + 20);
+    for byte in key_block {
+        ipad.push(byte ^ 0x36);
+        opad.push(byte ^ 0x5c);
+    }
+    ipad.extend_from_slice(data);
+    let inner = sha1(&ipad);
+    opad.extend_from_slice(&inner);
+    sha1(&opad)
+}
+
+/// The base64 alphabet known_hosts keys and salts use.
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode `data` as base64, with `=` padding, as known_hosts writes it.
+fn base64_encode(data: &[u8]) -> String {
+    let mut encoded = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let mut bits = 0u32;
+        for (i, byte) in chunk.iter().enumerate() {
+            bits |= u32::from(*byte) << (16 - 8 * i);
+        }
+        encoded.push(BASE64[(bits >> 18) as usize & 0x3f] as char);
+        encoded.push(BASE64[(bits >> 12) as usize & 0x3f] as char);
+        encoded.push(if chunk.len() > 1 {
+            BASE64[(bits >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            BASE64[bits as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+/// Decode `encoded` from base64, as known_hosts stores keys and salts;
+/// `None` for a character outside the alphabet. Padding ends the input.
+fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
+    let mut bits = 0u32;
+    let mut bits_left = 0;
+    for byte in encoded.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        bits = (bits << 6) | u32::from(b64_value(byte)?);
+        bits_left += 6;
+        if bits_left >= 8 {
+            bits_left -= 8;
+            decoded.push((bits >> bits_left) as u8);
+        }
+    }
+    Some(decoded)
+}
+
+/// The 6-bit value of a base64 character, or `None` outside the alphabet.
+fn b64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1446,5 +1955,196 @@ mod tests {
 
         let auth = remote_callbacks(config);
         assert!(auth.capture.resolved().is_none());
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn known_hosts_lines_parse() {
+        let entry = parse_known_hosts_line("example.com ssh-rsa aGVsbG8=").unwrap();
+        assert_eq!(entry.pattern, "example.com");
+        assert_eq!(entry.blob, b"hello");
+
+        for line in [
+            "",
+            "   ",
+            "# a comment",
+            "@revoked example.com ssh-rsa aGVsbG8=",
+            "@cert-authority *.example.com ssh-rsa aGVsbG8=",
+            "example.com",
+            "example.com ssh-rsa",
+            "example.com ssh-rsa not-base64!",
+        ] {
+            assert!(
+                parse_known_hosts_line(line).is_none(),
+                "{line:?} must be skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn known_hosts_lookup_verdicts() {
+        let entries = vec![HostkeyEntry {
+            pattern: "example.com".to_string(),
+            blob: b"the key".to_vec(),
+        }];
+        assert_eq!(
+            lookup_hostkey(&entries, "example.com", b"the key"),
+            HostkeyVerdict::Match
+        );
+        assert_eq!(
+            lookup_hostkey(&entries, "example.com", b"other"),
+            HostkeyVerdict::Mismatch
+        );
+        assert_eq!(
+            lookup_hostkey(&entries, "other.com", b"the key"),
+            HostkeyVerdict::Unknown
+        );
+        assert_eq!(
+            lookup_hostkey(&[], "example.com", b"the key"),
+            HostkeyVerdict::Unknown
+        );
+    }
+
+    #[test]
+    fn hashed_known_hosts_entries() {
+        // Vectors generated with a fixed salt, bytes 0x00..=0x13.
+        let salt = "AAECAwQFBgcICQoLDA0ODxAREhM=";
+        let entries = vec![
+            HostkeyEntry {
+                pattern: format!("|1|{salt}|nnUK16ANsXd3hL31YfAkGOluSjU="),
+                blob: b"the key".to_vec(),
+            },
+            HostkeyEntry {
+                pattern: format!("|1|{salt}|vzGmECfdWVVqfNcSfrJJxMT1JFk="),
+                blob: b"the key".to_vec(),
+            },
+        ];
+        assert_eq!(
+            lookup_hostkey(&entries, "example.com", b"the key"),
+            HostkeyVerdict::Match
+        );
+        // Matching is case-insensitive, as OpenSSH does it.
+        assert_eq!(
+            lookup_hostkey(&entries, "EXAMPLE.COM", b"the key"),
+            HostkeyVerdict::Match
+        );
+        assert_eq!(
+            lookup_hostkey(&entries, "example.com", b"other"),
+            HostkeyVerdict::Mismatch
+        );
+        assert_eq!(
+            lookup_hostkey(&entries, "other.com", b"the key"),
+            HostkeyVerdict::Match
+        );
+        assert_eq!(
+            lookup_hostkey(&entries, "other.org", b"the key"),
+            HostkeyVerdict::Unknown
+        );
+
+        // A salt that is not 20 bytes never matches, as OpenSSH's
+        // `extract_salt` requires.
+        let short_salt = base64_encode(&[0u8; 19]);
+        assert!(!host_matches(
+            &format!("|1|{short_salt}|nnUK16ANsXd3hL31YfAkGOluSjU="),
+            "example.com"
+        ));
+    }
+
+    #[test]
+    fn pattern_lists_and_negation() {
+        assert!(pattern_matches_list("*.example.com", "www.example.com"));
+        assert!(!pattern_matches_list("*.example.com", "example.org"));
+        assert!(pattern_matches_list("example.com", "example.com"));
+        assert!(pattern_matches_list("www?.example.com", "www1.example.com"));
+        assert!(!pattern_matches_list("www?.example.com", "www.example.com"));
+        // A negated pattern beats a positive one, as in OpenSSH.
+        assert!(!pattern_matches_list(
+            "!bad.example.com,*.example.com",
+            "bad.example.com"
+        ));
+        assert!(pattern_matches_list(
+            "!bad.example.com,*.example.com",
+            "good.example.com"
+        ));
+        // Case-insensitive, and port entries match hostname-blind.
+        assert!(pattern_matches_list("EXAMPLE.COM", "example.com"));
+        assert!(pattern_matches_list("[example.com]:2222", "example.com"));
+    }
+
+    #[test]
+    fn strip_port_variants() {
+        assert_eq!(strip_port("host"), "host");
+        assert_eq!(strip_port("host:2222"), "host");
+        assert_eq!(strip_port("[host]:2222"), "host");
+        assert_eq!(strip_port("[::1]"), "::1");
+        assert_eq!(strip_port("[::1]:22"), "::1");
+        assert_eq!(strip_port("["), "[");
+    }
+
+    #[test]
+    fn glob_star_and_question() {
+        assert!(glob_match("*", ""));
+        assert!(glob_match("ex*le", "example"));
+        assert!(glob_match("*e", "example"));
+        assert!(!glob_match("*x", "example"));
+        assert!(glob_match("ex?mple", "example"));
+        assert!(!glob_match("ex??mple", "example"));
+        assert!(!glob_match("example", "example.org"));
+    }
+
+    #[test]
+    fn hash_and_base64_vectors() {
+        assert_eq!(
+            to_hex(&sha1(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            to_hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            to_hex(&sha1(&[b'a'; 100])),
+            "7f9000257a4918d7072655ea468540cdcbd42e0c"
+        );
+        assert_eq!(
+            to_hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(&sha256(&[b'a'; 200])),
+            "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5"
+        );
+        // RFC 2202 cases 1 and 6 — the second has a key over the block size.
+        assert_eq!(
+            to_hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        );
+        assert_eq!(
+            to_hex(&hmac_sha1(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "90d0dace1c1bdc957339307803160335bde6df2b"
+        );
+
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+        assert_eq!(base64_encode(&[0u8; 20]), "AAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
+        assert_eq!(
+            base64_decode("AAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap().len(),
+            20
+        );
+        assert!(base64_decode("not base64!").is_none());
+        for len in 0..=40 {
+            let data: Vec<u8> = (0..len).collect();
+            assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        }
     }
 }
