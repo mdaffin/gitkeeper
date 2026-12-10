@@ -2,27 +2,21 @@
 //!
 //! When a remote asks for credentials, gitkeeper resolves them in this order:
 //!
-//! 1. A configured username/password pair — a **gitkeeper extension**. Real
-//!    git does not read passwords from the configuration: its credential
-//!    callback only knows `credential.helper`, `credential.username`,
-//!    `credential.usehttppath` and a few related keys, and otherwise asks a
-//!    helper or the terminal. Gitkeeper additionally accepts a
-//!    `credential.<url>.username` and `credential.<url>.password` pair, or
-//!    the same pair at `credential.<protocol>://<host>`, with both parts
-//!    present at the same level and the exact-URL level beating the host
-//!    level. As a convenience extension it wins over the helper chain below.
-//! 2. `credential.helper`: the configured helpers — at the URL level, the
+//! 1. `credential.helper`: the configured helpers — at the URL level, the
 //!    `protocol://host` level, and the global key, in that order, up to an
 //!    empty value that clears the list from that point on — are run in
 //!    turn, each fed the credential accumulated so far on stdin; a helper
 //!    overwrites each field it emits, and resolution succeeds once both a
-//!    username and a password are known.
-//! 3. `ssh://` and scp-like (`user@host:path`) URLs: the ssh-agent, with the
-//!    username taken from the URL or the configuration.
-//! 4. An interactive prompt for the username and password — unless
+//!    username and a password are known. Credential configuration and
+//!    helpers apply to `http` and `https` URLs only, as in git.
+//! 2. `ssh://` and scp-like (`user@host:path`) URLs: the ssh-agent, with
+//!    the username taken from the URL. Git never credential-prompts for
+//!    ssh, so a URL without a username fails instead of prompting.
+//! 3. An interactive prompt for the username and password — unless
 //!    `GIT_TERMINAL_PROMPT` is set to a falsy value (`0`, `false`, `no`,
 //!    `off`, or empty), in which case resolution fails with an
-//!    authentication error instead of prompting.
+//!    authentication error instead of prompting; a value that parses as
+//!    neither a boolean nor an integer is an error, as in git.
 //!
 //! The username a helper or prompt uses is, in order: the username embedded
 //! in the URL, `credential.<url>.username`,
@@ -210,7 +204,7 @@ fn resolve_and_capture(
     username_from_url: Option<&str>,
 ) -> Result<Cred, Error> {
     gate.record(url, username_from_url)?;
-    let resolved = resolve(config, url, username_from_url, !prompt_disabled())?;
+    let resolved = resolve(config, url, username_from_url, !prompt_disabled()?)?;
     if let Some((username, password)) = resolved.userpass
         && let Ok(mut slot) = captured.lock()
     {
@@ -234,12 +228,26 @@ fn resolve(
 ) -> Result<Resolved, Error> {
     let scope = scope_url(config, url);
 
-    // A configured pair: both parts at the same level.
-    if let Some((username, password)) = config_pair(config, &scope) {
+    if is_ssh(url) {
+        // Git never credential-prompts for ssh: the credential comes from
+        // the ssh-agent, addressed by the username in the URL.
+        let username = username_from_url.ok_or_else(|| no_ssh_username(&scope))?;
         return Ok(Resolved {
-            cred: Cred::userpass_plaintext(&username, &password)?,
-            userpass: Some((username, password)),
+            cred: Cred::ssh_key_from_agent(username)?,
+            userpass: None,
         });
+    }
+
+    if !is_http(url) {
+        // libgit2 only asks for credentials over http(s) and ssh, and git
+        // resolves credentials for no other protocol.
+        return Err(Error::new(
+            ErrorCode::Auth,
+            ErrorClass::Callback,
+            format!(
+                "no credential applies to '{url}': only http(s) and ssh URLs are authenticated"
+            ),
+        ));
     }
 
     // The username to seed the helper and prompt with, if no helper
@@ -254,20 +262,6 @@ fn resolve(
         return Ok(Resolved {
             cred: Cred::userpass_plaintext(&username, &password)?,
             userpass: Some((username, password)),
-        });
-    }
-
-    if is_ssh(url) {
-        return Ok(match username {
-            Some(username) => Resolved {
-                cred: Cred::ssh_key_from_agent(&username)?,
-                userpass: None,
-            },
-            None if may_prompt => Resolved {
-                cred: Cred::username(&prompt_username(None, &scope)?)?,
-                userpass: None,
-            },
-            None => return Err(no_credentials(&scope)),
         });
     }
 
@@ -368,6 +362,10 @@ fn use_http_path(config: &Config, url: &str) -> bool {
 
 /// The configuration levels to look for credentials at, most specific first:
 /// the exact URL, then `protocol://host` (scp-like URLs as `ssh://host`).
+///
+/// TODO: git matches credential config with urlmatch — wildcards, partial
+/// hosts, and every matching level applied in config order, last one wins —
+/// whereas these bases cover only the exact URL and `proto://host`.
 fn credential_bases(url: &str) -> Vec<String> {
     let mut bases = Vec::with_capacity(2);
     bases.push(url.to_string());
@@ -432,22 +430,13 @@ fn is_scp_like(url: &str) -> bool {
         .is_some_and(|(_, path)| !path.is_empty())
 }
 
-/// A configured username/password pair for `url`: the exact-URL level, then
-/// `protocol://host`. Both parts must be present at the same level; a level
-/// with only one of them is skipped.
-fn config_pair(config: &Config, url: &str) -> Option<(String, String)> {
-    for base in credential_bases(url) {
-        let username = config
-            .get_string(&format!("credential.{base}.username"))
-            .ok();
-        let password = config
-            .get_string(&format!("credential.{base}.password"))
-            .ok();
-        if let (Some(username), Some(password)) = (username, password) {
-            return Some((username, password));
-        }
-    }
-    None
+/// Whether `url` uses http: the `http` or `https` scheme — the only
+/// protocols git resolves credentials for, so the only ones that consult
+/// credential configuration and helpers.
+fn is_http(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(proto, _)| {
+        proto.eq_ignore_ascii_case("http") || proto.eq_ignore_ascii_case("https")
+    })
 }
 
 /// A configured username for `url`: the exact-URL level, then
@@ -652,22 +641,31 @@ fn parse_helper_output(output: &[u8]) -> (Option<String>, Option<String>) {
 }
 
 /// Whether the `GIT_TERMINAL_PROMPT` environment variable disables terminal
-/// prompting.
-///
-/// Mirrors git's `git_parse_maybe_bool`: prompting is disabled when the
-/// variable's trimmed value is empty, `0`, `false`, `no` or `off`
-/// (case-insensitive). `1`, `true`, `yes`, `on` keep prompting enabled. git
-/// treats an unrecognized non-empty value as a hard error (it aborts);
-/// gitkeeper is deliberately lenient and treats such garbage as *enabled*,
-/// so a misconfigured environment still falls back to prompting rather than
-/// dying.
-fn prompt_disabled() -> bool {
-    std::env::var("GIT_TERMINAL_PROMPT").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    })
+/// prompting, parsed as git's `git_env_bool` does: unset keeps prompting
+/// enabled; empty, `false`, `no` or `off` disables it; `true`, `yes` or `on`
+/// keeps it enabled; any other integer is truthy when nonzero; anything
+/// else is a hard error, as in git.
+fn prompt_disabled() -> Result<bool, Error> {
+    let Some(value) = std::env::var("GIT_TERMINAL_PROMPT").ok() else {
+        return Ok(false);
+    };
+    let disabled = match value.to_ascii_lowercase().as_str() {
+        "" | "false" | "no" | "off" => true,
+        "true" | "yes" | "on" => false,
+        // git falls back to an integer parse: C `strtol` semantics —
+        // leading whitespace allowed, trailing garbage rejected.
+        _ => match value.trim_start().parse::<i64>() {
+            Ok(number) => number == 0,
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorCode::User,
+                    ErrorClass::Callback,
+                    format!("bad boolean environment value '{value}' for 'GIT_TERMINAL_PROMPT'"),
+                ));
+            }
+        },
+    };
+    Ok(disabled)
 }
 
 /// Prompt for the username, pre-filled with `default` when there is one.
@@ -704,8 +702,21 @@ fn no_credentials(url: &str) -> Error {
         ErrorClass::Callback,
         format!(
             "no credentials found for '{url}' and terminal prompting is disabled \
-             (GIT_TERMINAL_PROMPT): set credential.username and credential.password, \
-             or a credential.helper"
+             (GIT_TERMINAL_PROMPT): set credential.username, or a credential.helper"
+        ),
+    )
+}
+
+/// The error returned for an ssh URL with no username in it: git never
+/// credential-prompts for ssh, and the ssh-agent key is addressed by
+/// username.
+fn no_ssh_username(url: &str) -> Error {
+    Error::new(
+        ErrorCode::Auth,
+        ErrorClass::Callback,
+        format!(
+            "no username for '{url}': ssh authentication uses an ssh-agent key \
+             addressed by username, and the username must come from the URL"
         ),
     )
 }
@@ -810,87 +821,6 @@ mod tests {
             cred.credtype(),
             CredentialType::SSH_KEY.bits(),
             "expected an ssh-agent key credential"
-        );
-    }
-
-    #[test]
-    fn configured_pair_beats_incomplete_host_level_and_helper() {
-        // Bind the tempdir: dropping it would delete the marker's parent.
-        let marker_dir = tempfile::tempdir().unwrap();
-        let marker = marker_dir.path().join("helper-ran");
-        let (config, _) = test_config(&[
-            (
-                "credential.https://example.com/repo.git.username",
-                "exactuser",
-            ),
-            (
-                "credential.https://example.com/repo.git.password",
-                "exactpassword",
-            ),
-            ("credential.https://example.com.username", "hostuser"),
-            // The exact-URL level is in scope only because the path is
-            // part of the credential scope (useHttpPath defaults to false).
-            ("credential.useHttpPath", "true"),
-            (
-                "credential.helper",
-                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
-            ),
-        ]);
-
-        let cred = resolve(&config, URL, None, false).unwrap().cred;
-        assert_userpass(&cred);
-        assert!(
-            !marker.exists(),
-            "the helper must not run when a pair is configured"
-        );
-    }
-
-    #[test]
-    fn configured_pair_at_host_level() {
-        let marker_dir = tempfile::tempdir().unwrap();
-        let marker = marker_dir.path().join("helper-ran");
-        let (config, _) = test_config(&[
-            ("credential.https://example.com.username", "hostuser"),
-            ("credential.https://example.com.password", "hostpassword"),
-            (
-                "credential.helper",
-                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
-            ),
-        ]);
-
-        // The host level matches regardless of the port.
-        let url = "https://example.com:8443/repo.git";
-        let cred = resolve(&config, url, None, false).unwrap().cred;
-        assert_userpass(&cred);
-        assert!(
-            !marker.exists(),
-            "the helper must not run when a pair is configured"
-        );
-    }
-
-    #[test]
-    fn configured_pair_skips_incomplete_exact_level() {
-        let marker_dir = tempfile::tempdir().unwrap();
-        let marker = marker_dir.path().join("helper-ran");
-        let (config, _) = test_config(&[
-            (
-                "credential.https://example.com/repo.git.username",
-                "exactuser",
-            ),
-            ("credential.https://example.com.username", "hostuser"),
-            ("credential.https://example.com.password", "hostpassword"),
-            ("credential.useHttpPath", "true"),
-            (
-                "credential.helper",
-                &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
-            ),
-        ]);
-
-        let cred = resolve(&config, URL, None, false).unwrap().cred;
-        assert_userpass(&cred);
-        assert!(
-            !marker.exists(),
-            "the helper must not run when a pair is configured"
         );
     }
 
@@ -1007,43 +937,17 @@ mod tests {
     }
 
     #[test]
-    fn ssh_username_from_host_config() {
-        let (config, _) = test_config(&[("credential.ssh://example.com.username", "git")]);
-
-        let cred = resolve(&config, "ssh://example.com/repo.git", None, false)
-            .unwrap()
-            .cred;
-        assert_ssh_key(&cred);
-    }
-
-    #[test]
-    fn ssh_ipv6_host_uses_host_config() {
-        let (config, _) = test_config(&[("credential.ssh://[::1].username", "git")]);
-
-        let cred = resolve(&config, "ssh://[::1]:2222/repo.git", None, false)
-            .unwrap()
-            .cred;
-        assert_ssh_key(&cred);
-    }
-
-    #[test]
-    fn ssh_username_from_global_config() {
-        let (config, _) = test_config(&[("credential.username", "git")]);
-
-        let cred = resolve(&config, "ssh://example.com/repo.git", None, false)
-            .unwrap()
-            .cred;
-        assert_ssh_key(&cred);
-    }
-
-    #[test]
-    fn ssh_without_username_and_prompting_disabled_errors() {
+    fn ssh_without_username_errors() {
         let (config, _) = test_config(&[]);
 
-        let err = resolve(&config, "ssh://example.com/repo.git", None, false)
-            .err()
-            .expect("no username to authenticate with");
-        assert_eq!(err.code(), ErrorCode::Auth);
+        // Git never credential-prompts for ssh, so the missing username is
+        // an error whether or not prompting would otherwise be allowed.
+        for may_prompt in [false, true] {
+            let err = resolve(&config, "ssh://example.com/repo.git", None, may_prompt)
+                .err()
+                .expect("no username to authenticate with");
+            assert_eq!(err.code(), ErrorCode::Auth);
+        }
     }
 
     #[test]
@@ -1380,45 +1284,48 @@ mod tests {
     }
 
     #[test]
-    fn git_url_keeps_its_path_even_with_use_http_path_false() {
-        let (config, _) = test_config(&[
-            ("credential.useHttpPath", "false"),
-            (
-                "credential.helper",
-                &helper_path_oracle(Some("group/repo.git")),
-            ),
-        ]);
+    fn git_urls_get_no_credential() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+        )]);
 
-        let url = "git://example.com/group/repo.git";
-        let cred = resolve(&config, url, None, false)
-            .expect("the helper saw the git:// path on stdin")
-            .cred;
-        assert_userpass(&cred);
+        let err = resolve(&config, "git://example.com/group/repo.git", None, false)
+            .err()
+            .expect("git:// URLs have no credential resolution");
+        assert_eq!(err.code(), ErrorCode::Auth);
+        assert!(!marker.exists(), "helpers do not run for git:// URLs");
     }
 
     #[test]
-    fn scp_like_urls_keep_their_path() {
-        let (config, _) = test_config(&[
-            ("credential.useHttpPath", "false"),
-            (
-                "credential.helper",
-                &helper_path_oracle(Some("gitkeeper/repo.git")),
-            ),
-        ]);
+    fn scp_like_urls_do_not_run_helpers() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("helper-ran");
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            &helper_that_touches(&marker, "helperuser", Some("helperpassword")),
+        )]);
 
-        let url = "git@example.com:gitkeeper/repo.git";
-        let cred = resolve(&config, url, Some("git"), false)
-            .expect("the helper saw the scp-like path on stdin")
-            .cred;
-        assert_userpass(&cred);
+        let cred = resolve(
+            &config,
+            "git@example.com:gitkeeper/repo.git",
+            Some("git"),
+            false,
+        )
+        .expect("the ssh-agent supplies the credential")
+        .cred;
+        assert_ssh_key(&cred);
+        assert!(!marker.exists(), "helpers do not run for ssh URLs");
     }
 
     #[test]
     fn capture_records_the_resolved_userpass() {
-        let (config, _) = test_config(&[
-            ("credential.https://example.com.username", "hostuser"),
-            ("credential.https://example.com.password", "hostpassword"),
-        ]);
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            "!f() { echo username=hostuser; echo password=hostpassword; }; f",
+        )]);
         let captured = Mutex::default();
         let mut gate = CredentialGate::new();
 
