@@ -788,9 +788,6 @@ mod tests {
 
     const URL: &str = "https://example.com/repo.git";
 
-    /// A hermetic configuration: a fresh [`Config`] holding a single temp
-    /// file with the given `key = value` settings, so the real user's
-    /// configuration is never read.
     fn test_config(settings: &[(&str, &str)]) -> (Config, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = Config::new().unwrap();
@@ -803,9 +800,6 @@ mod tests {
         (config, tmp)
     }
 
-    /// An inline `credential.helper` value that touches `marker` when it
-    /// runs, then prints the given username and, optionally, password — a
-    /// marker proving the helper was (or was not) reached.
     fn helper_that_touches(marker: &Path, username: &str, password: Option<&str>) -> String {
         let mut body = format!("touch {}", marker.display());
         body.push_str(&format!("; echo username={username}"));
@@ -816,9 +810,6 @@ mod tests {
         format!("!f() {{ {body}; }}; f")
     }
 
-    /// An inline `credential.helper` value that only prints a password when
-    /// the `username=` line on its stdin matches `expected_username` — an
-    /// oracle proving which username gitkeeper handed to the helper.
     fn helper_oracle(expected_username: &str) -> String {
         format!(
             "!f() {{ if grep -q '^username={expected_username}$'; then \
@@ -826,9 +817,6 @@ mod tests {
         )
     }
 
-    /// A hermetic configuration written to the file as-is, so that multiple
-    /// `credential.helper` entries (a multivar) can coexist — `set_str`
-    /// would collapse them into one.
     fn test_config_raw(contents: &str) -> (Config, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config");
@@ -838,9 +826,6 @@ mod tests {
         (config, tmp)
     }
 
-    /// An inline `credential.helper` that records its verb and the full
-    /// request on its stdin — an oracle for the helper protocol (`get` and
-    /// `store`).
     fn helper_recorder(out_dir: &Path) -> String {
         format!(
             "!f() {{ echo \"$1\" > {}; cat > {}; }}; f",
@@ -849,9 +834,6 @@ mod tests {
         )
     }
 
-    /// An oracle helper that succeeds only when its stdin matches
-    /// `expect_path`: `Some(path)` requires a `path=` line with exactly
-    /// that path; `None` requires that no `path=` line at all.
     fn helper_path_oracle(expect_path: Option<&str>) -> String {
         match expect_path {
             Some(path) => format!(
@@ -896,7 +878,6 @@ mod tests {
                 "credential.https://example.com/repo.git.password",
                 "exactpassword",
             ),
-            // An incomplete host level: a username without a password.
             ("credential.https://example.com.username", "hostuser"),
             // The exact-URL level is in scope only because the path is
             // part of the credential scope (useHttpPath defaults to false).
@@ -917,7 +898,6 @@ mod tests {
 
     #[test]
     fn configured_pair_at_host_level() {
-        // Bind the tempdir: dropping it would delete the marker's parent.
         let marker_dir = tempfile::tempdir().unwrap();
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[
@@ -929,7 +909,7 @@ mod tests {
             ),
         ]);
 
-        // A non-standard port keeps the exact-URL key distinct from the host.
+        // The host level matches regardless of the port.
         let url = "https://example.com:8443/repo.git";
         let cred = resolve(&config, url, None, false).unwrap().cred;
         assert_userpass(&cred);
@@ -941,19 +921,15 @@ mod tests {
 
     #[test]
     fn configured_pair_skips_incomplete_exact_level() {
-        // Bind the tempdir: dropping it would delete the marker's parent.
         let marker_dir = tempfile::tempdir().unwrap();
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[
-            // An incomplete exact level: a username without a password.
             (
                 "credential.https://example.com/repo.git.username",
                 "exactuser",
             ),
             ("credential.https://example.com.username", "hostuser"),
             ("credential.https://example.com.password", "hostpassword"),
-            // The exact-URL level is in scope only because the path is
-            // part of the credential scope (useHttpPath defaults to false).
             ("credential.useHttpPath", "true"),
             (
                 "credential.helper",
@@ -977,8 +953,6 @@ mod tests {
                 "exactuser",
             ),
             ("credential.https://example.com.username", "hostuser"),
-            // The exact-URL level is in scope only because the path is
-            // part of the credential scope (useHttpPath defaults to false).
             ("credential.useHttpPath", "true"),
             ("credential.helper", &helper_oracle("exactuser")),
         ]);
@@ -1004,7 +978,6 @@ mod tests {
 
     #[test]
     fn helper_pair_is_used() {
-        // Bind the tempdir: dropping it would delete the marker's parent.
         let marker_dir = tempfile::tempdir().unwrap();
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[(
@@ -1022,7 +995,6 @@ mod tests {
 
     #[test]
     fn helper_username_alone_falls_through() {
-        // Bind the tempdir: dropping it would delete the marker's parent.
         let marker_dir = tempfile::tempdir().unwrap();
         let marker = marker_dir.path().join("helper-ran");
         let (config, _) = test_config(&[(
@@ -1057,7 +1029,6 @@ mod tests {
 
     #[test]
     fn git_terminal_prompt_values_that_disable_prompting() {
-        // Falsy values (case-insensitive, surrounding whitespace ignored).
         assert!(prompt_disabled(""));
         assert!(prompt_disabled("0"));
         assert!(prompt_disabled("false"));
@@ -1065,13 +1036,11 @@ mod tests {
         assert!(prompt_disabled("no"));
         assert!(prompt_disabled("OFF"));
         assert!(prompt_disabled(" False "));
-        // Truthy values keep prompting enabled.
         assert!(!prompt_disabled("1"));
         assert!(!prompt_disabled("true"));
         assert!(!prompt_disabled("yes"));
         assert!(!prompt_disabled("on"));
-        // An unrecognized non-empty value is treated as enabled (lenient;
-        // git would abort with a parse error here).
+        // git would abort with a parse error here.
         assert!(!prompt_disabled("banana"));
     }
 
@@ -1115,9 +1084,6 @@ mod tests {
         assert_ssh_key(&cred);
     }
 
-    /// An IPv6 literal host (`[::1]`) is kept whole when deriving the
-    /// `protocol://host` configuration level, so `credential.ssh://[::1].*` is
-    /// found. (F5)
     #[test]
     fn ssh_ipv6_host_uses_host_config() {
         let (config, _) = test_config(&[("credential.ssh://[::1].username", "git")]);
@@ -1148,34 +1114,22 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Auth);
     }
 
-    /// libgit2's ssh transport re-invokes the credentials callback while
-    /// authentication keeps failing (`GIT_EAUTH`), so a deterministic
-    /// callback would spin forever. The first attempt for a
-    /// `(url, username)` pair is allowed through; a retry for the same pair —
-    /// exactly what the retry loop does — must return a definitive error
-    /// instead. (F1)
     #[test]
     fn gate_breaks_ssh_retry_loop() {
         let mut gate = CredentialGate::new();
 
-        // The first attempt is recorded and allowed through.
         gate.record("ssh://git@example.com/repo.git", Some("git"))
             .expect("the first attempt is recorded, not an error");
 
-        // A retry for the same (url, username) fails, breaking the loop.
         let err = gate
             .record("ssh://git@example.com/repo.git", Some("git"))
             .expect_err("a repeated attempt must fail with an authentication error");
         assert_eq!(err.code(), ErrorCode::Auth);
 
-        // A different username is a fresh attempt and is allowed through.
         gate.record("ssh://git@example.com/repo.git", Some("other"))
             .expect("a different username is a new attempt");
     }
 
-    /// An `https` URL with a port and a `user@` must not be misrouted to the
-    /// ssh-agent as if it were scp-like. With prompting disabled and no
-    /// credentials, it must fail rather than yield an ssh-key credential. (F3)
     #[test]
     fn https_url_with_user_and_port_is_not_scp_like() {
         let (config, _) = test_config(&[]);
@@ -1191,8 +1145,6 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Auth);
     }
 
-    /// A userless scp-like URL (`host:path`) routes to the ssh-agent, as
-    /// libgit2 and git accept it. (F3)
     #[test]
     fn userless_scp_like_routes_to_agent() {
         let (config, _) = test_config(&[]);
@@ -1203,8 +1155,6 @@ mod tests {
         assert_ssh_key(&cred);
     }
 
-    /// A userless scp-like URL with no username and prompting disabled fails
-    /// with an authentication error (it is not silently handed to the agent).
     #[test]
     fn userless_scp_like_without_username_errors() {
         let (config, _) = test_config(&[]);
@@ -1215,9 +1165,6 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Auth);
     }
 
-    /// The username embedded in the URL beats a configured
-    /// `credential.username` when seeding a helper: the helper must receive
-    /// the URL's username on stdin. (F6)
     #[test]
     fn url_username_beats_configured_username_for_helper() {
         let (config, _) = test_config(&[
@@ -1225,19 +1172,12 @@ mod tests {
             ("credential.helper", &helper_oracle("urluser")),
         ]);
 
-        // The oracle only emits a password if it saw `username=urluser` on
-        // stdin; if the configured username won instead it would emit nothing
-        // and resolution would fall through to an error.
         let cred = resolve(&config, URL, Some("urluser"), false)
             .expect("the helper received the URL-embedded username")
             .cred;
         assert_userpass(&cred);
     }
 
-    /// `approve` runs the helper with the `store` verb and the full
-    /// credential request — protocol, host, username, and password — on
-    /// stdin, blank-line terminated; the path is part of the scope only
-    /// when `credential.useHttpPath` is `true` (git drops it by default).
     #[test]
     fn approve_feeds_the_credential_to_the_helper() {
         let out = tempfile::tempdir().unwrap();
@@ -1267,7 +1207,6 @@ mod tests {
             "the request is blank-line terminated: {stdin}"
         );
 
-        // With `credential.useHttpPath = true` the path is in scope.
         let out = tempfile::tempdir().unwrap();
         let (config, _) = test_config(&[
             ("credential.useHttpPath", "true"),
@@ -1283,8 +1222,6 @@ mod tests {
         );
     }
 
-    /// `approve` does nothing (and does not fail) when no helper is
-    /// configured.
     #[test]
     fn approve_is_a_noop_without_helpers() {
         let (config, _) = test_config(&[]);
@@ -1292,8 +1229,6 @@ mod tests {
         approve(&config, URL, "alice", "s3cret");
     }
 
-    /// Every configured helper (a multivar) is run for `approve`, in
-    /// configuration order, and one that fails does not stop the rest.
     #[test]
     fn approve_runs_every_helper_and_ignores_failures() {
         let out = tempfile::tempdir().unwrap();
@@ -1319,13 +1254,8 @@ mod tests {
         );
     }
 
-    /// Helpers are tried in order (URL level, host level, global) and the
-    /// first to complete the credential wins; one that supplies nothing
-    /// contributes nothing.
     #[test]
     fn multiple_helpers_are_tried_in_order() {
-        // The second helper's value is quoted in the file (libgit2 truncates
-        // an unquoted value at `;`); `!true` has no special characters.
         let (config, _) = test_config_raw(
             "[credential]\n\thelper = !true\n\
              \thelper = \"!f() { echo username=second; echo password=secondpw; }; f\"\n",
@@ -1337,17 +1267,11 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// An empty `credential.helper` value clears the helper list from that
-    /// point on (as in git): a helper listed before it still runs, one
-    /// listed after it never runs.
     #[test]
     fn an_empty_helper_value_clears_the_list() {
         let out = tempfile::tempdir().unwrap();
         let first = out.path().join("first-ran");
         let after = out.path().join("after-ran");
-        // The one-liner values are quoted in the file: the configuration
-        // parser (libgit2's, as git's own) truncates an unquoted value at
-        // the first `;` or `#`.
         let raw = format!(
             "[credential]\n\
              \thelper = \"!f() {{ touch {first}; echo username=first; }}; f\"\n\
@@ -1358,8 +1282,6 @@ mod tests {
         );
         let (config, _) = test_config_raw(&raw);
 
-        // The first helper supplies only a username; the helper after the
-        // empty value must not run to complete the credential.
         let err = resolve(&config, URL, None, false)
             .err()
             .expect("a username without a password is not a credential");
@@ -1371,17 +1293,10 @@ mod tests {
         );
     }
 
-    /// Each helper receives the credential accumulated so far on stdin, as
-    /// in git's `credential_read`/`credential_write`: a field emitted by an
-    /// earlier helper is forwarded to the next one, and each field a helper
-    /// emits overwrites the accumulated one.
     #[test]
     fn later_helpers_receive_the_accumulated_credential() {
         let out = tempfile::tempdir().unwrap();
         let second_stdin = out.path().join("second-stdin");
-        // The one-liner values are quoted in the file: the configuration
-        // parser (libgit2's, as git's own) truncates an unquoted value at
-        // the first `;` or `#`.
         let raw = format!(
             "[credential]\n\
              \thelper = \"!f() {{ echo password=secret; }}; f\"\n\
@@ -1395,8 +1310,6 @@ mod tests {
             .cred;
         assert_userpass(&cred);
 
-        // The username comes from the second helper, the password from the
-        // first: each helper's output overwrites per field.
         let captured = Mutex::default();
         let mut gate = CredentialGate::new();
         resolve_and_capture(&config, &captured, &mut gate, URL, None)
@@ -1416,13 +1329,8 @@ mod tests {
         );
     }
 
-    /// `GIT_SSL_NO_VERIFY` decides by mere presence, as in git's plain
-    /// `getenv` truthiness: set to any value — even empty, `0`, `false`, or
-    /// garbage — skips verification, whatever the configuration says; only
-    /// a truly unset variable keeps it.
     #[test]
     fn ssl_no_verify_env_decides() {
-        // Set to any value skips verification.
         for value in ["1", "true", "", "0", "false", "banana"] {
             let (config, _) = test_config(&[]);
             assert!(
@@ -1431,30 +1339,21 @@ mod tests {
             );
         }
 
-        // Even against a configuration that would keep verification on.
         let (config, _) = test_config(&[("http.sslVerify", "true")]);
         assert!(ssl_no_verify(Some("0"), &config, URL));
 
-        // Unset: the configuration decides (default: verify).
         let (config, _) = test_config(&[]);
         assert!(!ssl_no_verify(None, &config, URL));
     }
 
-    /// With the variable unset, `http.sslVerify` decides: the default (key
-    /// absent) is to verify, and `false` at the exact-URL level, the
-    /// `protocol://host` level, or globally disables verification.
     #[test]
     fn ssl_no_verify_from_config() {
-        // Default: the key absent keeps verification on.
         let (config, _) = test_config(&[]);
         assert!(!ssl_no_verify(None, &config, URL));
 
-        // An explicit `true` keeps verification on.
         let (config, _) = test_config(&[("http.sslVerify", "true")]);
         assert!(!ssl_no_verify(None, &config, URL));
 
-        // A `false` at any level disables it, starting with the exact-URL
-        // level, which matches only that URL.
         let (config, _) = test_config(&[("http.https://example.com/repo.git.sslVerify", "false")]);
         assert!(ssl_no_verify(None, &config, "https://example.com/repo.git"));
         assert!(!ssl_no_verify(
@@ -1463,8 +1362,6 @@ mod tests {
             "https://example.com/other.git"
         ));
 
-        // The `protocol://host` level matches only that host (and ignores
-        // the port).
         let (config, _) = test_config(&[("http.https://example.com.sslVerify", "false")]);
         assert!(ssl_no_verify(None, &config, "https://example.com/repo.git"));
         assert!(ssl_no_verify(
@@ -1478,17 +1375,13 @@ mod tests {
             "https://other.example.com/repo.git"
         ));
 
-        // The global key.
         let (config, _) = test_config(&[("http.sslVerify", "false")]);
         assert!(ssl_no_verify(None, &config, URL));
 
-        // A value that is not a boolean is treated as absent (verify).
         let (config, _) = test_config_raw("[http]\n\tsslVerify = banana\n");
         assert!(!ssl_no_verify(None, &config, URL));
     }
 
-    /// `credential.useHttpPath` defaults to false (git's default): the path
-    /// leaves the scope, so the helper receives no `path=` line.
     #[test]
     fn use_http_path_defaults_to_false() {
         let (config, _) = test_config(&[("credential.helper", &helper_path_oracle(None))]);
@@ -1499,8 +1392,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// With `credential.useHttpPath = true` the path is part of the scope:
-    /// the helper receives the `path=` line.
     #[test]
     fn use_http_path_true_keeps_the_path() {
         let (config, _) = test_config(&[
@@ -1514,9 +1405,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// With `credential.useHttpPath = false` the path leaves the scope: the
-    /// helper receives no `path=` line, and is now found at the
-    /// scheme-and-authority level.
     #[test]
     fn use_http_path_false_strips_the_path() {
         let (config, _) = test_config(&[
@@ -1533,10 +1421,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// The flag is looked up at the exact-URL level too, where it beats the
-    /// global key: with `credential.useHttpPath = false` globally, a
-    /// `credential.<url>.useHttpPath = true` keeps the path for that URL
-    /// only.
     #[test]
     fn use_http_path_true_at_the_url_level() {
         let (config, _) = test_config(&[
@@ -1551,15 +1435,11 @@ mod tests {
             ),
         ]);
 
-        // The URL-level `true` keeps the path in scope for repo.git, so
-        // the host-level helper, which expects no `path=` line, fails it.
         let err = resolve(&config, URL, None, false)
             .err()
             .expect("the no-path helper fails when the path is in scope");
         assert_eq!(err.code(), ErrorCode::Auth);
 
-        // A different path on the same host falls back to the global
-        // `false` (path stripped), so the no-path helper resolves it.
         let url = "https://example.com/other.git";
         let cred = resolve(&config, url, None, false)
             .expect("the path is out of scope for the other URL")
@@ -1567,9 +1447,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// The path strip is gated to `http`/`https` (as in git's
-    /// `proto_is_http`): a `git://` URL keeps its path in the scope even
-    /// with `credential.useHttpPath = false`.
     #[test]
     fn git_url_keeps_its_path_even_with_use_http_path_false() {
         let (config, _) = test_config(&[
@@ -1587,9 +1464,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// Scp-like URLs keep their path in the scope even with
-    /// `credential.useHttpPath = false` — as in git, whose strip is gated
-    /// to `http`/`https`: the helper still receives the `path=` line.
     #[test]
     fn scp_like_urls_keep_their_path() {
         let (config, _) = test_config(&[
@@ -1607,8 +1481,6 @@ mod tests {
         assert_userpass(&cred);
     }
 
-    /// The credentials callback records the resolved username/password pair
-    /// (and its transport URL) for `approve`.
     #[test]
     fn capture_records_the_resolved_userpass() {
         let (config, _) = test_config(&[
@@ -1631,8 +1503,6 @@ mod tests {
         assert_eq!(captured.password, "hostpassword");
     }
 
-    /// An ssh-agent credential carries no username/password to approve, so
-    /// the capture stays empty.
     #[test]
     fn capture_stays_empty_for_ssh_credentials() {
         let (config, _) = test_config(&[]);
@@ -1654,7 +1524,6 @@ mod tests {
         );
     }
 
-    /// A freshly built `Auth` has not captured a credential yet.
     #[test]
     fn auth_starts_with_no_captured_credential() {
         let (config, _) = test_config(&[]);

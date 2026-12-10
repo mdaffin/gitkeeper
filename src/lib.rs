@@ -1275,7 +1275,6 @@ mod create_branch_tests {
     fn bases_on_local_from_when_from_is_given() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        // A local commit on main that has NOT been pushed to origin.
         repo.write_file("local-only.txt", "unpushed");
         repo.commit_all("unpushed local commit");
 
@@ -1384,8 +1383,6 @@ mod create_branch_tests {
         repo.git_run(&["config", "branch.feature.gk-parent", "topic"]);
         repo.git_run(&["config", "branch.feature.gk-base-commit", &stale_oid]);
 
-        // The branch `feature` does not exist, so this takes the fresh-create
-        // path with the stale keys left behind.
         repo.keeper().create("feature", None, false).unwrap();
 
         assert_eq!(
@@ -1469,7 +1466,6 @@ mod create_branch_tests {
         let wt = repo.keeper().create("feature", None, false).unwrap();
         let wt_path = wt.path().to_path_buf();
 
-        // Move the worktree's branch past origin/main, then dirty it.
         repo.git_run(&[
             "-C",
             wt_path.to_str().unwrap(),
@@ -1595,7 +1591,6 @@ mod create_branch_tests {
         repo.git_run(&["push", "-q", "upstream", "topic"]);
         repo.git_run(&["fetch", "-q", "upstream"]);
 
-        // Move the local branch past the remote copy of the same name.
         repo.write_file("local-only.txt", "unpushed");
         repo.commit_all("unpushed local commit");
         repo.git_run(&["branch", "-f", "topic", "HEAD"]);
@@ -1650,7 +1645,6 @@ mod create_branch_tests {
             .unwrap();
         let wt_path = wt.path().to_path_buf();
 
-        // Advance the local `topic` past where `feature` was based.
         repo.write_file("topic-advance.txt", "newer");
         repo.commit_all("topic moves ahead");
         repo.git_run(&["branch", "-f", "topic", "HEAD"]);
@@ -1735,7 +1729,6 @@ mod reset_to_tests {
         let worktree = created_feature_wt(&mut repo);
         let wt = worktree.path().to_str().unwrap();
 
-        // Advance the branch past origin/main, then leave a dirty tracked file.
         repo.git_run(&[
             "-C",
             wt,
@@ -1833,7 +1826,6 @@ mod reset_to_tests {
 mod cherry_pick_tests {
     use crate::testutil::TestRepo;
 
-    /// Create a feature worktree based on origin/main (as of now) and return it.
     fn created(repo: &mut TestRepo) -> crate::Worktree {
         repo.add_origin("main");
         repo.keeper().create("feature", None, false).unwrap()
@@ -1957,8 +1949,6 @@ mod cherry_pick_tests {
     #[test]
     fn cherry_pick_skips_commits_that_are_already_applied() {
         let mut repo = TestRepo::new("main");
-        // Both commits are on main and pushed before the worktree is created,
-        // so the worktree's branch already contains them.
         repo.write_file("a.txt", "1");
         repo.commit_all("first");
         repo.write_file("b.txt", "2");
@@ -1989,7 +1979,6 @@ mod cherry_pick_tests {
         let worktree = created(&mut repo);
         let wt = worktree.path().to_str().unwrap();
 
-        // A third commit lands on main after the worktree was created.
         repo.write_file("c.txt", "3");
         repo.commit_all("third");
 
@@ -2013,8 +2002,6 @@ mod cherry_pick_tests {
         let worktree = created(&mut repo);
         let wt = worktree.path().to_str().unwrap();
 
-        // The worktree's branch owns x.txt; commit B on main also adds it,
-        // so picking B conflicts. Commit A does not touch x.txt.
         std::fs::write(worktree.path().join("x.txt"), "feature").unwrap();
         repo.git_run(&["-C", wt, "add", "x.txt"]);
         repo.git_run(&["-C", wt, "commit", "-q", "-m", "local x"]);
@@ -2073,7 +2060,6 @@ mod cherry_pick_tests {
         let worktree = created(&mut repo);
         let wt = worktree.path().to_str().unwrap();
 
-        // Uncommitted local work the pick does not touch.
         std::fs::write(worktree.path().join("local.txt"), "wip").unwrap();
 
         repo.write_file("a.txt", "1");
@@ -2545,7 +2531,6 @@ mod default_remote_tests {
         let mut repo = TestRepo::new("main");
         repo.add_remote("one", "main");
         repo.add_remote("two", "main");
-        // Remove both default-branch refs, leaving two remotes and no signal.
         repo.git_run(&["remote", "set-head", "--delete", "one"]);
         repo.git_run(&["remote", "set-head", "--delete", "two"]);
 
@@ -2605,7 +2590,6 @@ mod default_remote_tests {
     fn unborn_head_falls_back_to_repository_signals() {
         let mut repo = TestRepo::new("main");
         repo.add_remote("origin", "main");
-        // Delete the branch while HEAD still points at it, leaving an unborn HEAD.
         repo.git_run(&["update-ref", "-d", "refs/heads/main"]);
 
         assert_eq!(
@@ -2630,11 +2614,9 @@ mod parent_metadata_tests {
         gk.set_parent("feature", Some("main")).unwrap();
         assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
 
-        // Overwriting replaces the previous value.
         gk.set_parent("feature", Some("other")).unwrap();
         assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("other"));
 
-        // Unsetting reads back as `None`.
         gk.set_parent("feature", None).unwrap();
         assert_eq!(gk.parent("feature").unwrap(), None);
     }
@@ -2644,7 +2626,6 @@ mod parent_metadata_tests {
         let repo = TestRepo::new("main");
         let gk = repo.keeper();
 
-        // The branch never had a parent; unsetting must not error.
         gk.set_parent("feature", None).unwrap();
         assert_eq!(gk.parent("feature").unwrap(), None);
     }
@@ -2662,14 +2643,12 @@ mod parent_metadata_tests {
         gk.set_base_commit("feature", oid).unwrap();
         assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
 
-        // Overwriting replaces the previous value.
         repo.write_file("b.txt", "2");
         repo.commit_all("third");
         let other = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
         gk.set_base_commit("feature", other).unwrap();
         assert_eq!(gk.base_commit("feature").unwrap(), Some(other));
 
-        // Clearing removes both keys.
         gk.set_parent("feature", Some("main")).unwrap();
         gk.clear_parent_metadata("feature").unwrap();
         assert_eq!(gk.parent("feature").unwrap(), None);
@@ -2681,7 +2660,6 @@ mod parent_metadata_tests {
         let repo = TestRepo::new("main");
         let gk = repo.keeper();
 
-        // A branch with neither key: clearing is a no-op, not an error.
         gk.clear_parent_metadata("feature").unwrap();
         assert_eq!(gk.parent("feature").unwrap(), None);
         assert_eq!(gk.base_commit("feature").unwrap(), None);
@@ -2700,8 +2678,6 @@ mod parent_metadata_tests {
             gk.set_base_commit("feature", oid).unwrap();
         }
 
-        // A freshly discovered keeper reads both keys back, proving the
-        // writes reached disk.
         let gk = repo.keeper();
         assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
         assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
@@ -2715,8 +2691,6 @@ mod parent_metadata_tests {
         let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
 
         let gk = repo.keeper();
-        // A branch name containing `/` goes into the key unchanged; only
-        // worktree names get `/` replaced by `-`.
         gk.set_parent("feature/foo", Some("main")).unwrap();
         assert_eq!(gk.parent("feature/foo").unwrap().as_deref(), Some("main"));
         gk.set_base_commit("feature/foo", oid).unwrap();
@@ -2726,28 +2700,21 @@ mod parent_metadata_tests {
     #[test]
     fn invalid_base_commit_is_an_error() {
         let repo = TestRepo::new("main");
-        // Shelling out to `git` for setup is allowed in tests.
         repo.git_run(&["config", "branch.feature.gk-base-commit", "not-an-oid"]);
 
         let gk = repo.keeper();
-        // A corrupt bookmark is an error, not `None`.
         let err = gk.base_commit("feature").unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
     }
 
-    /// Env var that marks a re-exec'd child process. When it is set, a test
-    /// runs its body directly instead of re-exec'ing.
     const IN_CHILD_MARKER: &str = "GITKEEPER_TEST_IN_CHILD";
 
-    /// Run `body` in a child process whose `HOME` and `XDG_CONFIG_HOME` point
-    /// at fresh temp dirs, so that anything written to a global config lands
-    /// somewhere observable instead of the developer's real `~/.gitconfig`.
-    ///
-    /// The environment is deliberately not mutated in-process: `set_var` is
-    /// `unsafe` in edition 2024, it races with the other tests running in
-    /// parallel threads, and libgit2 caches sysdir state. Instead, when the
-    /// marker is unset this re-execs the test binary with `--exact <test_name>`
-    /// and the marker set; the child sees the marker and runs `body` directly.
+    // Runs `body` in a re-exec'd child with `HOME` and `XDG_CONFIG_HOME`
+    // pointed at fresh temp dirs, so global-config writes land somewhere
+    // observable instead of the real `~/.gitconfig`. The environment is
+    // deliberately not mutated in-process: `set_var` is `unsafe` in edition
+    // 2024, it races with the other tests running in parallel threads, and
+    // libgit2 caches sysdir state.
     fn run_with_clean_global_config(test_name: &str, body: impl FnOnce()) {
         if std::env::var_os(IN_CHILD_MARKER).is_some() {
             body();
@@ -2790,7 +2757,6 @@ mod parent_metadata_tests {
             gk.set_parent("feature", Some("main")).unwrap();
             gk.set_base_commit("feature", oid).unwrap();
 
-            // Both keys landed in the repository's local config.
             let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
             assert!(
                 local.contains("gk-parent = main"),
@@ -2801,9 +2767,6 @@ mod parent_metadata_tests {
                 "local config is missing `gk-base-commit`:\n{local}"
             );
 
-            // Nothing leaked into a global config: with `HOME` and
-            // `XDG_CONFIG_HOME` pointed at fresh temp dirs, neither global
-            // config file should have been created at all.
             let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
             let xdg = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap());
             assert!(
@@ -2815,7 +2778,6 @@ mod parent_metadata_tests {
                 "`$XDG_CONFIG_HOME/git/config` was created"
             );
 
-            // Unsetting removes the parent key from the local file.
             gk.set_parent("feature", None).unwrap();
             let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
             assert!(
@@ -2831,7 +2793,6 @@ mod parent_metadata_tests {
         run_with_clean_global_config(
             "parent_metadata_tests::local_write_shadows_global_value",
             || {
-                // Pre-write a value for the same key into the global config.
                 let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
                 std::fs::write(
                     home.join(".gitconfig"),
@@ -2844,8 +2805,6 @@ mod parent_metadata_tests {
 
                 gk.set_parent("feature", Some("local-parent")).unwrap();
 
-                // Reads consult every level, highest priority first, so the
-                // value just written to the local config wins over the global one.
                 assert_eq!(
                     gk.parent("feature").unwrap().as_deref(),
                     Some("local-parent"),
@@ -2935,7 +2894,6 @@ mod parent_ref_tests {
         repo.git_run(&["push", "-q", "upstream", "topic"]);
         repo.git_run(&["fetch", "-q", "upstream"]);
 
-        // Move the local branch past the remote copy of the same name.
         repo.write_file("local-only.txt", "unpushed");
         repo.commit_all("unpushed local commit");
         repo.git_run(&["branch", "-f", "topic", "HEAD"]);
@@ -3236,7 +3194,6 @@ mod remove_reparent_tests {
 mod push_tests {
     use crate::testutil::TestRepo;
 
-    /// The sha of a branch as seen on `remote`, read with `ls-remote`.
     fn remote_sha(repo: &TestRepo, remote: &str, name: &str) -> String {
         repo.git_stdout(&["ls-remote", remote, &format!("refs/heads/{name}")])
             .split_whitespace()
@@ -3277,7 +3234,6 @@ mod push_tests {
         let wt = repo.keeper().create("feature", None, false).unwrap();
         let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
 
-        // Put origin/feature ahead of local feature so a plain push is non-fast-forward.
         repo.write_file("origin-extra.txt", "ahead");
         repo.commit_all("origin-only commit");
         let ahead = repo.git_stdout(&["rev-parse", "main"]);
@@ -3405,7 +3361,6 @@ mod sync_status_tests {
     use crate::testutil::TestRepo;
     use crate::{BranchState, GitKeeper, Worktree};
 
-    /// Create a feature worktree based on origin/main (as of now) and return it.
     fn created(repo: &mut TestRepo) -> Worktree {
         repo.add_origin("main");
         repo.keeper().create("feature", None, false).unwrap()
@@ -3474,7 +3429,6 @@ mod sync_status_tests {
         let wt = created(&mut repo);
         wt.push("origin", false).unwrap();
 
-        // A commit landing on origin/feature without moving the local branch.
         repo.git_run(&["switch", "-q", "-c", "advance", "origin/feature"]);
         repo.write_file("remote.txt", "remote content");
         repo.commit_all("remote commit");
@@ -3545,7 +3499,6 @@ mod sync_status_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        // An unpushed local commit on main.
         repo.write_file("local.txt", "local content");
         repo.commit_all("local commit");
 
@@ -3640,11 +3593,6 @@ mod sync_status_tests {
 mod pull_tests {
     use crate::testutil::TestRepo;
 
-    /// Advance `origin/main` by one commit on top of `base` (a rev on the
-    /// current branch), without moving the local main branch and without
-    /// touching uncommitted work in the working tree: commit the new file on
-    /// a throwaway side branch and push it to the remote main ref, like a
-    /// commit landing on the remote elsewhere.
     fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
         repo.git_run(&["switch", "-q", "-c", "advance", base]);
         repo.write_file(file, "remote content");
@@ -3740,7 +3688,6 @@ mod pull_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        // Uncommitted work: a modified tracked file and an untracked file.
         std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
         std::fs::write(repo.path().join("untracked.txt"), "leave me").unwrap();
 
@@ -3784,8 +3731,6 @@ mod pull_tests {
         repo.commit_all("local commit");
         let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
 
-        // The remote commit adds the same file, so replaying the local commit
-        // on top of it conflicts.
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
         let mut keeper = repo.keeper();
@@ -3824,7 +3769,6 @@ mod pull_tests {
         repo.commit_all("local commit");
         let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
 
-        // Uncommitted work the rebase does not touch.
         std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
 
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
@@ -3919,7 +3863,6 @@ mod pull_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        // An unpushed local commit: origin/main is behind local main.
         repo.write_file("local.txt", "local content");
         repo.commit_all("local commit");
         let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);

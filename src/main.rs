@@ -731,8 +731,6 @@ mod tests {
         );
     }
 
-    /// `items` is newest-first (as `commits_in_range` returns it); the result
-    /// must be oldest-first so the picks replay in the order they were made.
     #[test]
     fn selected_is_replayed_in_chronological_order() {
         let items = vec!["newest", "middle", "oldest"];
@@ -740,7 +738,6 @@ mod tests {
         // depend on how they arrive.
         assert_eq!(reorder_selected(&items, &[0, 2]), vec!["oldest", "newest"]);
         assert_eq!(reorder_selected(&items, &[2, 0]), vec!["oldest", "newest"]);
-        // A contiguous selection preserves relative chronological order.
         assert_eq!(
             reorder_selected(&items, &[0, 1, 2]),
             vec!["oldest", "middle", "newest"]
@@ -749,9 +746,6 @@ mod tests {
         assert_eq!(reorder_selected(&items, &[]), Vec::<&str>::new());
     }
 
-    /// Given order is `[A, B]` with B's recorded parent `A`: B is stacked on A,
-    /// so B must be removed first — reparenting its children while A still
-    /// exists — and A is removed afterwards.
     #[test]
     fn chain_removal_orders_children_before_parents() {
         let parents = |name: &str| match name {
@@ -776,8 +770,6 @@ mod tests {
         );
     }
 
-    /// Names with no parent, or whose recorded parent is outside the requested
-    /// set, are orderable immediately and keep the given order.
     #[test]
     fn independent_branches_keep_the_given_order() {
         let parents = |name: &str| match name {
@@ -790,8 +782,6 @@ mod tests {
             names,
             "parents outside the set block nothing, so the given order holds"
         );
-        // Interleaving a chain among independent names: the blocked parent is
-        // emitted after its child, and the independent names keep their order.
         let interleaved = vec![
             "x".to_string(),
             "A".to_string(),
@@ -814,9 +804,6 @@ mod tests {
         );
     }
 
-    /// A cycle cannot be fully ordered — pathological metadata, not
-    /// constructible through the CLI alone — so the members keep the given
-    /// order rather than panicking.
     #[test]
     fn cycles_keep_the_given_order_without_panicking() {
         let cycle_parents = |name: &str| match name {
