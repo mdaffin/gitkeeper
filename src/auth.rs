@@ -93,24 +93,8 @@ use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, R
 ///
 /// Install `auth.callbacks` on `FetchOptions` or `PushOptions` with
 /// `remote_callbacks`; the callbacks own `config`, so they outlive the
-/// options they are installed on:
-///
-/// ```no_run
-/// # use gitkeeper::auth::{approve, remote_callbacks};
-/// # fn main() -> Result<(), git2::Error> {
-/// # let repo = git2::Repository::init(".")?;
-/// # let mut remote = repo.find_remote("origin")?;
-/// let auth = remote_callbacks(repo.config()?);
-/// let mut fetch = git2::FetchOptions::new();
-/// fetch.remote_callbacks(auth.callbacks);
-/// remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
-/// if let Some(credential) = auth.capture.resolved() {
-///     approve(&repo.config()?, &credential.url, &credential.username, &credential.password);
-/// }
-/// # Ok(())
-/// # }
-/// ```
-pub fn remote_callbacks(config: Config) -> Auth {
+/// options they are installed on.
+pub(crate) fn remote_callbacks(config: Config) -> Auth {
     // `Rc` (not `Arc`): the callbacks only require a `'static` capture, never
     // `Send`, and `git2::Config` is neither `Send` nor `Sync`, so an `Arc`
     // would just trip `clippy::arc_with_non_send_sync`.
@@ -159,7 +143,7 @@ pub fn remote_callbacks(config: Config) -> Auth {
 /// it the username and password. A helper that fails, or that is missing,
 /// is ignored (as in git); with no helper configured this does nothing.
 /// Gitkeeper never runs `erase` — a failed transfer is left to the user.
-pub fn approve(config: &Config, url: &str, username: &str, password: &str) {
+pub(crate) fn approve(config: &Config, url: &str, username: &str, password: &str) {
     let scope = scope_url(config, url);
     let parts = url_parts(&scope);
     for cmd in helper_commands(config, &scope) {
@@ -176,32 +160,32 @@ pub fn approve(config: &Config, url: &str, username: &str, password: &str) {
 /// `remote_callbacks`; once the transfer succeeds, read
 /// [`Capture::resolved`] and pass the credential to [`approve`] so the
 /// configured helpers remember it.
-pub struct Auth {
+pub(crate) struct Auth {
     /// The callbacks; move them onto the fetch or push options.
-    pub callbacks: RemoteCallbacks<'static>,
+    pub(crate) callbacks: RemoteCallbacks<'static>,
     /// The credential the transfer used; clone it before moving `callbacks`
     /// if the handle must outlive the move.
-    pub capture: Capture,
+    pub(crate) capture: Capture,
 }
 
 /// The credential a transfer used: the transport `url` the credentials
 /// callback was asked for, and the username/password pair it was resolved
 /// with.
 #[derive(Clone, Debug)]
-pub struct Captured {
+pub(crate) struct Captured {
     /// The transport URL the credentials callback was asked for.
-    pub url: String,
+    pub(crate) url: String,
     /// The username the transfer used.
-    pub username: String,
+    pub(crate) username: String,
     /// The password the transfer used.
-    pub password: String,
+    pub(crate) password: String,
 }
 
 /// A shared handle to the credential a transfer used. It is `Clone`, so it
 /// can be kept when `Auth::callbacks` is moved onto the fetch or push
 /// options, and read afterwards.
 #[derive(Clone, Debug)]
-pub struct Capture {
+pub(crate) struct Capture {
     slot: Arc<Mutex<Option<Captured>>>,
 }
 
@@ -210,7 +194,7 @@ impl Capture {
     /// callback resolved — or `None` when no username/password credential
     /// was resolved (an ssh-agent transfer, or a transfer that never asked
     /// for one).
-    pub fn resolved(&self) -> Option<Captured> {
+    pub(crate) fn resolved(&self) -> Option<Captured> {
         self.slot.lock().ok()?.clone()
     }
 }

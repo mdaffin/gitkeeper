@@ -2,7 +2,7 @@
 //! discover a repository, create and enumerate its worktrees, and track each
 //! branch's parent and remote sync state.
 
-pub mod auth;
+pub(crate) mod auth;
 pub mod color;
 
 #[cfg(test)]
