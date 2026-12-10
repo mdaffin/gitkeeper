@@ -87,6 +87,158 @@ use std::sync::{Arc, Mutex};
 
 use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks};
 
+/// Credentials and certificate-check callbacks that authenticate the way git
+/// does, using `config` for the configured credentials, helpers, and TLS
+/// settings.
+///
+/// Install `auth.callbacks` on `FetchOptions` or `PushOptions` with
+/// `remote_callbacks`; the callbacks own `config`, so they outlive the
+/// options they are installed on:
+///
+/// ```no_run
+/// # use gitkeeper::auth::{approve, remote_callbacks};
+/// # fn main() -> Result<(), git2::Error> {
+/// # let repo = git2::Repository::init(".")?;
+/// # let mut remote = repo.find_remote("origin")?;
+/// let auth = remote_callbacks(repo.config()?);
+/// let mut fetch = git2::FetchOptions::new();
+/// fetch.remote_callbacks(auth.callbacks);
+/// remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
+/// if let Some(credential) = auth.capture.resolved() {
+///     approve(&repo.config()?, &credential.url, &credential.username, &credential.password);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn remote_callbacks(config: Config) -> Auth {
+    // `Rc` (not `Arc`): the callbacks only require a `'static` capture, never
+    // `Send`, and `git2::Config` is neither `Send` nor `Sync`, so an `Arc`
+    // would just trip `clippy::arc_with_non_send_sync`.
+    let config = Rc::new(config);
+    let slot: Arc<Mutex<Option<Captured>>> = Arc::default();
+    let mut callbacks = RemoteCallbacks::new();
+
+    let config_creds = Rc::clone(&config);
+    let slot_creds = Arc::clone(&slot);
+    let mut gate = CredentialGate::new();
+    callbacks.credentials(move |url, username_from_url, _allowed_types| {
+        resolve_and_capture(
+            &config_creds,
+            &slot_creds,
+            &mut gate,
+            url,
+            username_from_url,
+        )
+    });
+
+    let config_cert = Rc::clone(&config);
+    callbacks.certificate_check(move |cert, hostname| {
+        if cert.as_x509().is_none() {
+            // An SSH host key: libgit2 performs no host-key verification of
+            // its own, so this passes it through unchecked.
+            return Ok(CertificateCheckStatus::CertificatePassthrough);
+        }
+        // The transport passes the hostname, not the URL; an X.509
+        // certificate over gitkeeper's transports is an https one.
+        if ssl_no_verify_enabled(&config_cert, &format!("https://{hostname}")) {
+            Ok(CertificateCheckStatus::CertificateOk)
+        } else {
+            Ok(CertificateCheckStatus::CertificatePassthrough)
+        }
+    });
+
+    Auth {
+        callbacks,
+        capture: Capture { slot },
+    }
+}
+
+/// Remember a credential the way git does after a successful transfer: run
+/// every configured helper for `url` with the `store` verb — git's
+/// client-side `approve` maps to the helper's `store` operation — feeding
+/// it the username and password. A helper that fails, or that is missing,
+/// is ignored (as in git); with no helper configured this does nothing.
+/// Gitkeeper never runs `erase` — a failed transfer is left to the user.
+pub fn approve(config: &Config, url: &str, username: &str, password: &str) {
+    let scope = scope_url(config, url);
+    let parts = url_parts(&scope);
+    for cmd in helper_commands(config, &scope) {
+        let _ = run_helper_cmd(&cmd, &parts, Some(username), Some(password), "store");
+    }
+}
+
+/// A configured authentication setup for one fetch or push: git-style
+/// credential resolution as the credentials callback, plus a certificate
+/// check honoring `GIT_SSL_NO_VERIFY` and `http.sslVerify`, and a record
+/// of the credential the transfer used.
+///
+/// Install `callbacks` on `FetchOptions` or `PushOptions` with
+/// `remote_callbacks`; once the transfer succeeds, read
+/// [`Capture::resolved`] and pass the credential to [`approve`] so the
+/// configured helpers remember it.
+pub struct Auth {
+    /// The callbacks; move them onto the fetch or push options.
+    pub callbacks: RemoteCallbacks<'static>,
+    /// The credential the transfer used; clone it before moving `callbacks`
+    /// if the handle must outlive the move.
+    pub capture: Capture,
+}
+
+/// The credential a transfer used: the transport `url` the credentials
+/// callback was asked for, and the username/password pair it was resolved
+/// with.
+#[derive(Clone, Debug)]
+pub struct Captured {
+    /// The transport URL the credentials callback was asked for.
+    pub url: String,
+    /// The username the transfer used.
+    pub username: String,
+    /// The password the transfer used.
+    pub password: String,
+}
+
+/// A shared handle to the credential a transfer used. It is `Clone`, so it
+/// can be kept when `Auth::callbacks` is moved onto the fetch or push
+/// options, and read afterwards.
+#[derive(Clone, Debug)]
+pub struct Capture {
+    slot: Arc<Mutex<Option<Captured>>>,
+}
+
+impl Capture {
+    /// The credential the transfer used — the last one the credentials
+    /// callback resolved — or `None` when no username/password credential
+    /// was resolved (an ssh-agent transfer, or a transfer that never asked
+    /// for one).
+    pub fn resolved(&self) -> Option<Captured> {
+        self.slot.lock().ok()?.clone()
+    }
+}
+
+/// Resolve the credential for `url` as the credentials callback does, record
+/// the username/password pair it carries (if any) for [`approve`], and
+/// guard against libgit2's ssh retry loop with `gate`.
+fn resolve_and_capture(
+    config: &Config,
+    captured: &Mutex<Option<Captured>>,
+    gate: &mut CredentialGate,
+    url: &str,
+    username_from_url: Option<&str>,
+) -> Result<Cred, Error> {
+    gate.record(url, username_from_url)?;
+    let resolved = resolve(config, url, username_from_url, prompting_allowed())?;
+    if let Some((username, password)) = resolved.userpass
+        && let Ok(mut slot) = captured.lock()
+    {
+        *slot = Some(Captured {
+            url: url.to_string(),
+            username,
+            password,
+        });
+    }
+    Ok(resolved.cred)
+}
+
 /// The credential for `url`, resolved in git's order of precedence, plus —
 /// when it is a username/password pair — that pair, remembered so
 /// [`approve`] can hand it to the helpers after a successful transfer.
@@ -154,77 +306,44 @@ struct Resolved {
     userpass: Option<(String, String)>,
 }
 
-/// The credential a transfer used: the transport `url` the credentials
-/// callback was asked for, and the username/password pair it was resolved
-/// with.
-#[derive(Clone, Debug)]
-pub struct Captured {
-    /// The transport URL the credentials callback was asked for.
-    pub url: String,
-    /// The username the transfer used.
-    pub username: String,
-    /// The password the transfer used.
-    pub password: String,
-}
-
-/// A shared handle to the credential a transfer used. It is `Clone`, so it
-/// can be kept when `Auth::callbacks` is moved onto the fetch or push
-/// options, and read afterwards.
-#[derive(Clone, Debug)]
-pub struct Capture {
-    slot: Arc<Mutex<Option<Captured>>>,
-}
-
-impl Capture {
-    /// The credential the transfer used — the last one the credentials
-    /// callback resolved — or `None` when no username/password credential
-    /// was resolved (an ssh-agent transfer, or a transfer that never asked
-    /// for one).
-    pub fn resolved(&self) -> Option<Captured> {
-        self.slot.lock().ok()?.clone()
-    }
-}
-
-/// A configured authentication setup for one fetch or push: git-style
-/// credential resolution as the credentials callback, plus a certificate
-/// check honoring `GIT_SSL_NO_VERIFY` and `http.sslVerify`, and a record
-/// of the credential the transfer used.
+/// Remembers which `(url, username)` credential attempts have already been
+/// made, so that a retry — libgit2's ssh transport re-invokes the credentials
+/// callback in a loop while authentication keeps returning
+/// `GIT_EAUTH` (no agent, empty agent, rejected key) — breaks out with a
+/// definitive error instead of presenting the same, deterministic credential
+/// forever and spinning the CPU.
 ///
-/// Install `callbacks` on `FetchOptions` or `PushOptions` with
-/// `remote_callbacks`; once the transfer succeeds, read
-/// [`Capture::resolved`] and pass the credential to [`approve`] so the
-/// configured helpers remember it.
-pub struct Auth {
-    /// The callbacks; move them onto the fetch or push options.
-    pub callbacks: RemoteCallbacks<'static>,
-    /// The credential the transfer used; clone it before moving `callbacks`
-    /// if the handle must outlive the move.
-    pub capture: Capture,
+/// The first call for a `(url, username)` pair is allowed through; a second
+/// call for the same pair (i.e. the first attempt already failed) returns an
+/// [`ErrorCode::Auth`] error. Only an `Err` from the callback stops libgit2's
+/// retry loop: a returned credential, even a rejected one, is retried.
+#[derive(Default)]
+struct CredentialGate {
+    attempted: HashSet<(String, Option<String>)>,
 }
 
-/// Remember a credential the way git does after a successful transfer: run
-/// every configured helper for `url` with the `store` verb — git's
-/// client-side `approve` maps to the helper's `store` operation — feeding
-/// it the username and password. A helper that fails, or that is missing,
-/// is ignored (as in git); with no helper configured this does nothing.
-/// Gitkeeper never runs `erase` — a failed transfer is left to the user.
-pub fn approve(config: &Config, url: &str, username: &str, password: &str) {
-    let scope = scope_url(config, url);
-    let parts = url_parts(&scope);
-    for cmd in helper_commands(config, &scope) {
-        let _ = run_helper_cmd(&cmd, &parts, Some(username), Some(password), "store");
+impl CredentialGate {
+    fn new() -> Self {
+        Self::default()
     }
-}
 
-/// The configuration levels to look for credentials at, most specific first:
-/// the exact URL, then `protocol://host` (scp-like URLs as `ssh://host`).
-fn credential_bases(url: &str) -> Vec<String> {
-    let mut bases = Vec::with_capacity(2);
-    bases.push(url.to_string());
-    if let Some((proto, host)) = proto_host(url) {
-        bases.push(format!("{proto}://{host}"));
+    /// Allow an attempt for `(url, username)` to proceed, or fail if this exact
+    /// attempt has already been made (a retry after a failure).
+    fn record(&mut self, url: &str, username: Option<&str>) -> Result<(), Error> {
+        let key = (url.to_string(), username.map(str::to_string));
+        if self.attempted.contains(&key) {
+            return Err(Error::new(
+                ErrorCode::Auth,
+                ErrorClass::Callback,
+                format!(
+                    "authentication failed for '{url}': a previous credential was rejected \
+                     and no further credential is available"
+                ),
+            ));
+        }
+        self.attempted.insert(key);
+        Ok(())
     }
-    bases
 }
 
 /// The credential scope for `url`: the URL itself, or — when
@@ -261,6 +380,17 @@ fn use_http_path(config: &Config, url: &str) -> bool {
         return flag;
     }
     false
+}
+
+/// The configuration levels to look for credentials at, most specific first:
+/// the exact URL, then `protocol://host` (scp-like URLs as `ssh://host`).
+fn credential_bases(url: &str) -> Vec<String> {
+    let mut bases = Vec::with_capacity(2);
+    bases.push(url.to_string());
+    if let Some((proto, host)) = proto_host(url) {
+        bases.push(format!("{proto}://{host}"));
+    }
+    bases
 }
 
 /// The protocol and host of `url`, if it has one, with the username and
@@ -347,69 +477,6 @@ fn config_username(config: &Config, url: &str) -> Option<String> {
     config.get_string("credential.username").ok()
 }
 
-/// All configured credential helpers for `scope` — the URL level, the
-/// `protocol://host` level, and the global key, in that order — with each
-/// value transformed, up to an empty value: an empty `credential.helper`
-/// clears the helper list from that point on (as in git). Multiple values
-/// at one level (a multivar) are all kept.
-fn helper_commands(config: &Config, scope: &str) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::with_capacity(3);
-    for base in credential_bases(scope) {
-        let key = format!("credential.{base}.helper");
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    keys.push("credential.helper".to_string());
-
-    let mut commands = Vec::new();
-    'helpers: for key in keys {
-        for value in entry_values(config, &key) {
-            if value.is_empty() {
-                break 'helpers;
-            }
-            commands.push(transform_helper(&value));
-        }
-    }
-    commands
-}
-
-/// All the values of `key` in `config` (a multivar), in configuration
-/// order; a valueless entry (a bare `key` line) counts as an empty string,
-/// as in git.
-fn entry_values(config: &Config, key: &str) -> Vec<String> {
-    let Ok(mut entries) = config.entries(None) else {
-        return Vec::new();
-    };
-    let mut values = Vec::new();
-    while let Some(Ok(entry)) = entries.next() {
-        if !entry.name().is_ok_and(|name| name == key) {
-            continue;
-        }
-        if entry.has_value()
-            && let Ok(value) = entry.value()
-        {
-            values.push(value.to_string());
-        } else {
-            values.push(String::new());
-        }
-    }
-    values
-}
-
-/// Transform a configured `credential.helper` value into a command: a
-/// `!`-prefixed value is used as-is (minus the `!`), an absolute path is
-/// used as-is, anything else is a built-in name (`store`, `cache`, ...)
-/// expanded to `git credential-<name>`. (An empty value is not transformed
-/// but ends the helper list; see [`helper_commands`].)
-fn transform_helper(cmd: &str) -> String {
-    match cmd {
-        s if s.starts_with('!') => s[1..].to_string(),
-        s if s.starts_with('/') || s.starts_with('\\') => s.to_string(),
-        s => format!("git credential-{s}"),
-    }
-}
-
 /// Run the configured helpers for `scope` with the `get` verb, seeded with
 /// `username`: each helper receives the credential accumulated so far (as
 /// in git's `credential_read`/`credential_write`), and each field it emits
@@ -471,6 +538,69 @@ fn url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
         );
     }
     (None, None, None)
+}
+
+/// All configured credential helpers for `scope` — the URL level, the
+/// `protocol://host` level, and the global key, in that order — with each
+/// value transformed, up to an empty value: an empty `credential.helper`
+/// clears the helper list from that point on (as in git). Multiple values
+/// at one level (a multivar) are all kept.
+fn helper_commands(config: &Config, scope: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::with_capacity(3);
+    for base in credential_bases(scope) {
+        let key = format!("credential.{base}.helper");
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.push("credential.helper".to_string());
+
+    let mut commands = Vec::new();
+    'helpers: for key in keys {
+        for value in entry_values(config, &key) {
+            if value.is_empty() {
+                break 'helpers;
+            }
+            commands.push(transform_helper(&value));
+        }
+    }
+    commands
+}
+
+/// All the values of `key` in `config` (a multivar), in configuration
+/// order; a valueless entry (a bare `key` line) counts as an empty string,
+/// as in git.
+fn entry_values(config: &Config, key: &str) -> Vec<String> {
+    let Ok(mut entries) = config.entries(None) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    while let Some(Ok(entry)) = entries.next() {
+        if !entry.name().is_ok_and(|name| name == key) {
+            continue;
+        }
+        if entry.has_value()
+            && let Ok(value) = entry.value()
+        {
+            values.push(value.to_string());
+        } else {
+            values.push(String::new());
+        }
+    }
+    values
+}
+
+/// Transform a configured `credential.helper` value into a command: a
+/// `!`-prefixed value is used as-is (minus the `!`), an absolute path is
+/// used as-is, anything else is a built-in name (`store`, `cache`, ...)
+/// expanded to `git credential-<name>`. (An empty value is not transformed
+/// but ends the helper list; see [`helper_commands`].)
+fn transform_helper(cmd: &str) -> String {
+    match cmd {
+        s if s.starts_with('!') => s[1..].to_string(),
+        s if s.starts_with('/') || s.starts_with('\\') => s.to_string(),
+        s => format!("git credential-{s}"),
+    }
 }
 
 /// Run `cmd` as `sh -c "<cmd> <verb>"`, feeding `protocol=`, `host=`,
@@ -546,42 +676,29 @@ fn parse_helper_output(output: &[u8]) -> (Option<String>, Option<String>) {
     (username, password)
 }
 
-/// Whether TLS certificate verification should be skipped for `url`, given
-/// `GIT_SSL_NO_VERIFY` (`Some` when set, `None` when unset): a defined
-/// variable decides on its own — set to any value, even empty (as in git,
-/// where the variable's mere presence is what counts); when it is unset,
-/// `http.sslVerify` decides.
-fn ssl_no_verify(env: Option<&str>, config: &Config, url: &str) -> bool {
-    if env.is_some() {
-        return true;
-    }
-    config_ssl_no_verify(config, url)
-}
-
-/// [`ssl_no_verify`] with `GIT_SSL_NO_VERIFY` read from the environment:
-/// set to any value (even empty) counts as set, as in git.
-fn ssl_no_verify_enabled(config: &Config, url: &str) -> bool {
-    match std::env::var("GIT_SSL_NO_VERIFY") {
-        Ok(value) => ssl_no_verify(Some(&value), config, url),
-        Err(_) => ssl_no_verify(None, config, url),
+/// Whether interactive prompts are allowed: `GIT_TERMINAL_PROMPT` set to a
+/// falsy value (`0`, `false`, `no`, `off`, or empty) disables them, as in
+/// git.
+fn prompting_allowed() -> bool {
+    match std::env::var("GIT_TERMINAL_PROMPT") {
+        Ok(value) => !prompt_disabled(&value),
+        Err(_) => true,
     }
 }
 
-/// The configuration's say on TLS verification for `url`:
-/// `http.sslVerify` at the exact-URL level, the
-/// `http.<protocol>://<host>` level, or globally; a `false` at any level
-/// disables verification (as in git), and the default — the key absent —
-/// is to verify.
-fn config_ssl_no_verify(config: &Config, url: &str) -> bool {
-    for base in credential_bases(url) {
-        if config
-            .get_bool(&format!("http.{base}.sslVerify"))
-            .is_ok_and(|flag| !flag)
-        {
-            return true;
-        }
-    }
-    config.get_bool("http.sslVerify").is_ok_and(|flag| !flag)
+/// Whether a `GIT_TERMINAL_PROMPT` value disables terminal prompting.
+///
+/// Mirrors git's `git_parse_maybe_bool`: the trimmed value is disabled when
+/// it is empty, `0`, `false`, `no` or `off` (case-insensitive). `1`, `true`,
+/// `yes`, `on` keep prompting enabled. git treats an unrecognized non-empty
+/// value as a hard error (it aborts); gitkeeper is deliberately lenient and
+/// treats such garbage as *enabled*, so a misconfigured environment still
+/// falls back to prompting rather than dying.
+fn prompt_disabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
 }
 
 /// Prompt for the username, pre-filled with `default` when there is one.
@@ -624,159 +741,42 @@ fn no_credentials(url: &str) -> Error {
     )
 }
 
-/// Whether interactive prompts are allowed: `GIT_TERMINAL_PROMPT` set to a
-/// falsy value (`0`, `false`, `no`, `off`, or empty) disables them, as in
-/// git.
-fn prompting_allowed() -> bool {
-    match std::env::var("GIT_TERMINAL_PROMPT") {
-        Ok(value) => !prompt_disabled(&value),
-        Err(_) => true,
+/// [`ssl_no_verify`] with `GIT_SSL_NO_VERIFY` read from the environment:
+/// set to any value (even empty) counts as set, as in git.
+fn ssl_no_verify_enabled(config: &Config, url: &str) -> bool {
+    match std::env::var("GIT_SSL_NO_VERIFY") {
+        Ok(value) => ssl_no_verify(Some(&value), config, url),
+        Err(_) => ssl_no_verify(None, config, url),
     }
 }
 
-/// Whether a `GIT_TERMINAL_PROMPT` value disables terminal prompting.
-///
-/// Mirrors git's `git_parse_maybe_bool`: the trimmed value is disabled when
-/// it is empty, `0`, `false`, `no` or `off` (case-insensitive). `1`, `true`,
-/// `yes`, `on` keep prompting enabled. git treats an unrecognized non-empty
-/// value as a hard error (it aborts); gitkeeper is deliberately lenient and
-/// treats such garbage as *enabled*, so a misconfigured environment still
-/// falls back to prompting rather than dying.
-fn prompt_disabled(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
-    )
-}
-
-/// Remembers which `(url, username)` credential attempts have already been
-/// made, so that a retry — libgit2's ssh transport re-invokes the credentials
-/// callback in a loop while authentication keeps returning
-/// `GIT_EAUTH` (no agent, empty agent, rejected key) — breaks out with a
-/// definitive error instead of presenting the same, deterministic credential
-/// forever and spinning the CPU.
-///
-/// The first call for a `(url, username)` pair is allowed through; a second
-/// call for the same pair (i.e. the first attempt already failed) returns an
-/// [`ErrorCode::Auth`] error. Only an `Err` from the callback stops libgit2's
-/// retry loop: a returned credential, even a rejected one, is retried.
-#[derive(Default)]
-struct CredentialGate {
-    attempted: HashSet<(String, Option<String>)>,
-}
-
-impl CredentialGate {
-    fn new() -> Self {
-        Self::default()
+/// Whether TLS certificate verification should be skipped for `url`, given
+/// `GIT_SSL_NO_VERIFY` (`Some` when set, `None` when unset): a defined
+/// variable decides on its own — set to any value, even empty (as in git,
+/// where the variable's mere presence is what counts); when it is unset,
+/// `http.sslVerify` decides.
+fn ssl_no_verify(env: Option<&str>, config: &Config, url: &str) -> bool {
+    if env.is_some() {
+        return true;
     }
+    config_ssl_no_verify(config, url)
+}
 
-    /// Allow an attempt for `(url, username)` to proceed, or fail if this exact
-    /// attempt has already been made (a retry after a failure).
-    fn record(&mut self, url: &str, username: Option<&str>) -> Result<(), Error> {
-        let key = (url.to_string(), username.map(str::to_string));
-        if self.attempted.contains(&key) {
-            return Err(Error::new(
-                ErrorCode::Auth,
-                ErrorClass::Callback,
-                format!(
-                    "authentication failed for '{url}': a previous credential was rejected \
-                     and no further credential is available"
-                ),
-            ));
+/// The configuration's say on TLS verification for `url`:
+/// `http.sslVerify` at the exact-URL level, the
+/// `http.<protocol>://<host>` level, or globally; a `false` at any level
+/// disables verification (as in git), and the default — the key absent —
+/// is to verify.
+fn config_ssl_no_verify(config: &Config, url: &str) -> bool {
+    for base in credential_bases(url) {
+        if config
+            .get_bool(&format!("http.{base}.sslVerify"))
+            .is_ok_and(|flag| !flag)
+        {
+            return true;
         }
-        self.attempted.insert(key);
-        Ok(())
     }
-}
-
-/// Resolve the credential for `url` as the credentials callback does, record
-/// the username/password pair it carries (if any) for [`approve`], and
-/// guard against libgit2's ssh retry loop with `gate`.
-fn resolve_and_capture(
-    config: &Config,
-    captured: &Mutex<Option<Captured>>,
-    gate: &mut CredentialGate,
-    url: &str,
-    username_from_url: Option<&str>,
-) -> Result<Cred, Error> {
-    gate.record(url, username_from_url)?;
-    let resolved = resolve(config, url, username_from_url, prompting_allowed())?;
-    if let Some((username, password)) = resolved.userpass
-        && let Ok(mut slot) = captured.lock()
-    {
-        *slot = Some(Captured {
-            url: url.to_string(),
-            username,
-            password,
-        });
-    }
-    Ok(resolved.cred)
-}
-
-/// Credentials and certificate-check callbacks that authenticate the way git
-/// does, using `config` for the configured credentials, helpers, and TLS
-/// settings.
-///
-/// Install `auth.callbacks` on `FetchOptions` or `PushOptions` with
-/// `remote_callbacks`; the callbacks own `config`, so they outlive the
-/// options they are installed on:
-///
-/// ```no_run
-/// # use gitkeeper::auth::{approve, remote_callbacks};
-/// # fn main() -> Result<(), git2::Error> {
-/// # let repo = git2::Repository::init(".")?;
-/// # let mut remote = repo.find_remote("origin")?;
-/// let auth = remote_callbacks(repo.config()?);
-/// let mut fetch = git2::FetchOptions::new();
-/// fetch.remote_callbacks(auth.callbacks);
-/// remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
-/// if let Some(credential) = auth.capture.resolved() {
-///     approve(&repo.config()?, &credential.url, &credential.username, &credential.password);
-/// }
-/// # Ok(())
-/// # }
-/// ```
-pub fn remote_callbacks(config: Config) -> Auth {
-    // `Rc` (not `Arc`): the callbacks only require a `'static` capture, never
-    // `Send`, and `git2::Config` is neither `Send` nor `Sync`, so an `Arc`
-    // would just trip `clippy::arc_with_non_send_sync`.
-    let config = Rc::new(config);
-    let slot: Arc<Mutex<Option<Captured>>> = Arc::default();
-    let mut callbacks = RemoteCallbacks::new();
-
-    let config_creds = Rc::clone(&config);
-    let slot_creds = Arc::clone(&slot);
-    let mut gate = CredentialGate::new();
-    callbacks.credentials(move |url, username_from_url, _allowed_types| {
-        resolve_and_capture(
-            &config_creds,
-            &slot_creds,
-            &mut gate,
-            url,
-            username_from_url,
-        )
-    });
-
-    let config_cert = Rc::clone(&config);
-    callbacks.certificate_check(move |cert, hostname| {
-        if cert.as_x509().is_none() {
-            // An SSH host key: libgit2 performs no host-key verification of
-            // its own, so this passes it through unchecked.
-            return Ok(CertificateCheckStatus::CertificatePassthrough);
-        }
-        // The transport passes the hostname, not the URL; an X.509
-        // certificate over gitkeeper's transports is an https one.
-        if ssl_no_verify_enabled(&config_cert, &format!("https://{hostname}")) {
-            Ok(CertificateCheckStatus::CertificateOk)
-        } else {
-            Ok(CertificateCheckStatus::CertificatePassthrough)
-        }
-    });
-
-    Auth {
-        callbacks,
-        capture: Capture { slot },
-    }
+    config.get_bool("http.sslVerify").is_ok_and(|flag| !flag)
 }
 
 #[cfg(test)]
