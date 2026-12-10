@@ -10,32 +10,6 @@ use gitkeeper::{BranchState, GitKeeper, PullOutcome};
 
 mod color;
 
-/// An error the CLI reports to the user: a [`git2::Error`] whose message is
-/// written in red when the stderr terminal supports colors.
-///
-/// Commands return this so their failures stand out from the data they print;
-/// any [`git2::Error`] converts into it with `?` or `.into()`.
-#[derive(Debug)]
-struct Error(git2::Error);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", color::red_stderr(self.0.to_string()))
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-impl From<git2::Error> for Error {
-    fn from(error: git2::Error) -> Self {
-        Error(error)
-    }
-}
-
 /// The default entry point: with no subcommand, runs `status`.
 #[command]
 fn main(
@@ -106,99 +80,6 @@ fn status(
     }
 
     Ok(())
-}
-
-/// A short status note for a branch header: uncommitted changes, and how the
-/// branch sits against its remote copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Note {
-    /// The worktree has uncommitted changes or untracked files.
-    Dirty,
-    /// The branch has not been pushed to its remote.
-    NotPushed,
-    /// The branch is fully in sync with its remote copy.
-    Pushed,
-    /// The branch has local commits its remote copy does not have.
-    Ahead(usize),
-    /// The branch's remote copy has commits it does not have.
-    Behind(usize),
-}
-
-impl Note {
-    /// The note's text, e.g. `"ahead 1"`.
-    fn text(&self) -> String {
-        match self {
-            Note::Dirty => "dirty".to_string(),
-            Note::NotPushed => "not pushed".to_string(),
-            Note::Pushed => "pushed".to_string(),
-            Note::Ahead(n) => format!("ahead {n}"),
-            Note::Behind(n) => format!("behind {n}"),
-        }
-    }
-
-    /// The note with its color: dirty red, out of sync yellow, in sync green.
-    fn rendered(&self) -> String {
-        let text = self.text();
-        let styled = match self {
-            Note::Dirty => color::red(text),
-            Note::NotPushed | Note::Ahead(_) | Note::Behind(_) => color::yellow(text),
-            Note::Pushed => color::green(text),
-        };
-        styled.to_string()
-    }
-}
-
-/// A section header of the status output: `==== branch [note, ...] ====` with
-/// the branch name in bold and each note in its color.
-fn header(branch: &str, notes: &[Note]) -> String {
-    if notes.is_empty() {
-        format!("==== {} ====", color::bold(branch))
-    } else {
-        let notes = notes
-            .iter()
-            .map(Note::rendered)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("==== {} [{}] ====", color::bold(branch), notes)
-    }
-}
-
-/// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
-/// empty when there is nothing to report.
-///
-/// `report_push_state` selects whether the pushed / not-pushed states are
-/// noted: worktrees are meant to be pushed, so the state is useful there,
-/// while the main branch is not meant to be pushed and the state is noise.
-/// Ahead/behind counts are always reported, with a zero side omitted:
-/// `ahead 1`, not `ahead 1, behind 0`.
-fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool) -> Vec<Note> {
-    let mut notes = Vec::new();
-    if dirty {
-        notes.push(Note::Dirty);
-    }
-    match sync {
-        // A detached `HEAD` has no branch to compare, so there is nothing to
-        // say.
-        None => {}
-        Some(BranchState::NotPushed) if report_push_state => notes.push(Note::NotPushed),
-        Some(BranchState::AheadBehind { ahead, behind })
-            if report_push_state && ahead == 0 && behind == 0 =>
-        {
-            notes.push(Note::Pushed)
-        }
-        Some(BranchState::AheadBehind { ahead, behind }) if ahead > 0 || behind > 0 => {
-            if ahead > 0 {
-                notes.push(Note::Ahead(ahead));
-            }
-            if behind > 0 {
-                notes.push(Note::Behind(behind));
-            }
-        }
-        // The main branch is not meant to be pushed, so its pushed and
-        // not-pushed states are not reported.
-        _ => {}
-    }
-    notes
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,33 +258,6 @@ fn push(
     Ok(())
 }
 
-#[allow(unused)]
-/// Push a branch that is managed by gitkeeper and create a github pr for it
-#[command]
-fn pr(
-    /// Prompted for if not given
-    #[flag(-b)]
-    branch: Option<String>,
-    /// The branch the PR targets, defaults to the branch it is stacked on
-    #[flag]
-    base: Option<String>,
-    /// Push with --force-with-lease
-    #[flag(-f)]
-    force: bool,
-    /// Create the PR as a draft
-    #[flag]
-    draft: bool,
-    /// Create the PR directly instead of opening it in the browser
-    #[flag]
-    no_web: bool,
-) -> Result<(), Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!(
-        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, and --force-with-lease"
-    );
-    Ok(())
-}
-
 /// Add a new branch and worktree that is managed by gitkeeper
 #[command]
 fn create(
@@ -476,33 +330,6 @@ fn remove(
     Ok(())
 }
 
-#[allow(unused)]
-/// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
-#[command]
-fn reparent(
-    /// Prompted for if not given
-    #[flag(-b)]
-    branch: Option<String>,
-    /// The new parent branch, defaults to the default branch
-    #[flag]
-    onto: Option<String>,
-    /// Only change the parent, leave rebuilding the branches to `gk update`
-    #[flag]
-    no_update: bool,
-    /// Push each rebuilt branch to the remote with --force-with-lease
-    #[flag(-p)]
-    push: bool,
-    /// Rebuild branches even if they have commits that are not on main, dropping those commits
-    #[flag(-f)]
-    force: bool,
-) -> Result<(), Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!(
-        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --push, and --force"
-    );
-    Ok(())
-}
-
 /// Update the current branch of the main worktree from the remote by rebasing
 /// its commits on top of it — the equivalent of `git pull --rebase --autostash`.
 #[command]
@@ -546,6 +373,61 @@ fn update(
     Ok(())
 }
 
+// Deferred commands (not yet implemented).
+#[allow(unused)]
+/// Push a branch that is managed by gitkeeper and create a github pr for it
+#[command]
+fn pr(
+    /// Prompted for if not given
+    #[flag(-b)]
+    branch: Option<String>,
+    /// The branch the PR targets, defaults to the branch it is stacked on
+    #[flag]
+    base: Option<String>,
+    /// Push with --force-with-lease
+    #[flag(-f)]
+    force: bool,
+    /// Create the PR as a draft
+    #[flag]
+    draft: bool,
+    /// Create the PR directly instead of opening it in the browser
+    #[flag]
+    no_web: bool,
+) -> Result<(), Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!(
+        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, and --force-with-lease"
+    );
+    Ok(())
+}
+
+#[allow(unused)]
+/// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
+#[command]
+fn reparent(
+    /// Prompted for if not given
+    #[flag(-b)]
+    branch: Option<String>,
+    /// The new parent branch, defaults to the default branch
+    #[flag]
+    onto: Option<String>,
+    /// Only change the parent, leave rebuilding the branches to `gk update`
+    #[flag]
+    no_update: bool,
+    /// Push each rebuilt branch to the remote with --force-with-lease
+    #[flag(-p)]
+    push: bool,
+    /// Rebuild branches even if they have commits that are not on main, dropping those commits
+    #[flag(-f)]
+    force: bool,
+) -> Result<(), Error> {
+    let repo = GitKeeper::discover(".")?;
+    unimplemented!(
+        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --push, and --force"
+    );
+    Ok(())
+}
+
 #[allow(unused)]
 /// Run the git command in the worktree associated with the given branch
 #[command]
@@ -555,6 +437,169 @@ fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), Error> {
         "gk run-in: running a git command inside a branch's worktree is not yet implemented; the whole command is deferred (it takes no flags)"
     );
     Ok(())
+}
+
+/// A short status note for a branch header: uncommitted changes, and how the
+/// branch sits against its remote copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// The worktree has uncommitted changes or untracked files.
+    Dirty,
+    /// The branch has not been pushed to its remote.
+    NotPushed,
+    /// The branch is fully in sync with its remote copy.
+    Pushed,
+    /// The branch has local commits its remote copy does not have.
+    Ahead(usize),
+    /// The branch's remote copy has commits it does not have.
+    Behind(usize),
+}
+
+impl Note {
+    /// The note with its color: dirty red, out of sync yellow, in sync green.
+    fn rendered(&self) -> String {
+        let text = self.text();
+        let styled = match self {
+            Note::Dirty => color::red(text),
+            Note::NotPushed | Note::Ahead(_) | Note::Behind(_) => color::yellow(text),
+            Note::Pushed => color::green(text),
+        };
+        styled.to_string()
+    }
+
+    /// The note's text, e.g. `"ahead 1"`.
+    fn text(&self) -> String {
+        match self {
+            Note::Dirty => "dirty".to_string(),
+            Note::NotPushed => "not pushed".to_string(),
+            Note::Pushed => "pushed".to_string(),
+            Note::Ahead(n) => format!("ahead {n}"),
+            Note::Behind(n) => format!("behind {n}"),
+        }
+    }
+}
+
+/// A section header of the status output: `==== branch [note, ...] ====` with
+/// the branch name in bold and each note in its color.
+fn header(branch: &str, notes: &[Note]) -> String {
+    if notes.is_empty() {
+        format!("==== {} ====", color::bold(branch))
+    } else {
+        let notes = notes
+            .iter()
+            .map(Note::rendered)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("==== {} [{}] ====", color::bold(branch), notes)
+    }
+}
+
+/// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
+/// empty when there is nothing to report.
+///
+/// `report_push_state` selects whether the pushed / not-pushed states are
+/// noted: worktrees are meant to be pushed, so the state is useful there,
+/// while the main branch is not meant to be pushed and the state is noise.
+/// Ahead/behind counts are always reported, with a zero side omitted:
+/// `ahead 1`, not `ahead 1, behind 0`.
+fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool) -> Vec<Note> {
+    let mut notes = Vec::new();
+    if dirty {
+        notes.push(Note::Dirty);
+    }
+    match sync {
+        // A detached `HEAD` has no branch to compare, so there is nothing to
+        // say.
+        None => {}
+        Some(BranchState::NotPushed) if report_push_state => notes.push(Note::NotPushed),
+        Some(BranchState::AheadBehind { ahead, behind })
+            if report_push_state && ahead == 0 && behind == 0 =>
+        {
+            notes.push(Note::Pushed)
+        }
+        Some(BranchState::AheadBehind { ahead, behind }) if ahead > 0 || behind > 0 => {
+            if ahead > 0 {
+                notes.push(Note::Ahead(ahead));
+            }
+            if behind > 0 {
+                notes.push(Note::Behind(behind));
+            }
+        }
+        // The main branch is not meant to be pushed, so its pushed and
+        // not-pushed states are not reported.
+        _ => {}
+    }
+    notes
+}
+
+/// Ask the user which managed branch to cherry-pick onto, listing the branches
+/// of the managed worktrees. Returns the chosen branch, or `None` when there is
+/// no branch to pick or the user cancels — both reported as "nothing to do".
+fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, Error> {
+    let mut branches: Vec<String> = Vec::new();
+    for worktree in repo.managed_worktrees()? {
+        branches.push(worktree_branch(&worktree?));
+    }
+
+    if branches.is_empty() {
+        println!(
+            "No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`."
+        );
+        return Ok(None);
+    }
+
+    let selection = Select::new()
+        .items(branches.clone())
+        .with_prompt("Select the branch to cherry-pick onto")
+        .interact_opt()
+        .map_err(err_to_error)?;
+    match selection {
+        Some(index) => Ok(Some(branches.swap_remove(index))),
+        None => {
+            // The user cancelled (Esc/q).
+            println!("No branch selected.");
+            Ok(None)
+        }
+    }
+}
+
+/// The branch a managed worktree is checked out on, or its worktree name when
+/// the worktree is on a detached `HEAD` and so has no branch.
+fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
+    // `branch.name()` borrows the temporary branch, so convert to an owned
+    // String inside the closure.
+    let branch_name = worktree
+        .branch()
+        .and_then(|branch| {
+            let name = branch.name()?;
+            Ok(name.map(str::to_string))
+        })
+        .ok()
+        .flatten();
+    if let Some(name) = branch_name {
+        return name;
+    }
+    worktree
+        .name()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Prompt the user to type the name of a new branch to create. Returns the
+/// entered name, or `None` when it comes back blank.
+fn prompt_new_branch_name() -> Result<Option<String>, Error> {
+    let name = Input::<String>::new()
+        .with_prompt("Branch name")
+        .interact_text()
+        .map_err(err_to_error)?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        println!("No branch name given.");
+        return Ok(None);
+    }
+    Ok(Some(name))
 }
 
 /// Wrap an error in an [`Error`], so interactive prompts report
@@ -605,74 +650,30 @@ fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -
     ordered
 }
 
-/// The branch a managed worktree is checked out on, or its worktree name when
-/// the worktree is on a detached `HEAD` and so has no branch.
-fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
-    // `branch.name()` borrows the temporary branch, so convert to an owned
-    // String inside the closure.
-    let branch_name = worktree
-        .branch()
-        .and_then(|branch| {
-            let name = branch.name()?;
-            Ok(name.map(str::to_string))
-        })
-        .ok()
-        .flatten();
-    if let Some(name) = branch_name {
-        return name;
-    }
-    worktree
-        .name()
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        .to_string()
-}
+/// An error the CLI reports to the user: a [`git2::Error`] whose message is
+/// written in red when the stderr terminal supports colors.
+///
+/// Commands return this so their failures stand out from the data they print;
+/// any [`git2::Error`] converts into it with `?` or `.into()`.
+#[derive(Debug)]
+struct Error(git2::Error);
 
-/// Ask the user which managed branch to cherry-pick onto, listing the branches
-/// of the managed worktrees. Returns the chosen branch, or `None` when there is
-/// no branch to pick or the user cancels — both reported as "nothing to do".
-fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, Error> {
-    let mut branches: Vec<String> = Vec::new();
-    for worktree in repo.managed_worktrees()? {
-        branches.push(worktree_branch(&worktree?));
-    }
-
-    if branches.is_empty() {
-        println!(
-            "No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`."
-        );
-        return Ok(None);
-    }
-
-    let selection = Select::new()
-        .items(branches.clone())
-        .with_prompt("Select the branch to cherry-pick onto")
-        .interact_opt()
-        .map_err(err_to_error)?;
-    match selection {
-        Some(index) => Ok(Some(branches.swap_remove(index))),
-        None => {
-            // The user cancelled (Esc/q).
-            println!("No branch selected.");
-            Ok(None)
-        }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", color::red_stderr(self.0.to_string()))
     }
 }
 
-/// Prompt the user to type the name of a new branch to create. Returns the
-/// entered name, or `None` when it comes back blank.
-fn prompt_new_branch_name() -> Result<Option<String>, Error> {
-    let name = Input::<String>::new()
-        .with_prompt("Branch name")
-        .interact_text()
-        .map_err(err_to_error)?;
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        println!("No branch name given.");
-        return Ok(None);
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
     }
-    Ok(Some(name))
+}
+
+impl From<git2::Error> for Error {
+    fn from(error: git2::Error) -> Self {
+        Error(error)
+    }
 }
 
 #[cfg(test)]
