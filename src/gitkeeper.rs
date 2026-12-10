@@ -9,40 +9,6 @@ use crate::{
 use git2::Repository;
 use std::path::{Path, PathBuf};
 
-/// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
-/// functions report git2 errors uniformly.
-fn io_err_to_git2(err: std::io::Error) -> git2::Error {
-    git2::Error::new(
-        git2::ErrorCode::GenericError,
-        git2::ErrorClass::Os,
-        err.to_string(),
-    )
-}
-
-/// The config key holding the parent branch name of `branch`. The branch
-/// name goes into the key verbatim — a name containing `/` is stored
-/// unchanged; only _worktree_ names have `/` replaced by `-`.
-fn parent_key(branch: &str) -> String {
-    format!("branch.{branch}.gk-parent")
-}
-
-/// The config key holding the base commit of `branch`; the branch name goes
-/// in verbatim, as for [`parent_key`].
-fn base_commit_key(branch: &str) -> String {
-    format!("branch.{branch}.gk-base-commit")
-}
-
-/// Delete `key` from `config`, tolerating its absence: libgit2 reports
-/// `GIT_ENOTFOUND` for a key that does not exist, and unsetting something
-/// that is already unset is a no-op rather than an error.
-fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result<()> {
-    match config.remove(key) {
-        Ok(()) => Ok(()),
-        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {
     inner: Repository,
@@ -54,199 +20,6 @@ impl GitKeeper {
         Ok(GitKeeper {
             inner: Repository::discover(path)?,
         })
-    }
-
-    /// Directory holding this repo's managed worktrees: `.git/gitkeeper` for a
-    /// normal repo, or the parent repo's equivalent when in a worktree.
-    pub fn data_dir(&self) -> PathBuf {
-        self.inner.commondir().join("gitkeeper")
-    }
-
-    /// The name of the branch `HEAD` points at, or `"HEAD"` when detached.
-    pub fn current_branch(&self) -> Result<String> {
-        let head = self.inner.head()?;
-        Ok(head.shorthand()?.to_string())
-    }
-
-    /// Whether the current worktree has uncommitted changes or untracked files
-    /// — the equivalent of `git status --porcelain` being non-empty.
-    ///
-    /// Ignored files do not count, just as `git status` does not list them.
-    pub fn is_dirty(&self) -> Result<bool> {
-        Ok(!self
-            .inner
-            .statuses(Some(&mut porcelain_status_options()))?
-            .is_empty())
-    }
-
-    /// How the current branch compares with its copy on `remote`.
-    ///
-    /// `None` when `HEAD` is detached or unborn (there is no branch to
-    /// compare), otherwise [`BranchState::NotPushed`] when the remote has no
-    /// branch with the current branch's name, or the ahead/behind counts when
-    /// it does.
-    pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
-        let head = match self.inner.head() {
-            Ok(head) if head.is_branch() => head,
-            _ => return Ok(None),
-        };
-        let branch = head.shorthand()?.to_string();
-        branch_state(&self.inner, &branch, remote)
-    }
-
-    /// The default remote for the current branch.
-    ///
-    /// Considers the current branch's upstream (`branch.<name>.remote`)
-    /// first, then the same repository-level signals as
-    /// [`Worktree::default_remote`]. A detached or unborn `HEAD` has no
-    /// branch, so the lookup starts from the repository-level signals.
-    pub fn default_remote(&self) -> Result<String> {
-        let head = match self.inner.head() {
-            Ok(head) => head,
-            Err(err) => {
-                if matches!(
-                    err.code(),
-                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
-                ) {
-                    return default_remote(&self.inner, None);
-                } else {
-                    return Err(err);
-                }
-            }
-        };
-        let branch = if head.is_branch() {
-            Some(head.shorthand()?.to_string())
-        } else {
-            None
-        };
-        default_remote(&self.inner, branch.as_deref())
-    }
-
-    /// Resolve a branch name to a full refname, local branch first.
-    ///
-    /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
-    /// refname is not accepted. The local branch wins over a remote branch
-    /// of the same name; otherwise the branch of that name on the default
-    /// remote is used (`refs/remotes/<remote>/<name>` where `<remote>` is
-    /// [`Self::default_remote`]).
-    ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
-    /// remote branch with this name exists.
-    fn resolve_branch_ref(&self, name: &str) -> Result<String> {
-        let local = format!("refs/heads/{name}");
-        // Any error means "no such branch", not just NotFound: a malformed
-        // name must not leak a different error code.
-        if self.inner.refname_to_id(&local).is_ok() {
-            return Ok(local);
-        }
-        let remote = format!("refs/remotes/{}/{}", self.default_remote()?, name);
-        if self.inner.refname_to_id(&remote).is_ok() {
-            return Ok(remote);
-        }
-        Err(git2::Error::new(
-            git2::ErrorCode::NotFound,
-            git2::ErrorClass::Reference,
-            format!("no branch `{name}`: looked for {local} and {remote}"),
-        ))
-    }
-
-    /// The full refname of the branch `branch` is stacked on, or `None` when no
-    /// parent is recorded for it — the case for a branch based on the default
-    /// branch.
-    ///
-    /// A recorded parent is a branch name, resolved local-then-remote exactly
-    /// like [`Self::create`]'s `from`: the local branch of that name wins, and
-    /// otherwise the branch of the same name on the default remote
-    /// ([`Self::default_remote`]) is used.
-    ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
-    /// exists nowhere; the error names the branch and the missing parent.
-    pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
-        let Some(parent) = self.parent(branch)? else {
-            return Ok(None);
-        };
-        match self.resolve_branch_ref(&parent) {
-            Ok(reference) => Ok(Some(reference)),
-            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
-                git2::ErrorCode::NotFound,
-                git2::ErrorClass::Reference,
-                format!(
-                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote"
-                ),
-            )),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// The managed branches stacked directly on `branch`, sorted by name.
-    ///
-    /// A branch with no children — or one that is not managed at all, having
-    /// no worktree and no recorded parent — yields an empty `Vec` rather than
-    /// an error.
-    ///
-    /// Only direct children are returned, not grandchildren: a branch stacked
-    /// on one of `branch`'s children is not included.
-    pub fn children(&self, branch: &str) -> Result<Vec<String>> {
-        let mut children = Vec::new();
-        for worktree in self.managed_worktrees()? {
-            let worktree = worktree?;
-            // The worktree's name is the branch name with `/` replaced by `-`,
-            // so the config key cannot be derived from it; the checked-out
-            // branch's name is the branch name the key uses.
-            let checked_out = match worktree.branch() {
-                Ok(branch) => branch,
-                // A detached (or unborn) worktree has no branch to look up.
-                Err(err)
-                    if matches!(
-                        err.code(),
-                        git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let Some(name) = checked_out.name()? else {
-                // A branch with no name has nothing to look up.
-                continue;
-            };
-            // `parent` reads the repository's local config, the same file
-            // every worktree shares.
-            if self.parent(name)?.as_deref() == Some(branch) {
-                children.push(name.to_string());
-            }
-        }
-        // Worktree iteration order is not guaranteed stable, so sort by branch
-        // name for a deterministic result.
-        children.sort();
-        Ok(children)
-    }
-
-    /// Remove the managed branch `branch`, then reparent its children onto
-    /// the branch's own parent.
-    ///
-    /// The removed branch's recorded parent is read, and its children
-    /// enumerated, before the removal — once the worktree is pruned and the
-    /// branch deleted, both are gone. After a successful removal each child's
-    /// `gk-parent` is set to the removed branch's parent, or unset when the
-    /// removed branch had none, so the child falls back to the default branch.
-    /// The child's `gk-base-commit` is kept: it is a bookmark in the child's
-    /// own history and stays valid across a reparent.
-    ///
-    /// A failed removal — a dirty worktree without `force`, or no managed
-    /// worktree — leaves the children's metadata untouched.
-    pub fn remove_and_reparent(&self, branch: &str, force: bool) -> Result<()> {
-        // Read before the removal: `Worktree::remove` deletes the branch and
-        // with it the `branch.<name>.gk-parent` key, and once the worktree is
-        // pruned the branch is no longer anyone's child.
-        let parent = self.parent(branch)?;
-        let children = self.children(branch)?;
-        let worktree_name = branch.replace('/', "-");
-        self.managed_worktree(&worktree_name)?.remove(force)?;
-        for child in children {
-            self.set_parent(&child, parent.as_deref())?;
-        }
-        Ok(())
     }
 
     /// Create a new branch and a gitkeeper-managed worktree for it.
@@ -348,6 +121,12 @@ impl GitKeeper {
         }
     }
 
+    /// Directory holding this repo's managed worktrees: `.git/gitkeeper` for a
+    /// normal repo, or the parent repo's equivalent when in a worktree.
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.commondir().join("gitkeeper")
+    }
+
     /// Load a worktree by name.
     ///
     /// Fails with [`git2::ErrorCode::NotFound`] when no worktree has this
@@ -374,6 +153,66 @@ impl GitKeeper {
     pub fn managed_worktrees<'repo>(&'repo self) -> Result<ManagedWorktrees<'repo>> {
         let names = self.inner.worktrees()?;
         Ok(ManagedWorktrees::new(&self.inner, self.data_dir(), names))
+    }
+
+    /// The name of the branch `HEAD` points at, or `"HEAD"` when detached.
+    pub fn current_branch(&self) -> Result<String> {
+        let head = self.inner.head()?;
+        Ok(head.shorthand()?.to_string())
+    }
+
+    /// Whether the current worktree has uncommitted changes or untracked files
+    /// — the equivalent of `git status --porcelain` being non-empty.
+    ///
+    /// Ignored files do not count, just as `git status` does not list them.
+    pub fn is_dirty(&self) -> Result<bool> {
+        Ok(!self
+            .inner
+            .statuses(Some(&mut porcelain_status_options()))?
+            .is_empty())
+    }
+
+    /// How the current branch compares with its copy on `remote`.
+    ///
+    /// `None` when `HEAD` is detached or unborn (there is no branch to
+    /// compare), otherwise [`BranchState::NotPushed`] when the remote has no
+    /// branch with the current branch's name, or the ahead/behind counts when
+    /// it does.
+    pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
+        let head = match self.inner.head() {
+            Ok(head) if head.is_branch() => head,
+            _ => return Ok(None),
+        };
+        let branch = head.shorthand()?.to_string();
+        branch_state(&self.inner, &branch, remote)
+    }
+
+    /// The default remote for the current branch.
+    ///
+    /// Considers the current branch's upstream (`branch.<name>.remote`)
+    /// first, then the same repository-level signals as
+    /// [`Worktree::default_remote`]. A detached or unborn `HEAD` has no
+    /// branch, so the lookup starts from the repository-level signals.
+    pub fn default_remote(&self) -> Result<String> {
+        let head = match self.inner.head() {
+            Ok(head) => head,
+            Err(err) => {
+                if matches!(
+                    err.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) {
+                    return default_remote(&self.inner, None);
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let branch = if head.is_branch() {
+            Some(head.shorthand()?.to_string())
+        } else {
+            None
+        };
+        default_remote(&self.inner, branch.as_deref())
     }
 
     /// Iterator over commits reachable from `to` but not from `from` — the
@@ -457,6 +296,105 @@ impl GitKeeper {
         let mut config = self.inner.config()?;
         remove_key_tolerating_missing(&mut config, &parent_key(branch))?;
         remove_key_tolerating_missing(&mut config, &base_commit_key(branch))
+    }
+
+    /// The full refname of the branch `branch` is stacked on, or `None` when no
+    /// parent is recorded for it — the case for a branch based on the default
+    /// branch.
+    ///
+    /// A recorded parent is a branch name, resolved local-then-remote exactly
+    /// like [`Self::create`]'s `from`: the local branch of that name wins, and
+    /// otherwise the branch of the same name on the default remote
+    /// ([`Self::default_remote`]) is used.
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
+    /// exists nowhere; the error names the branch and the missing parent.
+    pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
+        let Some(parent) = self.parent(branch)? else {
+            return Ok(None);
+        };
+        match self.resolve_branch_ref(&parent) {
+            Ok(reference) => Ok(Some(reference)),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Reference,
+                format!(
+                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote"
+                ),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The managed branches stacked directly on `branch`, sorted by name.
+    ///
+    /// A branch with no children — or one that is not managed at all, having
+    /// no worktree and no recorded parent — yields an empty `Vec` rather than
+    /// an error.
+    ///
+    /// Only direct children are returned, not grandchildren: a branch stacked
+    /// on one of `branch`'s children is not included.
+    pub fn children(&self, branch: &str) -> Result<Vec<String>> {
+        let mut children = Vec::new();
+        for worktree in self.managed_worktrees()? {
+            let worktree = worktree?;
+            // The worktree's name is the branch name with `/` replaced by `-`,
+            // so the config key cannot be derived from it; the checked-out
+            // branch's name is the branch name the key uses.
+            let checked_out = match worktree.branch() {
+                Ok(branch) => branch,
+                // A detached (or unborn) worktree has no branch to look up.
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(name) = checked_out.name()? else {
+                // A branch with no name has nothing to look up.
+                continue;
+            };
+            // `parent` reads the repository's local config, the same file
+            // every worktree shares.
+            if self.parent(name)?.as_deref() == Some(branch) {
+                children.push(name.to_string());
+            }
+        }
+        // Worktree iteration order is not guaranteed stable, so sort by branch
+        // name for a deterministic result.
+        children.sort();
+        Ok(children)
+    }
+
+    /// Remove the managed branch `branch`, then reparent its children onto
+    /// the branch's own parent.
+    ///
+    /// The removed branch's recorded parent is read, and its children
+    /// enumerated, before the removal — once the worktree is pruned and the
+    /// branch deleted, both are gone. After a successful removal each child's
+    /// `gk-parent` is set to the removed branch's parent, or unset when the
+    /// removed branch had none, so the child falls back to the default branch.
+    /// The child's `gk-base-commit` is kept: it is a bookmark in the child's
+    /// own history and stays valid across a reparent.
+    ///
+    /// A failed removal — a dirty worktree without `force`, or no managed
+    /// worktree — leaves the children's metadata untouched.
+    pub fn remove_and_reparent(&self, branch: &str, force: bool) -> Result<()> {
+        // Read before the removal: `Worktree::remove` deletes the branch and
+        // with it the `branch.<name>.gk-parent` key, and once the worktree is
+        // pruned the branch is no longer anyone's child.
+        let parent = self.parent(branch)?;
+        let children = self.children(branch)?;
+        let worktree_name = branch.replace('/', "-");
+        self.managed_worktree(&worktree_name)?.remove(force)?;
+        for child in children {
+            self.set_parent(&child, parent.as_deref())?;
+        }
+        Ok(())
     }
 
     /// Update the current branch from `remote` by rebasing the local commits
@@ -623,6 +561,68 @@ impl GitKeeper {
         }
         finished
     }
+
+    /// Resolve a branch name to a full refname, local branch first.
+    ///
+    /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
+    /// refname is not accepted. The local branch wins over a remote branch
+    /// of the same name; otherwise the branch of that name on the default
+    /// remote is used (`refs/remotes/<remote>/<name>` where `<remote>` is
+    /// [`Self::default_remote`]).
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
+    /// remote branch with this name exists.
+    fn resolve_branch_ref(&self, name: &str) -> Result<String> {
+        let local = format!("refs/heads/{name}");
+        // Any error means "no such branch", not just NotFound: a malformed
+        // name must not leak a different error code.
+        if self.inner.refname_to_id(&local).is_ok() {
+            return Ok(local);
+        }
+        let remote = format!("refs/remotes/{}/{}", self.default_remote()?, name);
+        if self.inner.refname_to_id(&remote).is_ok() {
+            return Ok(remote);
+        }
+        Err(git2::Error::new(
+            git2::ErrorCode::NotFound,
+            git2::ErrorClass::Reference,
+            format!("no branch `{name}`: looked for {local} and {remote}"),
+        ))
+    }
+}
+
+/// The config key holding the parent branch name of `branch`. The branch
+/// name goes into the key verbatim — a name containing `/` is stored
+/// unchanged; only _worktree_ names have `/` replaced by `-`.
+fn parent_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-parent")
+}
+
+/// The config key holding the base commit of `branch`; the branch name goes
+/// in verbatim, as for [`parent_key`].
+fn base_commit_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-base-commit")
+}
+
+/// Delete `key` from `config`, tolerating its absence: libgit2 reports
+/// `GIT_ENOTFOUND` for a key that does not exist, and unsetting something
+/// that is already unset is a no-op rather than an error.
+fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result<()> {
+    match config.remove(key) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
+/// functions report git2 errors uniformly.
+fn io_err_to_git2(err: std::io::Error) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        err.to_string(),
+    )
 }
 
 #[cfg(test)]
