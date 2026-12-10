@@ -49,9 +49,11 @@
 //! After a successful fetch or push, each configured helper is run with the
 //! `store` verb — git's client-side `approve` maps to the helper's `store`
 //! operation — and the credential the transfer used, so that, e.g.,
-//! `git credential-store` remembers it. A failed transfer never runs
-//! `erase`; git runs it when a credential is rejected, and gitkeeper
-//! leaves that to the user.
+//! `git credential-store` remembers it. When a transport replays a
+//! challenge whose credential was rejected, the rejected credential is run
+//! through the helpers with the `erase` verb and a new one resolved, as
+//! git does when a credential is rejected; if the same credential comes
+//! back, the transfer fails.
 //!
 //! ## Notes on helper execution
 //!
@@ -73,7 +75,6 @@
 //! callbacks for a fetch or push, remembering the credential a transfer
 //! used so that [`approve`] can hand it to the helpers.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -99,12 +100,12 @@ pub(crate) fn remote_callbacks(config: Config) -> Auth {
 
     let config_creds = Rc::clone(&config);
     let slot_creds = Arc::clone(&slot);
-    let mut gate = CredentialGate::new();
+    let mut last_attempt: Option<LastAttempt> = None;
     callbacks.credentials(move |url, username_from_url, _allowed_types| {
         resolve_and_capture(
             &config_creds,
             &slot_creds,
-            &mut gate,
+            &mut last_attempt,
             url,
             username_from_url,
         )
@@ -135,13 +136,22 @@ pub(crate) fn remote_callbacks(config: Config) -> Auth {
 /// every configured helper for `url` with the `store` verb — git's
 /// client-side `approve` maps to the helper's `store` operation — feeding
 /// it the username and password. A helper that fails, or that is missing,
-/// is ignored (as in git); with no helper configured this does nothing.
-/// Gitkeeper never runs `erase` — a failed transfer is left to the user.
+/// is ignored (as in git). When a transport replays a challenge whose
+/// credential was rejected, the credential callback runs the helpers with
+/// the `erase` verb itself before resolving a new credential.
 pub(crate) fn approve(config: &Config, url: &str, username: &str, password: &str) {
+    store_or_erase(config, url, username, password, "store");
+}
+
+/// Run every configured helper for `url` with `verb` — `store` after a
+/// successful transfer, `erase` when a credential is rejected — feeding it
+/// the username and password. A helper that fails, or that is missing, is
+/// ignored (as in git); with no helper configured this does nothing.
+fn store_or_erase(config: &Config, url: &str, username: &str, password: &str, verb: &str) {
     let scope = scope_url(config, url);
     let parts = url_parts(&scope);
     for cmd in helper_commands(config, &scope) {
-        let _ = run_helper_cmd(&cmd, &parts, Some(username), Some(password), "store");
+        let _ = run_helper_cmd(&cmd, &parts, Some(username), Some(password), verb);
     }
 }
 
@@ -193,18 +203,53 @@ impl Capture {
     }
 }
 
-/// Resolve the credential for `url` as the credentials callback does, record
-/// the username/password pair it carries (if any) for [`approve`], and
-/// guard against libgit2's ssh retry loop with `gate`.
+/// Resolve the credential for `url` as the credentials callback does, and
+/// record the username/password pair it carries (if any) for [`approve`].
+///
+/// `last_attempt` is the credential handed out for the challenge the
+/// transport is replaying, if any. Both libgit2 transports re-invoke the
+/// callback for a challenge that already failed — the ssh transport loops
+/// while authentication keeps returning `GIT_EAUTH`, the http transport
+/// replays after a 401 — so on a replay the rejected credential is erased
+/// from the helpers and a new one resolved; if resolution hands back the
+/// rejected credential again (for ssh, `None == None`), the callback fails
+/// with an [`ErrorCode::Auth`] error instead of presenting the same,
+/// deterministic credential forever.
 fn resolve_and_capture(
     config: &Config,
     captured: &Mutex<Option<Captured>>,
-    gate: &mut CredentialGate,
+    last_attempt: &mut Option<LastAttempt>,
     url: &str,
     username_from_url: Option<&str>,
 ) -> Result<Cred, Error> {
-    gate.record(url, username_from_url)?;
+    let replay = last_attempt.as_ref().is_some_and(|last| {
+        last.url == url && last.username_from_url.as_deref() == username_from_url
+    });
+    let rejected = if replay { last_attempt.take() } else { None };
+    if let Some((username, password)) = rejected.as_ref().and_then(|last| last.userpass.as_ref()) {
+        store_or_erase(config, url, username, password, "erase");
+    }
+
     let resolved = resolve(config, url, username_from_url, !prompt_disabled()?)?;
+    if replay
+        && rejected
+            .as_ref()
+            .is_some_and(|last| last.userpass == resolved.userpass)
+    {
+        return Err(Error::new(
+            ErrorCode::Auth,
+            ErrorClass::Callback,
+            format!(
+                "authentication failed for '{url}': the credential was rejected \
+                 and no further credential is available"
+            ),
+        ));
+    }
+    *last_attempt = Some(LastAttempt {
+        url: url.to_string(),
+        username_from_url: username_from_url.map(str::to_string),
+        userpass: resolved.userpass.clone(),
+    });
     if let Some((username, password)) = resolved.userpass
         && let Ok(mut slot) = captured.lock()
     {
@@ -284,44 +329,13 @@ struct Resolved {
     userpass: Option<(String, String)>,
 }
 
-/// Remembers which `(url, username)` credential attempts have already been
-/// made, so that a retry — libgit2's ssh transport re-invokes the credentials
-/// callback in a loop while authentication keeps returning
-/// `GIT_EAUTH` (no agent, empty agent, rejected key) — breaks out with a
-/// definitive error instead of presenting the same, deterministic credential
-/// forever and spinning the CPU.
-///
-/// The first call for a `(url, username)` pair is allowed through; a second
-/// call for the same pair (i.e. the first attempt already failed) returns an
-/// [`ErrorCode::Auth`] error. Only an `Err` from the callback stops libgit2's
-/// retry loop: a returned credential, even a rejected one, is retried.
-#[derive(Default)]
-struct CredentialGate {
-    attempted: HashSet<(String, Option<String>)>,
-}
-
-impl CredentialGate {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// Allow an attempt for `(url, username)` to proceed, or fail if this exact
-    /// attempt has already been made (a retry after a failure).
-    fn record(&mut self, url: &str, username: Option<&str>) -> Result<(), Error> {
-        let key = (url.to_string(), username.map(str::to_string));
-        if self.attempted.contains(&key) {
-            return Err(Error::new(
-                ErrorCode::Auth,
-                ErrorClass::Callback,
-                format!(
-                    "authentication failed for '{url}': a previous credential was rejected \
-                     and no further credential is available"
-                ),
-            ));
-        }
-        self.attempted.insert(key);
-        Ok(())
-    }
+/// The credential handed out for one transport challenge: the challenge
+/// itself — the URL and the username from it — and the username/password
+/// pair handed out, if any.
+struct LastAttempt {
+    url: String,
+    username_from_url: Option<String>,
+    userpass: Option<(String, String)>,
 }
 
 /// The credential scope for `url`: the URL itself, or — when
@@ -951,19 +965,82 @@ mod tests {
     }
 
     #[test]
-    fn gate_breaks_ssh_retry_loop() {
-        let mut gate = CredentialGate::new();
+    fn replayed_ssh_challenge_fails() {
+        let (config, _) = test_config(&[]);
+        let captured = Mutex::default();
+        let mut last_attempt = None;
 
-        gate.record("ssh://git@example.com/repo.git", Some("git"))
-            .expect("the first attempt is recorded, not an error");
+        resolve_and_capture(
+            &config,
+            &captured,
+            &mut last_attempt,
+            "ssh://git@example.com/repo.git",
+            Some("git"),
+        )
+        .expect("the first attempt hands out the agent key");
 
-        let err = gate
-            .record("ssh://git@example.com/repo.git", Some("git"))
-            .expect_err("a repeated attempt must fail with an authentication error");
+        let err = resolve_and_capture(
+            &config,
+            &captured,
+            &mut last_attempt,
+            "ssh://git@example.com/repo.git",
+            Some("git"),
+        )
+        .err()
+        .expect("a replayed ssh challenge must fail with an authentication error");
         assert_eq!(err.code(), ErrorCode::Auth);
+    }
 
-        gate.record("ssh://git@example.com/repo.git", Some("other"))
-            .expect("a different username is a new attempt");
+    #[test]
+    fn replayed_challenge_erases_the_rejected_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let password_file = dir.path().join("password");
+        std::fs::write(&password_file, "first").unwrap();
+        // The helper hands out the stored password, and `erase` replaces
+        // it — the state a real store leaves behind after a rejection.
+        let helper = format!(
+            "!f() {{ if [ \"$1\" = erase ]; then echo second > {}; \
+             else echo username=alice; echo password=$(cat {}); fi; }}; f",
+            password_file.display(),
+            password_file.display(),
+        );
+        let (config, _) = test_config(&[("credential.helper", &helper)]);
+        let captured = Mutex::default();
+        let mut last_attempt = None;
+
+        resolve_and_capture(&config, &captured, &mut last_attempt, URL, None)
+            .expect("the first attempt hands out the stored credential");
+        resolve_and_capture(&config, &captured, &mut last_attempt, URL, None)
+            .expect("the replay resolves the credential erase left behind");
+
+        let captured = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a userpass credential was captured");
+        assert_eq!(captured.username, "alice");
+        assert_eq!(
+            captured.password, "second",
+            "the rejected credential was erased and the new one handed out"
+        );
+    }
+
+    #[test]
+    fn replayed_challenge_with_a_static_helper_fails() {
+        let (config, _) = test_config(&[(
+            "credential.helper",
+            "!f() { echo username=alice; echo password=s3cret; }; f",
+        )]);
+        let captured = Mutex::default();
+        let mut last_attempt = None;
+
+        resolve_and_capture(&config, &captured, &mut last_attempt, URL, None)
+            .expect("the first attempt hands out the helper's credential");
+
+        let err = resolve_and_capture(&config, &captured, &mut last_attempt, URL, None)
+            .err()
+            .expect("the same credential coming back must fail");
+        assert_eq!(err.code(), ErrorCode::Auth);
     }
 
     #[test]
@@ -1147,8 +1224,8 @@ mod tests {
         assert_userpass(&cred);
 
         let captured = Mutex::default();
-        let mut gate = CredentialGate::new();
-        resolve_and_capture(&config, &captured, &mut gate, URL, None)
+        let mut last_attempt = None;
+        resolve_and_capture(&config, &captured, &mut last_attempt, URL, None)
             .expect("the helpers together supply both parts");
         let captured = captured
             .lock()
@@ -1327,9 +1404,9 @@ mod tests {
             "!f() { echo username=hostuser; echo password=hostpassword; }; f",
         )]);
         let captured = Mutex::default();
-        let mut gate = CredentialGate::new();
+        let mut last_attempt = None;
 
-        let cred = resolve_and_capture(&config, &captured, &mut gate, URL, None).unwrap();
+        let cred = resolve_and_capture(&config, &captured, &mut last_attempt, URL, None).unwrap();
         assert_userpass(&cred);
 
         let captured = captured
@@ -1346,12 +1423,12 @@ mod tests {
     fn capture_stays_empty_for_ssh_credentials() {
         let (config, _) = test_config(&[]);
         let captured = Mutex::default();
-        let mut gate = CredentialGate::new();
+        let mut last_attempt = None;
 
         let cred = resolve_and_capture(
             &config,
             &captured,
-            &mut gate,
+            &mut last_attempt,
             "ssh://git@example.com/repo.git",
             Some("git"),
         )
