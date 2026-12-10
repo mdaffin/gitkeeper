@@ -2,30 +2,14 @@
 //! discover a repository, create and enumerate its worktrees, and track each
 //! branch's parent and remote sync state.
 
-pub(crate) mod auth;
 mod gitkeeper;
 mod worktree;
 pub use gitkeeper::GitKeeper;
 pub use worktree::{ManagedWorktrees, Worktree};
+pub(crate) mod auth;
 
-#[cfg(test)]
-mod testutil;
 use git2::Repository;
 type Result<T> = std::result::Result<T, git2::Error>;
-
-/// Status options matching `git status --porcelain`: modified and untracked
-/// files are reported, but ignored files are not.
-///
-/// `Repository::statuses(None)` — the tempting default — reports ignored
-/// files too, and the initialized default omits untracked ones, so neither
-/// matches `git status`.
-fn porcelain_status_options() -> git2::StatusOptions {
-    let mut opts = git2::StatusOptions::new();
-    opts.include_untracked(true);
-    opts.include_ignored(false);
-    opts.recurse_untracked_dirs(true);
-    opts
-}
 
 /// How a local branch compares with its copy on a remote — the equivalent of
 /// `git rev-list --left-right --count <branch>...<remote>/<branch>`, as
@@ -52,20 +36,6 @@ impl BranchState {
             }
         )
     }
-}
-
-/// What [`GitKeeper::pull`] did to the current branch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PullOutcome {
-    /// The branch already contained everything from the remote.
-    UpToDate,
-    /// The branch was rebased onto `{remote}/{branch}`.
-    Updated {
-        /// The branch that was updated.
-        branch: String,
-        /// The remote it was updated from.
-        remote: String,
-    },
 }
 
 /// Compare `branch` with `refs/remotes/{remote}/{branch}`: how many commits
@@ -97,6 +67,20 @@ fn branch_state(repo: &Repository, branch: &str, remote: &str) -> Result<Option<
     let behind = walk.count();
 
     Ok(Some(BranchState::AheadBehind { ahead, behind }))
+}
+
+/// What [`GitKeeper::pull`] did to the current branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    /// The branch already contained everything from the remote.
+    UpToDate,
+    /// The branch was rebased onto `{remote}/{branch}`.
+    Updated {
+        /// The branch that was updated.
+        branch: String,
+        /// The remote it was updated from.
+        remote: String,
+    },
 }
 
 /// Resolve the default remote of a repository.
@@ -149,3 +133,20 @@ fn default_remote(repo: &Repository, branch: Option<&str>) -> Result<String> {
          (`git remote set-head <remote> <branch>`), or set `remote.pushDefault`",
     ))
 }
+
+/// Status options matching `git status --porcelain`: modified and untracked
+/// files are reported, but ignored files are not.
+///
+/// `Repository::statuses(None)` — the tempting default — reports ignored
+/// files too, and the initialized default omits untracked ones, so neither
+/// matches `git status`.
+fn porcelain_status_options() -> git2::StatusOptions {
+    let mut opts = git2::StatusOptions::new();
+    opts.include_untracked(true);
+    opts.include_ignored(false);
+    opts.recurse_untracked_dirs(true);
+    opts
+}
+
+#[cfg(test)]
+mod testutil;
