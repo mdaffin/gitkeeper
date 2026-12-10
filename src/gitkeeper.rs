@@ -4,11 +4,44 @@
 use crate::auth::{approve, remote_callbacks};
 use crate::worktree::{ManagedWorktrees, Worktree};
 use crate::{
-    BranchState, PullOutcome, Result, base_commit_key, branch_state, default_remote,
-    io_err_to_git2, parent_key, porcelain_status_options, remove_key_tolerating_missing,
+    BranchState, PullOutcome, Result, branch_state, default_remote, porcelain_status_options,
 };
 use git2::Repository;
 use std::path::{Path, PathBuf};
+
+/// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
+/// functions report git2 errors uniformly.
+fn io_err_to_git2(err: std::io::Error) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        err.to_string(),
+    )
+}
+
+/// The config key holding the parent branch name of `branch`. The branch
+/// name goes into the key verbatim — a name containing `/` is stored
+/// unchanged; only _worktree_ names have `/` replaced by `-`.
+fn parent_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-parent")
+}
+
+/// The config key holding the base commit of `branch`; the branch name goes
+/// in verbatim, as for [`parent_key`].
+fn base_commit_key(branch: &str) -> String {
+    format!("branch.{branch}.gk-base-commit")
+}
+
+/// Delete `key` from `config`, tolerating its absence: libgit2 reports
+/// `GIT_ENOTFOUND` for a key that does not exist, and unsetting something
+/// that is already unset is a no-op rather than an error.
+fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result<()> {
+    match config.remove(key) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {

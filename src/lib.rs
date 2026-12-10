@@ -13,16 +13,6 @@ mod testutil;
 use git2::Repository;
 type Result<T> = std::result::Result<T, git2::Error>;
 
-/// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
-/// functions report git2 errors uniformly.
-fn io_err_to_git2(err: std::io::Error) -> git2::Error {
-    git2::Error::new(
-        git2::ErrorCode::GenericError,
-        git2::ErrorClass::Os,
-        err.to_string(),
-    )
-}
-
 /// Status options matching `git status --porcelain`: modified and untracked
 /// files are reported, but ignored files are not.
 ///
@@ -158,28 +148,4 @@ fn default_remote(repo: &Repository, branch: Option<&str>) -> Result<String> {
         "no default remote found: add a remote, set its default branch \
          (`git remote set-head <remote> <branch>`), or set `remote.pushDefault`",
     ))
-}
-
-/// The config key holding the parent branch name of `branch`. The branch
-/// name goes into the key verbatim — a name containing `/` is stored
-/// unchanged; only _worktree_ names have `/` replaced by `-`.
-fn parent_key(branch: &str) -> String {
-    format!("branch.{branch}.gk-parent")
-}
-
-/// The config key holding the base commit of `branch`; the branch name goes
-/// in verbatim, as for [`parent_key`].
-fn base_commit_key(branch: &str) -> String {
-    format!("branch.{branch}.gk-base-commit")
-}
-
-/// Delete `key` from `config`, tolerating its absence: libgit2 reports
-/// `GIT_ENOTFOUND` for a key that does not exist, and unsetting something
-/// that is already unset is a no-op rather than an error.
-fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result<()> {
-    match config.remove(key) {
-        Ok(()) => Ok(()),
-        Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
 }
