@@ -1,0 +1,2303 @@
+//! The [`GitKeeper`] handle and its repository operations: branch creation,
+//! worktree management, parent metadata, and remote sync.
+
+use crate::auth::{approve, remote_callbacks};
+use crate::worktree::{ManagedWorktrees, Worktree};
+use crate::{
+    BranchState, PullOutcome, Result, base_commit_key, branch_state, default_remote,
+    io_err_to_git2, parent_key, porcelain_status_options, remove_key_tolerating_missing,
+};
+use git2::Repository;
+use std::path::{Path, PathBuf};
+
+/// Handle to a git repository and its gitkeeper-managed worktrees.
+pub struct GitKeeper {
+    inner: Repository,
+}
+
+impl GitKeeper {
+    /// Discover the repository containing `path` (walking up to the root) and wrap it.
+    pub fn discover(path: impl AsRef<Path>) -> Result<GitKeeper> {
+        Ok(GitKeeper {
+            inner: Repository::discover(path)?,
+        })
+    }
+
+    /// Directory holding this repo's managed worktrees: `.git/gitkeeper` for a
+    /// normal repo, or the parent repo's equivalent when in a worktree.
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.commondir().join("gitkeeper")
+    }
+
+    /// The name of the branch `HEAD` points at, or `"HEAD"` when detached.
+    pub fn current_branch(&self) -> Result<String> {
+        let head = self.inner.head()?;
+        Ok(head.shorthand()?.to_string())
+    }
+
+    /// Whether the current worktree has uncommitted changes or untracked files
+    /// — the equivalent of `git status --porcelain` being non-empty.
+    ///
+    /// Ignored files do not count, just as `git status` does not list them.
+    pub fn is_dirty(&self) -> Result<bool> {
+        Ok(!self
+            .inner
+            .statuses(Some(&mut porcelain_status_options()))?
+            .is_empty())
+    }
+
+    /// How the current branch compares with its copy on `remote`.
+    ///
+    /// `None` when `HEAD` is detached or unborn (there is no branch to
+    /// compare), otherwise [`BranchState::NotPushed`] when the remote has no
+    /// branch with the current branch's name, or the ahead/behind counts when
+    /// it does.
+    pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
+        let head = match self.inner.head() {
+            Ok(head) if head.is_branch() => head,
+            _ => return Ok(None),
+        };
+        let branch = head.shorthand()?.to_string();
+        branch_state(&self.inner, &branch, remote)
+    }
+
+    /// The default remote for the current branch.
+    ///
+    /// Considers the current branch's upstream (`branch.<name>.remote`)
+    /// first, then the same repository-level signals as
+    /// [`Worktree::default_remote`]. A detached or unborn `HEAD` has no
+    /// branch, so the lookup starts from the repository-level signals.
+    pub fn default_remote(&self) -> Result<String> {
+        let head = match self.inner.head() {
+            Ok(head) => head,
+            Err(err) => {
+                if matches!(
+                    err.code(),
+                    git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                ) {
+                    return default_remote(&self.inner, None);
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let branch = if head.is_branch() {
+            Some(head.shorthand()?.to_string())
+        } else {
+            None
+        };
+        default_remote(&self.inner, branch.as_deref())
+    }
+
+    /// Resolve a branch name to a full refname, local branch first.
+    ///
+    /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
+    /// refname is not accepted. The local branch wins over a remote branch
+    /// of the same name; otherwise the branch of that name on the default
+    /// remote is used (`refs/remotes/<remote>/<name>` where `<remote>` is
+    /// [`Self::default_remote`]).
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
+    /// remote branch with this name exists.
+    fn resolve_branch_ref(&self, name: &str) -> Result<String> {
+        let local = format!("refs/heads/{name}");
+        // Any error means "no such branch", not just NotFound: a malformed
+        // name must not leak a different error code.
+        if self.inner.refname_to_id(&local).is_ok() {
+            return Ok(local);
+        }
+        let remote = format!("refs/remotes/{}/{}", self.default_remote()?, name);
+        if self.inner.refname_to_id(&remote).is_ok() {
+            return Ok(remote);
+        }
+        Err(git2::Error::new(
+            git2::ErrorCode::NotFound,
+            git2::ErrorClass::Reference,
+            format!("no branch `{name}`: looked for {local} and {remote}"),
+        ))
+    }
+
+    /// The full refname of the branch `branch` is stacked on, or `None` when no
+    /// parent is recorded for it — the case for a branch based on the default
+    /// branch.
+    ///
+    /// A recorded parent is a branch name, resolved local-then-remote exactly
+    /// like [`Self::create`]'s `from`: the local branch of that name wins, and
+    /// otherwise the branch of the same name on the default remote
+    /// ([`Self::default_remote`]) is used.
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
+    /// exists nowhere; the error names the branch and the missing parent.
+    pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
+        let Some(parent) = self.parent(branch)? else {
+            return Ok(None);
+        };
+        match self.resolve_branch_ref(&parent) {
+            Ok(reference) => Ok(Some(reference)),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Reference,
+                format!(
+                    "branch `{branch}` is stacked on `{parent}`, which could not be found as a local branch or on the default remote"
+                ),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The managed branches stacked directly on `branch`, sorted by name.
+    ///
+    /// A branch with no children — or one that is not managed at all, having
+    /// no worktree and no recorded parent — yields an empty `Vec` rather than
+    /// an error.
+    ///
+    /// Only direct children are returned, not grandchildren: a branch stacked
+    /// on one of `branch`'s children is not included.
+    pub fn children(&self, branch: &str) -> Result<Vec<String>> {
+        let mut children = Vec::new();
+        for worktree in self.managed_worktrees()? {
+            let worktree = worktree?;
+            // The worktree's name is the branch name with `/` replaced by `-`,
+            // so the config key cannot be derived from it; the checked-out
+            // branch's name is the branch name the key uses.
+            let checked_out = match worktree.branch() {
+                Ok(branch) => branch,
+                // A detached (or unborn) worktree has no branch to look up.
+                Err(err)
+                    if matches!(
+                        err.code(),
+                        git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(name) = checked_out.name()? else {
+                // A branch with no name has nothing to look up.
+                continue;
+            };
+            // `parent` reads the repository's local config, the same file
+            // every worktree shares.
+            if self.parent(name)?.as_deref() == Some(branch) {
+                children.push(name.to_string());
+            }
+        }
+        // Worktree iteration order is not guaranteed stable, so sort by branch
+        // name for a deterministic result.
+        children.sort();
+        Ok(children)
+    }
+
+    /// Remove the managed branch `branch`, then reparent its children onto
+    /// the branch's own parent.
+    ///
+    /// The removed branch's recorded parent is read, and its children
+    /// enumerated, before the removal — once the worktree is pruned and the
+    /// branch deleted, both are gone. After a successful removal each child's
+    /// `gk-parent` is set to the removed branch's parent, or unset when the
+    /// removed branch had none, so the child falls back to the default branch.
+    /// The child's `gk-base-commit` is kept: it is a bookmark in the child's
+    /// own history and stays valid across a reparent.
+    ///
+    /// A failed removal — a dirty worktree without `force`, or no managed
+    /// worktree — leaves the children's metadata untouched.
+    pub fn remove_and_reparent(&self, branch: &str, force: bool) -> Result<()> {
+        // Read before the removal: `Worktree::remove` deletes the branch and
+        // with it the `branch.<name>.gk-parent` key, and once the worktree is
+        // pruned the branch is no longer anyone's child.
+        let parent = self.parent(branch)?;
+        let children = self.children(branch)?;
+        let worktree_name = branch.replace('/', "-");
+        self.managed_worktree(&worktree_name)?.remove(force)?;
+        for child in children {
+            self.set_parent(&child, parent.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Create a new branch and a gitkeeper-managed worktree for it.
+    ///
+    /// The branch `name` is created based on `from` and checked out in a
+    /// worktree under [`Self::data_dir`], with `/` in the name replaced by
+    /// `-`. `from` is a branch name, not an arbitrary revision: it resolves
+    /// to the local branch of that name if it exists, and otherwise to the
+    /// branch of the same name on the default remote; with `None`, the base
+    /// is the default remote's default branch (`refs/remotes/<remote>/HEAD`
+    /// where `<remote>` is [`Self::default_remote`]).
+    ///
+    /// Records `branch.<name>.gk-base-commit` for the new branch, and
+    /// `branch.<name>.gk-parent` when `from` is given, in the repository's
+    /// local config. With `force`, an existing branch is replaced and an
+    /// existing worktree is reused: its branch and working tree are reset to
+    /// the base reference and the recorded metadata is updated to match.
+    /// Without `force`, an existing branch or worktree is an error.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let gk = GitKeeper::discover(".")?;
+    /// // `feature`, based on the default remote's default branch.
+    /// gk.create("feature", None, false)?;
+    /// // `feature/child`, stacked directly on `feature`.
+    /// gk.create("feature/child", Some("feature"), false)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
+        let worktree_name = name.replace("/", "-");
+        let path = self.data_dir().join(&worktree_name);
+
+        let reference = match from {
+            Some(from) => self.resolve_branch_ref(from)?,
+            None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
+        };
+
+        let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
+
+        if force {
+            match self.managed_worktree(&worktree_name) {
+                Ok(worktree) => {
+                    worktree.hard_reset_to(&reference)?;
+                    // The branch's base has changed, so rewrite both keys:
+                    // the parent set or cleared per `from`, and the new base
+                    // commit in place of the stale bookmark.
+                    self.set_parent(name, from)?;
+                    self.set_base_commit(name, base_commit.id())?;
+                    return Ok(worktree);
+                }
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                Err(err) => return Err(err),
+            };
+        }
+
+        // Remember whether we created a new branch, so that if the worktree then
+        // fails to be created we roll the branch back instead of leaving it
+        // orphaned. A branch that already existed (only possible with `force`)
+        // is intentionally left as-is.
+        let new_branch = self
+            .inner
+            .find_branch(name, git2::BranchType::Local)
+            .is_err();
+        let branch_ref = self
+            .inner
+            .branch(name, &base_commit, force)?
+            .into_reference();
+
+        let result = (|| {
+            std::fs::create_dir_all(self.data_dir()).map_err(io_err_to_git2)?;
+
+            let mut options = git2::WorktreeAddOptions::new();
+            options.reference(Some(&branch_ref));
+            let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
+            Worktree::open(worktree)
+        })();
+
+        match result {
+            Ok(worktree) => {
+                // Record the parent metadata only once the worktree exists,
+                // so a failed worktree creation cannot leave orphaned keys
+                // behind on the rollback path below.
+                self.set_parent(name, from)?;
+                self.set_base_commit(name, base_commit.id())?;
+                Ok(worktree)
+            }
+            Err(err) => {
+                if new_branch {
+                    // Best-effort cleanup; the original error is what we report.
+                    let _ = self
+                        .inner
+                        .find_branch(name, git2::BranchType::Local)
+                        .and_then(|mut b| b.delete());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Load a worktree by name.
+    ///
+    /// Fails with [`git2::ErrorCode::NotFound`] when no worktree has this
+    /// name.
+    pub fn managed_worktree(&self, name: &str) -> Result<Worktree> {
+        let worktree = self.inner.find_worktree(name)?;
+        Worktree::open(worktree)
+    }
+
+    /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
+    /// under [`Self::data_dir`]); other worktrees are filtered out.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// # let gk = GitKeeper::discover(".")?;
+    /// for worktree in gk.managed_worktrees()? {
+    ///     let worktree = worktree?;
+    ///     println!("{}", worktree.name()?.unwrap_or_default());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn managed_worktrees<'repo>(&'repo self) -> Result<ManagedWorktrees<'repo>> {
+        let names = self.inner.worktrees()?;
+        Ok(ManagedWorktrees::new(&self.inner, self.data_dir(), names))
+    }
+
+    /// Iterator over commits reachable from `to` but not from `from` — the
+    /// equivalent of `git log <from>..<to>`.
+    ///
+    /// `from` and `to` must be full refnames (e.g. `refs/heads/main`,
+    /// `HEAD`), not revision syntax like `HEAD~3` or shorthand branch names.
+    pub fn commits_in_range<'repo>(
+        &'repo self,
+        from: &str,
+        to: &str,
+    ) -> Result<impl Iterator<Item = Result<git2::Commit<'repo>>>> {
+        let from = self.inner.refname_to_id(from)?;
+        let to = self.inner.refname_to_id(to)?;
+        let mut walk = self.inner.revwalk()?;
+        walk.push(to)?;
+        walk.hide(from)?;
+        Ok(walk.map(move |oid| self.inner.find_commit(oid?)))
+    }
+
+    /// The name of the branch `branch` is stacked on, from the config key
+    /// `branch.<name>.gk-parent`, or `None` when no parent is recorded —
+    /// which is the case for a branch based on the default branch.
+    pub fn parent(&self, branch: &str) -> Result<Option<String>> {
+        let config = self.inner.config()?;
+        match config.get_string(&parent_key(branch)) {
+            Ok(parent) => Ok(Some(parent)),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Record `parent` as the branch `branch` is stacked on, under the config
+    /// key `branch.<name>.gk-parent`, overwriting any previous value. `None`
+    /// unsets the key; unsetting a branch that has no parent is a no-op.
+    pub fn set_parent(&self, branch: &str, parent: Option<&str>) -> Result<()> {
+        let mut config = self.inner.config()?;
+        match parent {
+            Some(parent) => config.set_str(&parent_key(branch), parent),
+            None => remove_key_tolerating_missing(&mut config, &parent_key(branch)),
+        }
+    }
+
+    /// The commit `branch` was based on, from the config key
+    /// `branch.<name>.gk-base-commit`, or `None` when no base commit is
+    /// recorded.
+    ///
+    /// The stored value is a bookmark in _this_ branch's own history, marking
+    /// where its own commits start — the commit the branch was actually based
+    /// on — not the parent's current tip. The branch's own commits are
+    /// exactly `gk-base-commit..branch`, and the bookmark survives the parent
+    /// being rewritten. A stored value that is not a valid commit oid is an
+    /// error, not `None`: a corrupt bookmark must not masquerade as "unset".
+    pub fn base_commit(&self, branch: &str) -> Result<Option<git2::Oid>> {
+        let config = self.inner.config()?;
+        let key = base_commit_key(branch);
+        let value = match config.get_string(&key) {
+            Ok(value) => value,
+            Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        git2::Oid::from_str(&value).map(Some).map_err(|_| {
+            git2::Error::new(
+                git2::ErrorCode::Invalid,
+                git2::ErrorClass::Config,
+                format!("{branch}: {key} is not a valid commit oid: {value}"),
+            )
+        })
+    }
+
+    /// Record `oid` as the commit `branch` was based on, under the config key
+    /// `branch.<name>.gk-base-commit`, overwriting any previous value.
+    pub fn set_base_commit(&self, branch: &str, oid: git2::Oid) -> Result<()> {
+        let mut config = self.inner.config()?;
+        config.set_str(&base_commit_key(branch), &oid.to_string())
+    }
+
+    /// Remove both parent-metadata keys of `branch` (`gk-parent` and
+    /// `gk-base-commit`). A no-op when the branch has neither.
+    pub fn clear_parent_metadata(&self, branch: &str) -> Result<()> {
+        let mut config = self.inner.config()?;
+        remove_key_tolerating_missing(&mut config, &parent_key(branch))?;
+        remove_key_tolerating_missing(&mut config, &base_commit_key(branch))
+    }
+
+    /// Update the current branch from `remote` by rebasing the local commits
+    /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
+    /// `git pull --rebase --autostash`.
+    ///
+    /// Uncommitted changes to tracked files are stashed before the rebase and
+    /// popped back afterwards; untracked and ignored files are left in place.
+    ///
+    /// This updates only the branch `HEAD` points at. A detached `HEAD` has
+    /// no branch to update and is an error, as is a branch with no upstream
+    /// on `remote`.
+    ///
+    /// When a rebased commit cannot be applied cleanly, the rebase is
+    /// aborted, the branch, index, and working tree are restored to their
+    /// state before the call (including any stashed changes), and the
+    /// original error is returned.
+    ///
+    /// Returns which of [`PullOutcome::UpToDate`] or
+    /// [`PullOutcome::Updated`] happened, so the caller can report it.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let mut gk = GitKeeper::discover(".")?;
+    /// gk.pull("origin")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn pull(&mut self, remote: &str) -> Result<PullOutcome> {
+        let head = self.inner.head()?;
+        if !head.is_branch() {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Invalid,
+                git2::ErrorClass::Reference,
+                "cannot pull on a detached HEAD: there is no branch to update",
+            ));
+        }
+        let branch = head.shorthand()?.to_string();
+        let head_id = head.peel_to_commit()?.id();
+        drop(head);
+
+        let remote_name = remote;
+        let mut remote = self.inner.find_remote(remote_name)?;
+        let auth = remote_callbacks(self.inner.config()?);
+        let mut fetch = git2::FetchOptions::new();
+        fetch.remote_callbacks(auth.callbacks);
+        remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
+        drop(remote);
+        if let Some(credential) = auth.capture.resolved() {
+            approve(
+                &self.inner.config()?,
+                &credential.url,
+                &credential.username,
+                &credential.password,
+            );
+        }
+
+        let upstream = self
+            .inner
+            .refname_to_id(&format!("refs/remotes/{remote_name}/{branch}"))
+            .map_err(|err| {
+                if err.code() == git2::ErrorCode::NotFound {
+                    git2::Error::new(
+                        git2::ErrorCode::NotFound,
+                        git2::ErrorClass::Reference,
+                        format!("no upstream branch: {remote_name}/{branch} does not exist"),
+                    )
+                } else {
+                    err
+                }
+            })?;
+
+        if head_id == upstream || self.inner.merge_base(head_id, upstream)? == upstream {
+            return Ok(PullOutcome::UpToDate);
+        }
+
+        let mut stashed = false;
+        let keep = git2::Status::WT_NEW.union(git2::Status::IGNORED);
+        let dirty = self
+            .inner
+            .statuses(None)?
+            .iter()
+            .any(|entry| !entry.status().difference(keep).is_empty());
+        if dirty {
+            self.inner
+                .stash_save2(&self.inner.signature()?, None, None)?;
+            stashed = true;
+        }
+
+        let head_ref = self.inner.find_reference(&format!("refs/heads/{branch}"))?;
+        let head_commit = self.inner.reference_to_annotated_commit(&head_ref)?;
+        drop(head_ref);
+        let upstream_commit = self.inner.find_annotated_commit(upstream)?;
+        let result = Self::run_rebase(&self.inner, head_commit, upstream_commit);
+
+        match result {
+            Ok(()) => {
+                if stashed && let Err(err) = self.inner.stash_pop(0, None) {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::GenericError,
+                        git2::ErrorClass::Stash,
+                        format!(
+                            "updated {branch} but could not restore the stashed changes \
+                                 (they remain in the stash list): {err}"
+                        ),
+                    ));
+                }
+
+                Ok(PullOutcome::Updated {
+                    branch,
+                    remote: remote_name.to_string(),
+                })
+            }
+            Err(err) => {
+                // The rebase was already aborted inside `run_rebase`, so the
+                // branch and worktree are back at the original head. Restore
+                // the stashed changes (best-effort).
+                if stashed {
+                    let _ = self.inner.stash_pop(0, None);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Run a rebase moving `head_commit` onto `upstream_commit`, committing
+    /// each rebased operation in turn. On any failure the rebase is aborted
+    /// and the original error is returned.
+    ///
+    /// The annotated commits are passed by value: libgit2 copies what it needs
+    /// into the new rebase, so they (and their borrows of the repository)
+    /// drop when this function returns, releasing the repository before the
+    /// caller mutates it for the stash.
+    fn run_rebase<'repo>(
+        repo: &'repo Repository,
+        head_commit: git2::AnnotatedCommit<'repo>,
+        upstream_commit: git2::AnnotatedCommit<'repo>,
+    ) -> Result<()> {
+        let mut rebase = repo.rebase(
+            Some(&head_commit),
+            Some(&upstream_commit),
+            Some(&upstream_commit),
+            Some(&mut git2::RebaseOptions::new()),
+        )?;
+
+        let committer = repo.signature()?;
+        let finished = (|| {
+            while let Some(op) = rebase.next() {
+                // `RebaseOperation` borrows the rebase, so read what we need
+                // out of it before committing the patch.
+                let is_exec = op?.kind() == Some(git2::RebaseOperationType::Exec);
+                if !is_exec {
+                    rebase.commit(None, &committer, None)?;
+                }
+            }
+            rebase.finish(None)
+        })();
+
+        if finished.is_err() {
+            // Explicitly abort: dropping the rebase does not clean up its
+            // state.
+            let _ = rebase.abort();
+        }
+        finished
+    }
+}
+
+#[cfg(test)]
+mod basic_tests {
+    use crate::GitKeeper;
+    use crate::testutil::{Branch, TestRepo};
+    use quickcheck_macros::quickcheck;
+
+    #[quickcheck]
+    fn current_branch_matches_active_branch(branch: Branch) {
+        let repo = TestRepo::new(branch.as_ref());
+        assert_eq!(repo.keeper().current_branch().unwrap(), branch.as_ref());
+    }
+
+    #[quickcheck]
+    fn current_branch_matches_active_branch_when_not_on_default(branch: Branch) {
+        let repo = TestRepo::new(if branch.as_ref() != "main" {
+            "main"
+        } else {
+            "master"
+        });
+        repo.git_run(&["switch", "-c", branch.as_ref()]);
+        assert_eq!(repo.keeper().current_branch().unwrap(), branch.as_ref());
+    }
+
+    #[test]
+    fn data_dir_lies_under_commondir() {
+        let repo = TestRepo::new("main");
+        let data_dir = repo.keeper().data_dir();
+        assert_eq!(data_dir, repo.path().join(".git/gitkeeper"));
+    }
+
+    #[test]
+    fn data_dir_from_within_a_managed_worktree_points_at_parent_repo() {
+        let repo = TestRepo::new("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
+    }
+
+    #[test]
+    fn current_branch_from_within_a_managed_worktree_is_the_worktree_branch() {
+        let repo = TestRepo::new("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        assert_eq!(gk.current_branch().unwrap(), "wta");
+    }
+
+    #[test]
+    fn discover_fails_outside_a_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(GitKeeper::discover(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn discover_from_nested_subdirectory_finds_parent_repo() {
+        let repo = TestRepo::new("main");
+        let wt = repo.add_worktree("wta");
+        let nested = wt.join("deep/nested/dir");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let gk = GitKeeper::discover(&nested).unwrap();
+        assert_eq!(gk.data_dir(), repo.path().join(".git/gitkeeper"));
+        assert_eq!(gk.current_branch().unwrap(), "wta");
+    }
+
+    #[test]
+    fn current_branch_is_head_when_detached() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["switch", "--detach"]);
+        assert_eq!(
+            repo.keeper().current_branch().unwrap(),
+            "HEAD",
+            "current_branch() reports \"HEAD\" on a detached head, like `git rev-parse --abbrev-ref HEAD`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod create_branch_tests {
+    use crate::GitKeeper;
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn creates_branch_and_worktree_from_remote_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the new branch is based on the remote default branch"
+        );
+        let wt = repo.path().join(".git/gitkeeper/feature");
+        assert!(
+            wt.join(".git").exists(),
+            "worktree is checked out at data_dir()/feature"
+        );
+        assert!(
+            repo.keeper().managed_worktrees().unwrap().any(|wt| wt
+                .unwrap()
+                .name()
+                .unwrap()
+                .unwrap()
+                == "feature"),
+            "the new worktree is listed by managed_worktrees()"
+        );
+        let gk = GitKeeper::discover(&wt).unwrap();
+        assert_eq!(
+            gk.current_branch().unwrap(),
+            "feature",
+            "the worktree is checked out on the new branch"
+        );
+    }
+
+    #[test]
+    fn creates_branch_and_worktree_from_a_non_origin_default_remote() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin` at all
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "upstream/main"]),
+            "the new branch is based on the default remote's default branch"
+        );
+    }
+
+    #[test]
+    fn bases_on_local_from_when_from_is_given() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/main"]),
+            "`from` is resolved directly, so the new branch tracks the local branch"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "local main is ahead of origin/main; `from` is not remapped to origin/<from>"
+        );
+    }
+
+    #[test]
+    fn errors_when_the_branch_already_exists() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "feature"]); // branch exists, no worktree
+
+        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("exists"),
+            "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn errors_when_the_worktree_already_exists() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("feature", None, false).unwrap();
+
+        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        assert!(
+            err.to_string().contains("exists"),
+            "expected an 'already exists' error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn records_parent_and_base_commit_when_from_is_given() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap().as_deref(),
+            Some("main"),
+            "the parent is recorded as the branch name given, not the resolved refname"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap()),
+            "the base commit is the commit `feature` was created at"
+        );
+    }
+
+    #[test]
+    fn records_base_commit_without_from() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "a branch based on the default branch has no recorded parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "the base commit is the commit `feature` was created at"
+        );
+    }
+
+    #[test]
+    fn stale_parent_is_cleared_when_recreating_without_from() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Leave stale keys behind, pointing at a commit that is not the default
+        // base: git does not delete `branch.<name>.*` when a branch is deleted,
+        // so keys can outlive the branch they describe.
+        repo.git_run(&["branch", "topic"]);
+        repo.write_file("topic-only.txt", "topic");
+        repo.commit_all("topic moves ahead");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+        let stale_oid = repo.git_stdout(&["rev-parse", "refs/heads/topic"]);
+        assert_ne!(
+            stale_oid,
+            repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]),
+            "test setup: the stale bookmark must differ from the fresh base"
+        );
+        repo.git_run(&["config", "branch.feature.gk-parent", "topic"]);
+        repo.git_run(&["config", "branch.feature.gk-base-commit", &stale_oid]);
+
+        repo.keeper().create("feature", None, false).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "a fresh create without `from` clears a stale parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "a fresh create overwrites the stale base commit"
+        );
+    }
+
+    #[test]
+    fn slashed_branch_name_records_keys_under_branch_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper()
+            .create("feature/foo", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature/foo").unwrap().as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature/foo").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap())
+        );
+        assert_eq!(
+            repo.keeper().parent("feature-foo").unwrap(),
+            None,
+            "the keys live under the branch name, not the mangled worktree name"
+        );
+        assert_eq!(repo.keeper().base_commit("feature-foo").unwrap(), None);
+    }
+
+    #[test]
+    fn removes_new_branch_when_worktree_creation_fails() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Occupy the `feature-foo` worktree name with a different branch so the
+        // next create (which flattens to the same name) fails at worktree creation
+        // rather than at branch creation.
+        repo.keeper().create("feature-foo", None, false).unwrap();
+
+        let err = repo
+            .keeper()
+            .create("feature/foo", None, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("exists"), "got: {err}");
+        assert!(
+            !repo.has_branch("feature/foo"),
+            "the newly-created branch must be rolled back when worktree creation fails"
+        );
+        assert!(
+            repo.has_branch("feature-foo"),
+            "a pre-existing branch must be left alone"
+        );
+        assert_eq!(
+            repo.keeper().parent("feature/foo").unwrap(),
+            None,
+            "a failed worktree creation leaves no parent key behind"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature/foo").unwrap(),
+            None,
+            "a failed worktree creation leaves no base-commit key behind"
+        );
+    }
+
+    #[test]
+    fn force_reuses_and_resets_an_existing_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt_path = wt.path().to_path_buf();
+
+        repo.git_run(&[
+            "-C",
+            wt_path.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "ahead",
+        ]);
+        std::fs::write(wt_path.join("README.md"), "## Modified (uncommitted)").unwrap();
+
+        let again = repo.keeper().create("feature", None, true).unwrap();
+
+        assert_eq!(
+            again.path(),
+            wt_path,
+            "the existing worktree is reused, not recreated"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch is reset to the base reference"
+        );
+        assert!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "status", "--porcelain"])
+                .is_empty(),
+            "the working tree is restored to match the reference"
+        );
+    }
+
+    #[test]
+    fn errors_when_from_has_no_remote_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        assert!(
+            repo.keeper()
+                .create("feature", Some("does-not-exist"), false)
+                .is_err(),
+            "basing on a branch with no origin/<branch> must fail"
+        );
+    }
+
+    #[test]
+    fn errors_when_there_is_no_remote() {
+        let repo = TestRepo::new("main"); // no origin
+
+        assert!(
+            repo.keeper().create("feature", None, false).is_err(),
+            "with no origin, the default base (refs/remotes/origin/HEAD) cannot be resolved"
+        );
+    }
+
+    #[test]
+    fn supports_multi_segment_branch_names() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("feature/foo", None, false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature/foo"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the multi-segment branch is based on the remote default branch"
+        );
+        let wt = repo.path().join(".git/gitkeeper/feature-foo");
+        assert!(
+            wt.join(".git").exists(),
+            "worktree is checked out at data_dir()/feature-foo"
+        );
+        assert!(
+            repo.keeper().managed_worktrees().unwrap().any(|wt| wt
+                .unwrap()
+                .name()
+                .unwrap()
+                .unwrap()
+                == "feature-foo"),
+            "the worktree is listed by managed_worktrees() with `/` replaced by `-`"
+        );
+    }
+
+    #[test]
+    fn from_within_a_managed_worktree_creates_under_the_parent_data_dir() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let wta = repo.add_worktree("wta");
+
+        let gk = GitKeeper::discover(&wta).unwrap();
+        gk.create("feature", None, false).unwrap();
+
+        let expected = repo.path().join(".git/gitkeeper/feature");
+        assert!(
+            expected.join(".git").exists(),
+            "worktree is created under the parent repo's data dir, not inside the worktree"
+        );
+    }
+
+    #[test]
+    fn bases_on_remote_branch_when_local_is_absent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin`
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+        repo.git_run(&["branch", "-D", "topic"]); // only the remote copy remains
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/remotes/upstream/topic"]),
+            "a branch that exists only on the default remote is the base"
+        );
+    }
+
+    #[test]
+    fn local_branch_wins_over_remote_of_same_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/topic"]),
+            "the local branch wins over the remote branch of the same name"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "refs/remotes/upstream/topic"]),
+            "local and remote point at different commits; the local one is used"
+        );
+    }
+
+    #[test]
+    fn rejects_values_that_are_not_branch_names() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // A second commit, so `HEAD~1` would resolve under revparse semantics.
+        repo.write_file("second.txt", "second");
+        repo.commit_all("second commit");
+
+        let sha = repo.git_stdout(&["rev-parse", "HEAD"]);
+        for value in [sha.as_str(), "HEAD~1", "does-not-exist"] {
+            let err = repo
+                .keeper()
+                .create("feature", Some(value), false)
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                git2::ErrorCode::NotFound,
+                "`{value}` is not a branch name, so it must be rejected with NotFound"
+            );
+        }
+    }
+
+    #[test]
+    fn force_resets_to_resolved_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "topic"]);
+
+        let wt = repo
+            .keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        let wt_path = wt.path().to_path_buf();
+
+        repo.write_file("topic-advance.txt", "newer");
+        repo.commit_all("topic moves ahead");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), true)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["-C", wt_path.to_str().unwrap(), "rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/topic"]),
+            "the force path resets the worktree's branch to the resolved branch"
+        );
+    }
+
+    #[test]
+    fn force_updates_metadata_when_from_changes() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // Put `topic` at the initial commit, then move `main` ahead of it, so
+        // that the base rewrite on the force path is observable.
+        repo.git_run(&["branch", "topic"]);
+        repo.write_file("second.txt", "second");
+        repo.commit_all("second commit");
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        repo.keeper().create("feature", Some("main"), true).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap().as_deref(),
+            Some("main"),
+            "the force path updates the parent to the new `from`"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/heads/main"])).unwrap()),
+            "the force path rewrites the base commit to the new base"
+        );
+    }
+
+    #[test]
+    fn force_clears_parent_when_from_is_none() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["branch", "topic"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), false)
+            .unwrap();
+        repo.keeper().create("feature", None, true).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "the force path clears the parent when `from` is not given"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            Some(
+                git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "refs/remotes/origin/HEAD"]))
+                    .unwrap()
+            ),
+            "the force path rewrites the base commit"
+        );
+    }
+}
+
+#[cfg(test)]
+mod commits_in_range_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn commits_in_range_is_empty_when_from_equals_to() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+
+        let gk = repo.keeper();
+        let commits: Vec<_> = gk.commits_in_range("HEAD", "HEAD").unwrap().collect();
+        assert!(commits.is_empty(), "range with from == to must be empty");
+    }
+
+    #[test]
+    fn commits_in_range_lists_only_commits_unique_to_to_newest_first() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+        repo.write_file("c.txt", "3");
+        repo.commit_all("third");
+        // `commits_in_range` only accepts full refnames, so mark the start
+        // of the range with a branch.
+        repo.git_run(&["branch", "base", "HEAD~3"]);
+
+        let gk = repo.keeper();
+        let summaries: Vec<String> = gk
+            .commits_in_range("refs/heads/base", "HEAD")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(summaries, vec!["third", "second", "first"]);
+    }
+
+    #[test]
+    fn commits_in_range_excludes_commits_only_on_from() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["switch", "-q", "-c", "side"]);
+        repo.write_file("side.txt", "1");
+        repo.commit_all("on side");
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.write_file("main.txt", "1");
+        repo.commit_all("on main");
+
+        let gk = repo.keeper();
+        let only_on_main: Vec<String> = gk
+            .commits_in_range("refs/heads/side", "refs/heads/main")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(only_on_main, vec!["on main"]);
+
+        let only_on_side: Vec<String> = gk
+            .commits_in_range("refs/heads/main", "refs/heads/side")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(only_on_side, vec!["on side"]);
+    }
+
+    #[test]
+    fn commits_in_range_errors_when_refname_does_not_exist() {
+        let repo = TestRepo::new("main");
+        assert!(
+            repo.keeper()
+                .commits_in_range("worktrees/nonexistent/HEAD", "HEAD")
+                .is_err()
+        );
+        assert!(
+            repo.keeper()
+                .commits_in_range("refs/remotes/origin/HEAD", "HEAD")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn commits_in_range_with_worktree_ref() {
+        let repo = TestRepo::new("main");
+        let wt = repo.add_worktree("wta");
+        let wt_str = wt.to_str().unwrap();
+        repo.git_run(&["-C", wt_str, "commit", "--allow-empty", "-q", "-m", "extra"]);
+
+        let gk = repo.keeper();
+        let commits: Vec<_> = gk
+            .commits_in_range("HEAD", "worktrees/wta/HEAD")
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(
+            commits[0].summary().unwrap().expect("commit has a summary"),
+            "extra"
+        );
+    }
+}
+
+#[cfg(test)]
+mod default_remote_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn discovers_a_single_remote_that_is_not_named_origin() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "upstream");
+    }
+
+    #[test]
+    fn prefers_origin_when_several_remotes_have_a_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.add_remote("origin", "main");
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "origin");
+    }
+
+    #[test]
+    fn branch_upstream_wins() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["config", "branch.main.remote", "upstream"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "upstream",
+            "the current branch's upstream wins over the repository-level signals"
+        );
+    }
+
+    #[test]
+    fn push_default_wins_over_default_branch_refs() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["config", "remote.pushDefault", "upstream"]);
+
+        assert_eq!(repo.keeper().default_remote().unwrap(), "upstream");
+    }
+
+    #[test]
+    fn errors_when_there_are_no_remotes() {
+        let repo = TestRepo::new("main");
+
+        assert!(repo.keeper().default_remote().is_err());
+    }
+
+    #[test]
+    fn errors_when_no_signal_applies() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("one", "main");
+        repo.add_remote("two", "main");
+        repo.git_run(&["remote", "set-head", "--delete", "one"]);
+        repo.git_run(&["remote", "set-head", "--delete", "two"]);
+
+        assert!(repo.keeper().default_remote().is_err());
+    }
+
+    #[test]
+    fn worktree_considers_its_own_branch_not_the_main_worktrees() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.add_remote("upstream", "main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+
+        repo.git_run(&["config", "branch.main.remote", "upstream"]);
+        repo.git_run(&["config", "branch.feature.remote", "origin"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "upstream",
+            "the main worktree's current branch decides its default remote"
+        );
+        assert_eq!(
+            wt.default_remote().unwrap(),
+            "origin",
+            "the worktree's own branch decides its default remote"
+        );
+    }
+
+    #[test]
+    fn detached_main_worktree_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.git_run(&["switch", "--detach"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "origin",
+            "with no branch, the repository-level signals decide"
+        );
+    }
+
+    #[test]
+    fn detached_worktree_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        let wt = repo.keeper().create("feature", None, false).unwrap();
+        repo.git_run(&["-C", wt.path().to_str().unwrap(), "switch", "--detach"]);
+
+        assert_eq!(
+            wt.default_remote().unwrap(),
+            "origin",
+            "with no branch, the repository-level signals decide"
+        );
+    }
+
+    #[test]
+    fn unborn_head_falls_back_to_repository_signals() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.git_run(&["update-ref", "-d", "refs/heads/main"]);
+
+        assert_eq!(
+            repo.keeper().default_remote().unwrap(),
+            "origin",
+            "with no commits yet, the repository-level signals decide"
+        );
+    }
+}
+
+#[cfg(test)]
+mod parent_metadata_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn parent_round_trips() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        assert_eq!(gk.parent("feature").unwrap(), None);
+
+        gk.set_parent("feature", Some("main")).unwrap();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
+
+        gk.set_parent("feature", Some("other")).unwrap();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("other"));
+
+        gk.set_parent("feature", None).unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn set_parent_unset_is_noop() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        gk.set_parent("feature", None).unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn base_commit_round_trips() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        let gk = repo.keeper();
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+
+        gk.set_base_commit("feature", oid).unwrap();
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
+
+        repo.write_file("b.txt", "2");
+        repo.commit_all("third");
+        let other = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+        gk.set_base_commit("feature", other).unwrap();
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(other));
+
+        gk.set_parent("feature", Some("main")).unwrap();
+        gk.clear_parent_metadata("feature").unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn clear_parent_metadata_noop_when_absent() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        gk.clear_parent_metadata("feature").unwrap();
+        assert_eq!(gk.parent("feature").unwrap(), None);
+        assert_eq!(gk.base_commit("feature").unwrap(), None);
+    }
+
+    #[test]
+    fn metadata_survives_reopen() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        {
+            let gk = repo.keeper();
+            gk.set_parent("feature", Some("main")).unwrap();
+            gk.set_base_commit("feature", oid).unwrap();
+        }
+
+        let gk = repo.keeper();
+        assert_eq!(gk.parent("feature").unwrap().as_deref(), Some("main"));
+        assert_eq!(gk.base_commit("feature").unwrap(), Some(oid));
+    }
+
+    #[test]
+    fn slashed_branch_name_stored_as_is() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("second");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        let gk = repo.keeper();
+        gk.set_parent("feature/foo", Some("main")).unwrap();
+        assert_eq!(gk.parent("feature/foo").unwrap().as_deref(), Some("main"));
+        gk.set_base_commit("feature/foo", oid).unwrap();
+        assert_eq!(gk.base_commit("feature/foo").unwrap(), Some(oid));
+    }
+
+    #[test]
+    fn invalid_base_commit_is_an_error() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["config", "branch.feature.gk-base-commit", "not-an-oid"]);
+
+        let gk = repo.keeper();
+        let err = gk.base_commit("feature").unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::Invalid);
+    }
+
+    const IN_CHILD_MARKER: &str = "GITKEEPER_TEST_IN_CHILD";
+
+    // Runs `body` in a re-exec'd child with `HOME` and `XDG_CONFIG_HOME`
+    // pointed at fresh temp dirs, so global-config writes land somewhere
+    // observable instead of the real `~/.gitconfig`. The environment is
+    // deliberately not mutated in-process: `set_var` is `unsafe` in edition
+    // 2024, it races with the other tests running in parallel threads, and
+    // libgit2 caches sysdir state.
+    fn run_with_clean_global_config(test_name: &str, body: impl FnOnce()) {
+        if std::env::var_os(IN_CHILD_MARKER).is_some() {
+            body();
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args(["--exact", test_name])
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .env(IN_CHILD_MARKER, "1")
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn child test `{test_name}`: {e}"));
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test `{test_name}` failed:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+        // Guard against the child silently running zero tests (e.g. a stale
+        // `test_name` after a rename): require that exactly one test passed.
+        assert!(
+            stdout.contains("1 passed;"),
+            "child test `{test_name}` did not run:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn writes_land_in_local_config() {
+        run_with_clean_global_config(
+            "gitkeeper::parent_metadata_tests::writes_land_in_local_config",
+            || {
+                let repo = TestRepo::new("main");
+                let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+                let oid_str = oid.to_string();
+                let gk = repo.keeper();
+
+                gk.set_parent("feature", Some("main")).unwrap();
+                gk.set_base_commit("feature", oid).unwrap();
+
+                let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
+                assert!(
+                    local.contains("gk-parent = main"),
+                    "local config is missing `gk-parent`:\n{local}"
+                );
+                assert!(
+                    local.contains(&format!("gk-base-commit = {oid_str}")),
+                    "local config is missing `gk-base-commit`:\n{local}"
+                );
+
+                let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+                let xdg = std::path::PathBuf::from(std::env::var("XDG_CONFIG_HOME").unwrap());
+                assert!(
+                    !home.join(".gitconfig").exists(),
+                    "`$HOME/.gitconfig` was created"
+                );
+                assert!(
+                    !xdg.join("git/config").exists(),
+                    "`$XDG_CONFIG_HOME/git/config` was created"
+                );
+
+                gk.set_parent("feature", None).unwrap();
+                let local = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
+                assert!(
+                    !local.contains("gk-parent"),
+                    "`gk-parent` is still present after unset:\n{local}"
+                );
+                assert_eq!(gk.parent("feature").unwrap(), None);
+            },
+        );
+    }
+
+    #[test]
+    fn local_write_shadows_global_value() {
+        run_with_clean_global_config(
+            "gitkeeper::parent_metadata_tests::local_write_shadows_global_value",
+            || {
+                let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+                std::fs::write(
+                    home.join(".gitconfig"),
+                    "[branch \"feature\"]\n\tgk-parent = global-parent\n",
+                )
+                .unwrap();
+
+                let repo = TestRepo::new("main");
+                let gk = repo.keeper();
+
+                gk.set_parent("feature", Some("local-parent")).unwrap();
+
+                assert_eq!(
+                    gk.parent("feature").unwrap().as_deref(),
+                    Some("local-parent"),
+                    "the local write did not shadow the global value"
+                );
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod parent_ref_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn no_parent_is_none() {
+        let repo = TestRepo::new("main");
+
+        // No remote is configured at all, so this also pins that resolving a
+        // branch without a recorded parent never consults one.
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap(),
+            None,
+            "a branch based on the default branch has no parent ref"
+        );
+    }
+
+    #[test]
+    fn resolves_local_parent() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["branch", "topic"]);
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/heads/topic"),
+            "a parent that exists locally resolves to the local branch; no remote is \
+             configured, so the local hit must come before any remote lookup"
+        );
+    }
+
+    #[test]
+    fn resolves_remote_only_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main"); // no remote named `origin`
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+        repo.git_run(&["branch", "-D", "topic"]); // only the remote copy remains
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/remotes/upstream/topic"),
+            "a parent that exists only on the default remote resolves there"
+        );
+    }
+
+    #[test]
+    fn missing_parent_names_the_branch_and_parent() {
+        let mut repo = TestRepo::new("main");
+        // A default remote exists, so the failure is about the missing parent
+        // and not about a missing remote.
+        repo.add_origin("main");
+        repo.keeper().set_parent("feature", Some("ghost")).unwrap();
+
+        let err = repo.keeper().parent_ref("feature").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "a parent found nowhere must be reported with NotFound"
+        );
+        let message = err.message();
+        for expected in ["feature", "ghost"] {
+            assert!(
+                message.contains(expected),
+                "the missing-parent error must mention `{expected}`, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_parent_wins_over_remote_of_same_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("upstream", "main");
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+
+        repo.write_file("local-only.txt", "unpushed");
+        repo.commit_all("unpushed local commit");
+        repo.git_run(&["branch", "-f", "topic", "HEAD"]);
+        repo.keeper().set_parent("feature", Some("topic")).unwrap();
+
+        assert_eq!(
+            repo.keeper().parent_ref("feature").unwrap().as_deref(),
+            Some("refs/heads/topic"),
+            "the local branch wins over the remote branch of the same name, which points \
+             at a different commit"
+        );
+    }
+}
+
+#[cfg(test)]
+mod children_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn chain_returns_only_direct_children() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("A").unwrap(),
+            vec!["B".to_string()],
+            "B is stacked directly on A"
+        );
+        assert_eq!(
+            repo.keeper().children("B").unwrap(),
+            vec!["C".to_string()],
+            "C is stacked directly on B"
+        );
+        assert_eq!(
+            repo.keeper().children("C").unwrap(),
+            Vec::<String>::new(),
+            "C has no children stacked on it"
+        );
+    }
+
+    #[test]
+    fn managed_branch_without_children_is_empty() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().children("feature").unwrap(),
+            Vec::<String>::new(),
+            "a leaf branch has nothing stacked on it"
+        );
+    }
+
+    #[test]
+    fn unmanaged_branch_is_empty() {
+        let repo = TestRepo::new("main");
+
+        assert_eq!(
+            repo.keeper().children("ghost").unwrap(),
+            Vec::<String>::new(),
+            "a branch that is not managed at all yields an empty Vec, not an error"
+        );
+    }
+
+    #[test]
+    fn stale_parent_without_worktree_is_ignored() {
+        let repo = TestRepo::new("main");
+        repo.keeper().set_parent("ghost", Some("main")).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "a gk-parent for a branch with no managed worktree is not a live child"
+        );
+    }
+
+    #[test]
+    fn slashed_child_name_is_found() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature/nested", Some("main"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            vec!["feature/nested".to_string()],
+            "the branch name keeps its `/`, not the mangled worktree name \
+             `feature-nested`"
+        );
+    }
+
+    #[test]
+    fn children_are_sorted() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("zeta", Some("main"), false).unwrap();
+        repo.keeper().create("alpha", Some("main"), false).unwrap();
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()],
+            "children are sorted by name, not creation or iteration order"
+        );
+    }
+
+    #[test]
+    fn detached_managed_worktree_is_skipped() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+        repo.git_run(&["-C", ".git/gitkeeper/feature", "checkout", "-q", "--detach"]);
+
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "a detached managed worktree is skipped, not a confusing failure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remove_reparent_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn removing_a_middle_branch_reparents_its_child() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+        let c_base = repo.keeper().base_commit("C").unwrap();
+
+        repo.keeper().remove_and_reparent("B", false).unwrap();
+
+        assert!(!repo.has_branch("B"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("A".to_string()),
+            "C is reparented to the removed branch's own parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("C").unwrap(),
+            c_base,
+            "C's base commit is a bookmark in its own history and is kept"
+        );
+        assert_eq!(
+            repo.keeper().children("A").unwrap(),
+            vec!["C".to_string()],
+            "C is now stacked directly on A"
+        );
+    }
+
+    #[test]
+    fn removing_a_branch_without_a_parent_unsets_its_children_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        let b_base = repo.keeper().base_commit("B").unwrap();
+
+        repo.keeper().remove_and_reparent("A", false).unwrap();
+
+        assert!(!repo.has_branch("A"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("B").unwrap(),
+            None,
+            "B's parent is unset, so B falls back to the default branch"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("B").unwrap(),
+            b_base,
+            "B's base commit is kept"
+        );
+    }
+
+    #[test]
+    fn removing_a_childless_branch_writes_no_metadata() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("other", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("feature", Some("main"), false)
+            .unwrap();
+        let other_parent = repo.keeper().parent("other").unwrap();
+        let other_base = repo.keeper().base_commit("other").unwrap();
+
+        repo.keeper().remove_and_reparent("feature", false).unwrap();
+
+        assert!(!repo.has_branch("feature"), "the removed branch is gone");
+        assert_eq!(
+            repo.keeper().parent("feature").unwrap(),
+            None,
+            "deleting the branch removed its whole config section"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("feature").unwrap(),
+            None,
+            "the branch's base commit is gone with it"
+        );
+        assert_eq!(
+            repo.keeper().parent("other").unwrap(),
+            other_parent,
+            "a sibling's metadata is untouched"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("other").unwrap(),
+            other_base,
+            "a sibling's base commit is untouched"
+        );
+    }
+
+    #[test]
+    fn a_dirty_worktree_without_force_leaves_children_untouched() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("A", Some("main"), false).unwrap();
+        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("C", Some("B"), false).unwrap();
+        let c_base = repo.keeper().base_commit("C").unwrap();
+        repo.write_file(".git/gitkeeper/B/dirty.txt", "x");
+
+        let err = repo.keeper().remove_and_reparent("B", false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::GenericError);
+        assert!(repo.has_branch("B"), "the refused removal leaves B alone");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("B".to_string()),
+            "C still points at B, which still exists"
+        );
+        assert_eq!(repo.keeper().base_commit("C").unwrap(), c_base);
+
+        repo.keeper().remove_and_reparent("B", true).unwrap();
+
+        assert!(!repo.has_branch("B"), "the forced removal succeeds");
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("A".to_string()),
+            "the force path reaches the same reparenting"
+        );
+    }
+
+    #[test]
+    fn a_missing_managed_worktree_is_a_not_found_error() {
+        let repo = TestRepo::new("main");
+
+        let err = repo
+            .keeper()
+            .remove_and_reparent("ghost", false)
+            .unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert_eq!(
+            repo.keeper().children("main").unwrap(),
+            Vec::<String>::new(),
+            "nothing changed: no panic, no config writes"
+        );
+    }
+
+    #[test]
+    fn one_failure_does_not_stop_the_others() {
+        let repo = TestRepo::new("main");
+        repo.keeper().create("bad", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("badchild", Some("bad"), false)
+            .unwrap();
+        repo.keeper().create("good", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("goodchild", Some("good"), false)
+            .unwrap();
+        let goodchild_base = repo.keeper().base_commit("goodchild").unwrap();
+        repo.write_file(".git/gitkeeper/bad/dirty.txt", "x");
+
+        let err = repo.keeper().remove_and_reparent("bad", false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::GenericError);
+        assert_eq!(
+            repo.keeper().parent("badchild").unwrap(),
+            Some("bad".to_string()),
+            "the failed removal leaves its child pointing at the branch that survives"
+        );
+
+        repo.keeper().remove_and_reparent("good", false).unwrap();
+
+        assert!(!repo.has_branch("good"));
+        assert_eq!(
+            repo.keeper().parent("goodchild").unwrap(),
+            Some("main".to_string()),
+            "goodchild is reparented to good's parent"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("goodchild").unwrap(),
+            goodchild_base,
+            "goodchild's base commit is kept"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use crate::testutil::TestRepo;
+
+    fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
+        repo.git_run(&["switch", "-q", "-c", "advance", base]);
+        repo.write_file(file, "remote content");
+        // Stage only the new file: `commit_all` would also sweep in any
+        // uncommitted changes the test has left in the working tree.
+        repo.git_run(&["add", file]);
+        repo.git_run(&["commit", "-q", "-m", msg]);
+        repo.git_run(&["push", "-q", "origin", "advance:refs/heads/main"]);
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.git_run(&["branch", "-q", "-D", "advance"]);
+    }
+
+    #[test]
+    fn pull_fast_forward_updates_branch_and_worktree() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch is fast-forwarded to origin/main"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch actually moved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the worktree is synced to the new head"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "remote commit\ninitial",
+            "the history is the remote's, with nothing replayed on top"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_rebase_diverged_history() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        // A remote commit on top of the base commit, not the local one.
+        advance_remote(&repo, "main~1", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "local commit\nremote commit\ninitial",
+            "the local commit is replayed on top of the remote commit"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the local commit is rebased into a new commit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("local.txt")).unwrap(),
+            "local content",
+            "the local change survives the rebase"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the remote change is present"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_autostash_restores_uncommitted_changes() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
+        std::fs::write(repo.path().join("untracked.txt"), "leave me").unwrap();
+
+        advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "## WIP (uncommitted)",
+            "the stashed change is restored to the worktree"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("untracked.txt")).unwrap(),
+            "leave me",
+            "untracked files are left in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("remote.txt")).unwrap(),
+            "remote content",
+            "the remote commit is applied"
+        );
+        assert!(
+            repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash is popped, leaving an empty stash list"
+        );
+        let status = repo.git_stdout(&["status", "--porcelain"]);
+        assert!(
+            status.lines().any(|line| line.ends_with("README.md")),
+            "the restored change shows as a modification, status: {status:?}"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_aborts_and_restores_state() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "a conflicting rebase must fail"
+        );
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "local content",
+            "the worktree is restored"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+        assert!(
+            !repo.path().join(".git/rebase-apply").exists()
+                && !repo.path().join(".git/rebase-merge").exists(),
+            "no rebase state is left behind"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_with_dirty_tree_restores_stash() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.path().join("README.md"), "## WIP (uncommitted)").unwrap();
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "a conflicting rebase must fail"
+        );
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "local content",
+            "the worktree is restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "## WIP (uncommitted)",
+            "the stashed change is restored to the worktree"
+        );
+        assert!(
+            repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash is popped back on failure"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_no_upstream_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "-q", "-c", "feature"]);
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        assert!(
+            err.to_string().contains("no upstream branch"),
+            "the error names the missing upstream, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_detached() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "--detach"]);
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("detached"),
+            "the error explains the detached head, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pull_errors_when_no_remote() {
+        let repo = TestRepo::new("main"); // no origin
+        let mut keeper = repo.keeper();
+        assert!(
+            keeper.pull("origin").is_err(),
+            "with no origin there is nothing to pull from"
+        );
+    }
+
+    #[test]
+    fn pull_noop_when_up_to_date() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "nothing moves when the branch is up to date"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is untouched"
+        );
+    }
+
+    #[test]
+    fn pull_noop_when_local_ahead() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin").unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "a branch ahead of its upstream is up to date and left untouched"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "local commit\ninitial",
+            "the local commit is not needlessly rebased"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is untouched"
+        );
+    }
+}
