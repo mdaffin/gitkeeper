@@ -6,14 +6,17 @@ use std::process::Command;
 
 pub struct TestRepo {
     tmp: tempfile::TempDir,
+    path: PathBuf,
     origins: Vec<tempfile::TempDir>,
 }
 
 impl TestRepo {
     pub fn new(default_branch: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
         let repo = TestRepo {
             tmp,
+            path,
             origins: Vec::new(),
         };
 
@@ -28,7 +31,7 @@ impl TestRepo {
     }
 
     pub fn write_file(&self, file: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
-        std::fs::write(self.tmp.path().join(file), contents).unwrap();
+        std::fs::write(self.path.join(file), contents).unwrap();
     }
 
     pub fn commit_all(&self, msg: impl AsRef<str>) {
@@ -37,7 +40,7 @@ impl TestRepo {
     }
 
     pub fn path(&self) -> &Path {
-        self.tmp.path()
+        &self.path
     }
 
     pub fn keeper(&self) -> GitKeeper {
@@ -47,7 +50,7 @@ impl TestRepo {
     pub fn git_run(&self, args: &[&str]) {
         let output = Command::new("git")
             .args(args)
-            .current_dir(self.tmp.path())
+            .current_dir(&self.path)
             .output()
             .expect("failed to spawn git");
         assert!(
@@ -61,7 +64,7 @@ impl TestRepo {
     pub fn git_stdout(&self, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
-            .current_dir(self.tmp.path())
+            .current_dir(&self.path)
             .output()
             .expect("failed to spawn git");
         assert!(
@@ -81,7 +84,7 @@ impl TestRepo {
                 "--quiet",
                 &format!("refs/heads/{name}"),
             ])
-            .current_dir(self.tmp.path())
+            .current_dir(&self.path)
             .output()
             .expect("failed to spawn git")
             .status
