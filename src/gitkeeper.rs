@@ -218,19 +218,27 @@ impl GitKeeper {
     /// Iterator over commits reachable from `to` but not from `from` — the
     /// equivalent of `git log <from>..<to>`.
     ///
-    /// `from` and `to` must be full refnames (e.g. `refs/heads/main`,
-    /// `HEAD`), not revision syntax like `HEAD~3` or shorthand branch names.
+    /// `from` and `to` are full refnames or commit oids, not revision syntax
+    /// like `HEAD~3` or shorthand branch names.
     pub fn commits_in_range<'repo>(
         &'repo self,
         from: &str,
         to: &str,
     ) -> Result<impl Iterator<Item = Result<git2::Commit<'repo>>>> {
-        let from = self.inner.refname_to_id(from)?;
-        let to = self.inner.refname_to_id(to)?;
+        let from = self.rev_to_id(from)?;
+        let to = self.rev_to_id(to)?;
         let mut walk = self.inner.revwalk()?;
         walk.push(to)?;
         walk.hide(from)?;
         Ok(walk.map(move |oid| self.inner.find_commit(oid?)))
+    }
+
+    /// Resolve a refname or commit oid to a commit id; a refname wins.
+    fn rev_to_id(&self, rev: &str) -> Result<git2::Oid> {
+        match self.inner.refname_to_id(rev) {
+            Ok(id) => Ok(id),
+            Err(err) => git2::Oid::from_str(rev).map_err(|_| err),
+        }
     }
 
     /// The name of the branch `branch` is stacked on, from the config key
@@ -1225,8 +1233,7 @@ mod commits_in_range_tests {
         repo.commit_all("second");
         repo.write_file("c.txt", "3");
         repo.commit_all("third");
-        // `commits_in_range` only accepts full refnames, so mark the start
-        // of the range with a branch.
+        // Mark the start of the range with a branch.
         repo.git_run(&["branch", "base", "HEAD~3"]);
 
         let gk = repo.keeper();
@@ -1315,6 +1322,31 @@ mod commits_in_range_tests {
             commits[0].summary().unwrap().expect("commit has a summary"),
             "extra"
         );
+    }
+
+    #[test]
+    fn commits_in_range_accepts_a_commit_oid_as_the_start() {
+        let repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        // A recorded base commit is an oid, not a refname.
+        let base = repo.git_stdout(&["rev-parse", "HEAD"]);
+        repo.write_file("b.txt", "2");
+        repo.commit_all("second");
+
+        let gk = repo.keeper();
+        let summaries: Vec<String> = gk
+            .commits_in_range(&base, "HEAD")
+            .unwrap()
+            .map(|c| {
+                c.unwrap()
+                    .summary()
+                    .unwrap()
+                    .expect("commit has a summary")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(summaries, vec!["second"]);
     }
 }
 

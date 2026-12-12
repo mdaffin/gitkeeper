@@ -52,7 +52,7 @@ fn status(
     // The main branch is not meant to be pushed, so its push state is not
     // reported.
     let notes = branch_notes(repo.is_dirty()?, repo.sync_status(&main_remote)?, false);
-    println!("{}", header(&repo.current_branch()?, &notes));
+    println!("{}", header(&repo.current_branch()?, &notes, None));
     print_commits(&repo, &remote_head, "HEAD")?;
 
     // TODO fetch PR status and other branch details
@@ -66,17 +66,34 @@ fn status(
             // branch remote, the same remote `gk push` would push to.
             None => worktree.default_remote()?,
         };
+        // The checked-out branch, if any; a detached HEAD has none.
+        let branch = match worktree.branch() {
+            Ok(branch) => branch.name()?.map(str::to_string),
+            Err(err) if err.code() == git2::ErrorCode::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        // The branch this one is stacked on, if any.
+        let parent = match &branch {
+            Some(branch) => repo.parent(branch)?,
+            None => None,
+        };
+        // Show only the branch's own commits: from its recorded base commit
+        // to its head, or the remote head without one.
+        let base = match &branch {
+            Some(branch) => repo.base_commit(branch)?,
+            None => None,
+        };
+        let from = match base {
+            Some(base) => base.to_string(),
+            None => remote_head.clone(),
+        };
         let notes = branch_notes(
             worktree.is_dirty()?,
             worktree.sync_status(&worktree_remote)?,
             true,
         );
-        println!("\n{}", header(worktree_name, &notes));
-        print_commits(
-            &repo,
-            &remote_head,
-            &format!("worktrees/{worktree_name}/HEAD"),
-        )?;
+        println!("\n{}", header(worktree_name, &notes, parent.as_deref()));
+        print_commits(&repo, &from, &format!("worktrees/{worktree_name}/HEAD"))?;
     }
 
     Ok(())
@@ -479,19 +496,23 @@ impl Note {
     }
 }
 
-/// A section header of the status output: `==== branch [note, ...] ====` with
-/// the branch name in bold and each note in its color.
-fn header(branch: &str, notes: &[Note]) -> String {
-    if notes.is_empty() {
-        format!("==== {} ====", color::bold(branch))
-    } else {
+/// A section header of the status output: `==== branch [note, ...] (from
+/// parent) ====`, the branch in bold and each note in its color.
+fn header(branch: &str, notes: &[Note], parent: Option<&str>) -> String {
+    let mut header = format!("==== {}", color::bold(branch));
+    if !notes.is_empty() {
         let notes = notes
             .iter()
             .map(Note::rendered)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("==== {} [{}] ====", color::bold(branch), notes)
+        header.push_str(&format!(" [{notes}]"));
     }
+    if let Some(parent) = parent {
+        header.push_str(&format!(" (from {parent})"));
+    }
+    header.push_str(" ====");
+    header
 }
 
 /// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
@@ -764,11 +785,21 @@ mod tests {
     #[test]
     fn header_keeps_the_plain_layout_when_color_is_disabled() {
         console::set_colors_enabled(false);
-        assert_eq!(header("main", &[]), "==== main ====");
+        assert_eq!(header("main", &[], None), "==== main ====");
         assert_eq!(
-            header("bar", &[Note::Dirty, Note::Ahead(1), Note::Behind(2)]),
+            header("bar", &[Note::Dirty, Note::Ahead(1), Note::Behind(2)], None),
             "==== bar [dirty, ahead 1, behind 2] ===="
         );
+    }
+
+    #[test]
+    fn header_names_the_parent_of_a_stacked_branch() {
+        console::set_colors_enabled(false);
+        assert_eq!(
+            header("bat", &[Note::NotPushed], Some("foo")),
+            "==== bat [not pushed] (from foo) ===="
+        );
+        assert_eq!(header("bat", &[], Some("foo")), "==== bat (from foo) ====");
     }
 
     #[test]
