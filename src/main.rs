@@ -172,8 +172,10 @@ fn cherry_pick(
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), Error> {
-    if push || pr || draft || no_web || stacked_prs {
-        unimplemented!("gk cherry-pick: not yet implemented");
+    if pr || draft || no_web || stacked_prs {
+        unimplemented!(
+            "gk cherry-pick: GitHub pull-request support is not yet implemented; --pr (which implies a push), --draft, --no-web, and --stacked-prs are deferred"
+        );
     }
 
     let repo = GitKeeper::discover(".")?;
@@ -197,8 +199,8 @@ fn cherry_pick(
 
     // Acquire the worktree: create the branch + worktree (base = `--stack`, else
     // the default branch) when `--create-branch` is set, otherwise use the
-    // existing managed worktree. `--force` only applies to the create path; on
-    // its own it is a no-op.
+    // existing managed worktree. `--force` applies to both paths: it recreates
+    // an existing branch on create, and pushes with `--force-with-lease` below.
     let worktree = if create_branch {
         repo.create(&branch, stack.as_deref(), force)?
     } else {
@@ -254,6 +256,18 @@ fn cherry_pick(
     };
 
     worktree.cherry_pick(&commits)?;
+
+    // Push the branch when asked: `--force` makes the push a
+    // `--force-with-lease`, matching the create path above.
+    if push {
+        let remote = worktree.default_remote()?;
+        worktree.push(&remote, force)?;
+        let suffix = if force { " (force)" } else { "" };
+        println!(
+            "{}",
+            color::green(format!("pushed {branch} to {remote}{suffix}"))
+        );
+    }
     Ok(())
 }
 
