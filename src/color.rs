@@ -7,6 +7,8 @@
 //! scheme, one per role:
 //!
 //! - branch names in section headers: bold,
+//! - stack IDs in section headers: dim, as a structural rail that should not
+//!   compete with the bold branch name,
 //! - dirty branches: red,
 //! - commit hashes and branches out of sync with their remote (ahead, behind,
 //!   not pushed): yellow, as in `git log`,
@@ -21,6 +23,11 @@ use console::Style;
 /// Bold — the branch name in a section header like `==== main ====`.
 pub fn bold(text: impl AsRef<str>) -> console::StyledObject<String> {
     Style::new().bold().apply_to(text.as_ref().to_string())
+}
+
+/// Dim — the stack ID prefix in a section header like `==== S1.1 · name ====`.
+pub fn dim(text: impl AsRef<str>) -> console::StyledObject<String> {
+    Style::new().dim().apply_to(text.as_ref().to_string())
 }
 
 /// Red — dirty branches.

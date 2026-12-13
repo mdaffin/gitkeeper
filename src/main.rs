@@ -4,6 +4,8 @@
 //! `gk cherry-pick`.
 #![warn(missing_docs)]
 
+use std::collections::{HashMap, HashSet};
+
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
 use gitkeeper::{BranchState, GitKeeper, PullOutcome};
@@ -52,11 +54,15 @@ fn status(
     // The main branch is not meant to be pushed, so its push state is not
     // reported.
     let notes = branch_notes(repo.is_dirty()?, repo.sync_status(&main_remote)?, false);
-    println!("{}", header(&repo.current_branch()?, &notes, None));
+    println!("{}", header(None, &repo.current_branch()?, &notes));
     print_commits(&repo, &remote_head, "HEAD")?;
 
     // TODO fetch PR status and other branch details
 
+    // Gather every managed worktree into a section before printing anything:
+    // the stack layout needs the whole parent/child picture, not the
+    // iteration order the worktrees happen to come in.
+    let mut sections: Vec<StatusSection> = Vec::new();
     for worktree in repo.managed_worktrees()? {
         let worktree = worktree?;
         let worktree_name = worktree.name()?.unwrap_or_default();
@@ -92,8 +98,36 @@ fn status(
             worktree.sync_status(&worktree_remote)?,
             true,
         );
-        println!("\n{}", header(worktree_name, &notes, parent.as_deref()));
-        print_commits(&repo, &from, &format!("worktrees/{worktree_name}/HEAD"))?;
+        sections.push(StatusSection {
+            // A stacked branch shows under its branch name, matching what
+            // `git branch` lists; a detached worktree has no branch, so it
+            // keeps its worktree name.
+            name: branch.clone().unwrap_or_else(|| worktree_name.to_string()),
+            parent,
+            managed: branch.is_some(),
+            notes,
+            from,
+            head: format!("worktrees/{worktree_name}/HEAD"),
+        });
+    }
+
+    // Order the sections into stacks and solos, then print each under a blank
+    // line.
+    let metas: Vec<SectionMeta> = sections
+        .iter()
+        .map(|section| SectionMeta {
+            name: &section.name,
+            parent: section.parent.as_deref(),
+            managed: section.managed,
+        })
+        .collect();
+    for planned in plan_sections(&metas) {
+        let section = &sections[planned.index];
+        println!(
+            "\n{}",
+            header(planned.id.as_deref(), &section.name, &section.notes)
+        );
+        print_commits(&repo, &section.from, &section.head)?;
     }
 
     Ok(())
@@ -138,29 +172,8 @@ fn cherry_pick(
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), Error> {
-    // Fail loudly on the deferred flags before anything else, so a failing
-    // invocation discovers nothing, prompts for nothing, and creates nothing.
-    let mut deferred: Vec<&str> = Vec::new();
-    if push {
-        deferred.push("--push");
-    }
-    if pr {
-        deferred.push("--pr");
-    }
-    if draft {
-        deferred.push("--draft");
-    }
-    if no_web {
-        deferred.push("--no-web");
-    }
-    if stacked_prs {
-        deferred.push("--stacked-prs");
-    }
-    if !deferred.is_empty() {
-        unimplemented!(
-            "gk cherry-pick: {} not yet implemented; GitHub/PR support is deferred and --push is not wired up; only picking commits onto a branch (-b, -f, -s, -c, and explicit commits) is supported",
-            deferred.join(", ")
-        );
+    if push || pr || draft || no_web || stacked_prs {
+        unimplemented!("gk cherry-pick: not yet implemented");
     }
 
     let repo = GitKeeper::discover(".")?;
@@ -496,10 +509,17 @@ impl Note {
     }
 }
 
-/// A section header of the status output: `==== branch [note, ...] (from
-/// parent) ====`, the branch in bold and each note in its color.
-fn header(branch: &str, notes: &[Note], parent: Option<&str>) -> String {
-    let mut header = format!("==== {}", color::bold(branch));
+/// A section header of the status output. A branch in a multi-branch stack gets
+/// its stack ID as a dim prefix between the `====` rails:
+/// `==== S1.1 · branch [note, ...] ====`. A solo branch and main have no ID:
+/// `==== branch [note, ...] ====`. The branch is bold and each note in its
+/// color.
+fn header(id: Option<&str>, name: &str, notes: &[Note]) -> String {
+    let prefix = match id {
+        Some(id) => format!("{} · ", color::dim(id)),
+        None => String::new(),
+    };
+    let mut header = format!("==== {prefix}{}", color::bold(name));
     if !notes.is_empty() {
         let notes = notes
             .iter()
@@ -508,11 +528,217 @@ fn header(branch: &str, notes: &[Note], parent: Option<&str>) -> String {
             .join(", ");
         header.push_str(&format!(" [{notes}]"));
     }
-    if let Some(parent) = parent {
-        header.push_str(&format!(" (from {parent})"));
-    }
     header.push_str(" ====");
     header
+}
+
+/// One managed worktree's slice of the `status` output, gathered before the
+/// sections are ordered into stacks.
+struct StatusSection {
+    /// The name shown in the header: the checked-out branch name, or the
+    /// worktree name when the HEAD is detached and there is no branch.
+    name: String,
+    /// The branch this one is stacked on, from `gk-parent`, if any.
+    parent: Option<String>,
+    /// Whether the worktree has a checked-out branch. A detached HEAD does not,
+    /// so it carries no parent metadata and prints as a solo section.
+    managed: bool,
+    /// The status notes for the header.
+    notes: Vec<Note>,
+    /// The start of the commit range to show.
+    from: String,
+    /// The ref whose commits are shown, `worktrees/<name>/HEAD`.
+    head: String,
+}
+
+/// The stacking-relevant view of a [`StatusSection`], for [`plan_sections`].
+struct SectionMeta<'a> {
+    /// The section's displayed name: a branch name, or a worktree name.
+    name: &'a str,
+    /// The recorded parent branch name, if any.
+    parent: Option<&'a str>,
+    /// Whether this is a managed branch (has a branch) rather than a detached
+    /// worktree.
+    managed: bool,
+}
+
+/// A section in the ordered `status` output: where it sits and its stack ID.
+struct Planned {
+    /// Index into the input sections this section prints.
+    index: usize,
+    /// The stack ID (`a1`, `a2`, `a2a1`, …) for a branch in a multi-branch
+    /// stack, or `None` for a solo branch, a detached worktree, or main.
+    id: Option<String>,
+}
+
+/// Order the status sections into stacks and solos.
+///
+/// A **stack root** is a managed branch with no recorded parent, or one whose
+/// recorded parent has no managed worktree; its subtree — the root plus every
+/// branch stacked on it, directly or transitively — is one **stack**. Stacks
+/// print depth-first, a branch's section after its parent's, with stacks and
+/// siblings sorted alphabetically by name. A stack of two or more branches gets
+/// lettered IDs: stacks are lettered `a`, `b`, … in root order (solos consume no
+/// letter) and the root is `<letter>1`; a branch's only child continues the
+/// chain by stepping the number up (`a1` → `a2`), while a branch with several
+/// children forks, each child opening a lettered lineage — `a2a1`, `a2b1`, … —
+/// whose own numbers count its chain. Solo branches (a root with no children)
+/// and detached worktrees get no ID.
+///
+/// Solos print before all stacks, keeping the lettered structure contiguous.
+///
+/// `gk-parent` metadata can in principle form a cycle; this never panics — the
+/// depth-first walk stops revisiting a branch, and any branch unreachable from a
+/// root (a cycle member) is broken out and printed as a solo.
+fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
+    // The managed branches, by input index, and the set of their names.
+    let managed: Vec<usize> = (0..metas.len()).filter(|&i| metas[i].managed).collect();
+    let managed_names: HashSet<&str> = managed.iter().map(|&i| metas[i].name).collect();
+
+    // Direct children of each managed branch, keyed by the parent's name and
+    // sorted by the child's name for a deterministic order.
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &i in &managed {
+        if let Some(parent) = metas[i].parent {
+            if managed_names.contains(parent) {
+                children.entry(parent).or_default().push(i);
+            }
+        }
+    }
+    for kids in children.values_mut() {
+        kids.sort_by_key(|&i| metas[i].name);
+    }
+
+    // Stack roots: managed branches with no recorded parent, or whose recorded
+    // parent has no managed worktree.
+    let mut roots: Vec<usize> = managed
+        .iter()
+        .filter(|&&i| match metas[i].parent {
+            None => true,
+            Some(parent) => !managed_names.contains(parent),
+        })
+        .copied()
+        .collect();
+    roots.sort_by_key(|&i| metas[i].name);
+
+    // Reachability from the roots, to break cycles: a branch whose parent chain
+    // never lands on a root is in a cycle and must be printed some other way.
+    let mut reached = HashSet::new();
+    let mut queue: Vec<usize> = roots.clone();
+    while let Some(i) = queue.pop() {
+        if !reached.insert(i) {
+            continue;
+        }
+        if let Some(kids) = children.get(metas[i].name) {
+            queue.extend(kids.iter().copied());
+        }
+    }
+
+    // Solos: roots with no children, branches stranded in a cycle, and detached
+    // worktrees. They print first, sorted by name, with no ID.
+    let mut solos: Vec<usize> = roots
+        .iter()
+        .filter(|&&root| !children.contains_key(metas[root].name))
+        .copied()
+        .collect();
+    solos.extend(managed.iter().filter(|&&i| !reached.contains(&i)).copied());
+    solos.extend((0..metas.len()).filter(|&i| !metas[i].managed));
+    solos.sort_by_key(|&i| metas[i].name);
+
+    let mut planned: Vec<Planned> = Vec::new();
+    for index in solos {
+        planned.push(Planned { index, id: None });
+    }
+
+    // Stacks: roots with children, in root order, each lettered and printed
+    // depth-first. The visited set stops a cycle from recursing forever.
+    let mut visited = HashSet::new();
+    let mut stack = 0;
+    for &root in &roots {
+        if children
+            .get(metas[root].name)
+            .map_or(true, |kids| kids.is_empty())
+        {
+            // A solo root, not a stack: no ID, and it consumes no stack letter.
+            continue;
+        }
+        stack += 1;
+        plan_subtree(
+            root,
+            &nth_letter(stack),
+            1,
+            metas,
+            &children,
+            &mut visited,
+            &mut planned,
+        );
+    }
+
+    planned
+}
+
+/// Append `index`'s subtree to `planned`, depth-first. The branch prints under
+/// the ID `prefix` plus `number`. A single child continues the chain by stepping
+/// the number up; several children fork, each opening a lettered lineage —
+/// `<id>a1`, `<id>b1`, … — numbered from 1. A branch already `visited` is
+/// skipped, breaking any cycle.
+fn plan_subtree(
+    index: usize,
+    prefix: &str,
+    number: usize,
+    metas: &[SectionMeta],
+    children: &HashMap<&str, Vec<usize>>,
+    visited: &mut HashSet<usize>,
+    planned: &mut Vec<Planned>,
+) {
+    if !visited.insert(index) {
+        return;
+    }
+    let id = format!("{prefix}{number}");
+    planned.push(Planned {
+        index,
+        id: Some(id.clone()),
+    });
+    if let Some(kids) = children.get(metas[index].name) {
+        if kids.len() == 1 {
+            // A single child continues the chain: the number steps up.
+            plan_subtree(
+                kids[0],
+                prefix,
+                number + 1,
+                metas,
+                children,
+                visited,
+                planned,
+            );
+        } else {
+            // A fork: each child opens a lettered lineage, numbered from 1.
+            for (position, &kid) in kids.iter().enumerate() {
+                plan_subtree(
+                    kid,
+                    &format!("{id}{}", nth_letter(position + 1)),
+                    1,
+                    metas,
+                    children,
+                    visited,
+                    planned,
+                );
+            }
+        }
+    }
+}
+
+/// The letter label for a 1-based index: 1 → `a`, 26 → `z`, 27 → `aa`, …
+fn nth_letter(index: usize) -> String {
+    let mut label: Vec<char> = Vec::new();
+    let mut n = index;
+    while n > 0 {
+        n -= 1;
+        label.push((b'a' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    label.reverse();
+    label.into_iter().collect()
 }
 
 /// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
@@ -699,7 +925,10 @@ impl From<git2::Error> for Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, branch_notes, header, removal_order, reorder_selected};
+    use super::{
+        Note, SectionMeta, branch_notes, header, nth_letter, plan_sections, removal_order,
+        reorder_selected,
+    };
     use gitkeeper::BranchState;
 
     fn ahead_behind(ahead: usize, behind: usize) -> BranchState {
@@ -785,21 +1014,222 @@ mod tests {
     #[test]
     fn header_keeps_the_plain_layout_when_color_is_disabled() {
         console::set_colors_enabled(false);
-        assert_eq!(header("main", &[], None), "==== main ====");
+        assert_eq!(header(None, "main", &[]), "==== main ====");
         assert_eq!(
-            header("bar", &[Note::Dirty, Note::Ahead(1), Note::Behind(2)], None),
+            header(None, "bar", &[Note::Dirty, Note::Ahead(1), Note::Behind(2)]),
             "==== bar [dirty, ahead 1, behind 2] ===="
         );
     }
 
     #[test]
-    fn header_names_the_parent_of_a_stacked_branch() {
+    fn header_prefixes_a_stack_id_between_the_rails() {
         console::set_colors_enabled(false);
         assert_eq!(
-            header("bat", &[Note::NotPushed], Some("foo")),
-            "==== bat [not pushed] (from foo) ===="
+            header(Some("a2a1"), "feat/logging", &[Note::NotPushed]),
+            "==== a2a1 · feat/logging [not pushed] ===="
         );
-        assert_eq!(header("bat", &[], Some("foo")), "==== bat (from foo) ====");
+        assert_eq!(
+            header(Some("b1"), "refactor/config", &[]),
+            "==== b1 · refactor/config ===="
+        );
+    }
+
+    /// Run `plan_sections` over `(name, parent, managed)` triples and report the
+    /// resulting `(name, id)` pairs in print order.
+    fn plan(input: &[(&str, Option<&str>, bool)]) -> Vec<(String, Option<String>)> {
+        let metas: Vec<SectionMeta> = input
+            .iter()
+            .copied()
+            .map(|(name, parent, managed)| SectionMeta {
+                name,
+                parent,
+                managed,
+            })
+            .collect();
+        plan_sections(&metas)
+            .iter()
+            .map(|p| (input[p.index].0.to_string(), p.id.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_steps_the_number_up() {
+        let planned = plan(&[
+            ("fix", None, true),
+            ("feat", Some("fix"), true),
+            ("test", Some("feat"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("fix".to_string(), Some("a1".to_string())),
+                ("feat".to_string(), Some("a2".to_string())),
+                ("test".to_string(), Some("a3".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn solos_print_before_stacks_and_carry_no_id() {
+        let planned = plan(&[
+            ("beta", None, true),
+            ("gamma", Some("beta"), true),
+            ("alpha", None, true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("alpha".to_string(), None),
+                ("beta".to_string(), Some("a1".to_string())),
+                ("gamma".to_string(), Some("a2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn stack_letters_skip_solos() {
+        let planned = plan(&[
+            ("m-stack", None, true),
+            ("m-child", Some("m-stack"), true),
+            ("a-solo", None, true),
+            ("z-solo", None, true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("a-solo".to_string(), None),
+                ("z-solo".to_string(), None),
+                ("m-stack".to_string(), Some("a1".to_string())),
+                ("m-child".to_string(), Some("a2".to_string())),
+            ],
+            "the only multi-branch stack is stack a even though two solos print before it"
+        );
+    }
+
+    #[test]
+    fn a_fork_letters_children_in_alphabetical_order() {
+        let planned = plan(&[
+            ("root", None, true),
+            ("child-b", Some("root"), true),
+            ("child-a", Some("root"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("root".to_string(), Some("a1".to_string())),
+                ("child-a".to_string(), Some("a1a1".to_string())),
+                ("child-b".to_string(), Some("a1b1".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn detached_worktrees_print_as_solos() {
+        let planned = plan(&[
+            ("stackroot", None, true),
+            ("stackchild", Some("stackroot"), true),
+            ("detached-wt", None, false),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("detached-wt".to_string(), None),
+                ("stackroot".to_string(), Some("a1".to_string())),
+                ("stackchild".to_string(), Some("a2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_branch_stacked_on_an_unmanaged_parent_is_a_root() {
+        let planned = plan(&[
+            ("child", Some("vendor"), true),
+            ("grandchild", Some("child"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("child".to_string(), Some("a1".to_string())),
+                ("grandchild".to_string(), Some("a2".to_string())),
+            ],
+            "`vendor` has no managed worktree, so `child` roots its own stack"
+        );
+    }
+
+    #[test]
+    fn cycles_break_without_panicking_and_every_branch_prints() {
+        let planned = plan(&[
+            ("root", None, true),
+            ("rootchild", Some("root"), true),
+            ("cyc-a", Some("cyc-b"), true),
+            ("cyc-b", Some("cyc-a"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("cyc-a".to_string(), None),
+                ("cyc-b".to_string(), None),
+                ("root".to_string(), Some("a1".to_string())),
+                ("rootchild".to_string(), Some("a2".to_string())),
+            ],
+            "the cycle members are broken out as solos; the stack is unaffected"
+        );
+    }
+
+    #[test]
+    fn a_fork_opens_a_lettered_lineage() {
+        let planned = plan(&[
+            ("root", None, true),
+            ("n2", Some("root"), true),
+            ("n3", Some("n2"), true),
+            ("n4", Some("n3"), true),
+            ("fork-a", Some("n4"), true),
+            ("fork-b", Some("n4"), true),
+            ("b-chain", Some("fork-b"), true),
+            ("b2-fork-a", Some("b-chain"), true),
+            ("b2-fork-b", Some("b-chain"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("root".to_string(), Some("a1".to_string())),
+                ("n2".to_string(), Some("a2".to_string())),
+                ("n3".to_string(), Some("a3".to_string())),
+                ("n4".to_string(), Some("a4".to_string())),
+                ("fork-a".to_string(), Some("a4a1".to_string())),
+                ("fork-b".to_string(), Some("a4b1".to_string())),
+                ("b-chain".to_string(), Some("a4b2".to_string())),
+                ("b2-fork-a".to_string(), Some("a4b2a1".to_string())),
+                ("b2-fork-b".to_string(), Some("a4b2b1".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn stacks_are_lettered_in_root_order() {
+        let planned = plan(&[
+            ("z-root", None, true),
+            ("z-child", Some("z-root"), true),
+            ("a-root", None, true),
+            ("a-child", Some("a-root"), true),
+        ]);
+        assert_eq!(
+            planned,
+            vec![
+                ("a-root".to_string(), Some("a1".to_string())),
+                ("a-child".to_string(), Some("a2".to_string())),
+                ("z-root".to_string(), Some("b1".to_string())),
+                ("z-child".to_string(), Some("b2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn letter_labels_run_a_to_z_then_double() {
+        assert_eq!(nth_letter(1), "a");
+        assert_eq!(nth_letter(26), "z");
+        assert_eq!(nth_letter(27), "aa");
+        assert_eq!(nth_letter(28), "ab");
     }
 
     #[test]

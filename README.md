@@ -167,7 +167,9 @@ commits from it, so they track changes, amend, and merges on main.
 ### `gk status`
 
 Show all gitkeeper worktrees and which commits each one holds, with short notes on
-whether it is uncommitted, ahead/behind its remote branch, and the state of its PR.
+whether it is uncommitted, ahead/behind its remote branch, and the state of its PR. Stacked
+branches print grouped under their parents, each multi-branch stack carrying an ID (`a1`, `a2`,
+`a2a1`, …) so the stacking is visible at a glance.
 
 ### `gk create`
 
