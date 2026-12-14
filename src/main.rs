@@ -193,7 +193,7 @@ fn cherry_pick(
             let prompt = if create_branch {
                 prompt_new_branch_name()?
             } else {
-                prompt_branch(&repo)?
+                prompt_branch(&repo, "cherry-pick onto")?
             };
             match prompt {
                 Some(branch) => branch,
@@ -302,7 +302,7 @@ fn push(
 
     let branch = match branch {
         Some(branch) => branch,
-        None => match prompt_branch(&repo)? {
+        None => match prompt_branch(&repo, "push")? {
             Some(branch) => branch,
             None => return Ok(()),
         },
@@ -443,6 +443,80 @@ fn update(
     Ok(())
 }
 
+/// Change the branch a stacked branch is based on, then rebuild it and the
+/// branches stacked on it.
+///
+/// ```console
+/// $ gk reparent -b my-branch --onto new-base
+/// ```
+#[command]
+fn reparent(
+    /// Prompted for if not given
+    #[flag(-b)]
+    branch: Option<String>,
+    /// The remote to push the rebuilt branches to, defaults to each branch's own remote
+    #[flag(-r)]
+    remote: Option<String>,
+    /// The new parent branch, defaults to the default branch
+    #[flag]
+    onto: Option<String>,
+    /// Only change the parent, leave rebuilding the branches to `gk update`
+    #[flag]
+    no_update: bool,
+    /// Push each rebuilt branch to the remote with --force-with-lease
+    #[flag(-p)]
+    push: bool,
+    /// Rebuild branches even if they have commits that are not on main, dropping those commits
+    #[flag(-f)]
+    force: bool,
+) -> Result<(), Error> {
+    if force {
+        unimplemented!(
+            "gk reparent: --force (rebuild even if the branch has commits that are not on main, dropping them) is not yet implemented; the rebuild re-picks the branch's own commits without dropping any"
+        );
+    }
+    if push && no_update {
+        unimplemented!(
+            "gk reparent: --push with --no-update is not supported; pushing a branch whose history did not change is meaningless"
+        );
+    }
+    let repo = GitKeeper::discover(".")?;
+
+    let branch = match branch {
+        Some(branch) => branch,
+        None => match prompt_branch(&repo, "reparent")? {
+            Some(branch) => branch,
+            None => return Ok(()),
+        },
+    };
+
+    let outcome = repo.reparent(&branch, onto.as_deref(), no_update)?;
+    let parent = outcome.parent.as_deref().unwrap_or("the default branch");
+    println!(
+        "{}",
+        color::green(format!("reparented {branch} onto {parent}"))
+    );
+
+    // Push the rebuilt branches when asked: the rewrite makes the remote
+    // copies stale, so the push is a --force-with-lease. `-r` overrides the
+    // target; otherwise each branch is pushed to its own default remote.
+    if push {
+        for rebuilt in &outcome.rebuilt {
+            let worktree = repo.managed_worktree(&rebuilt.replace('/', "-"))?;
+            let push_remote = match &remote {
+                Some(remote) => remote.clone(),
+                None => worktree.default_remote()?,
+            };
+            worktree.push(&push_remote, true)?;
+            println!(
+                "{}",
+                color::green(format!("pushed {rebuilt} to {push_remote} (force)"))
+            );
+        }
+    }
+    Ok(())
+}
+
 // Deferred commands (not yet implemented).
 #[allow(unused)]
 /// Push a branch that is managed by gitkeeper and create a github pr for it
@@ -470,36 +544,6 @@ fn pr(
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
         "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, --remote, and --force-with-lease"
-    );
-    Ok(())
-}
-
-#[allow(unused)]
-/// Change the branch a stacked branch is based on, then rebuild it and the branches stacked on it
-#[command]
-fn reparent(
-    /// Prompted for if not given
-    #[flag(-b)]
-    branch: Option<String>,
-    /// The remote to push the rebuilt branches to, defaults to each branch's own remote
-    #[flag(-r)]
-    remote: Option<String>,
-    /// The new parent branch, defaults to the default branch
-    #[flag]
-    onto: Option<String>,
-    /// Only change the parent, leave rebuilding the branches to `gk update`
-    #[flag]
-    no_update: bool,
-    /// Push each rebuilt branch to the remote with --force-with-lease
-    #[flag(-p)]
-    push: bool,
-    /// Rebuild branches even if they have commits that are not on main, dropping those commits
-    #[flag(-f)]
-    force: bool,
-) -> Result<(), Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!(
-        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --remote, --push, and --force"
     );
     Ok(())
 }
@@ -825,10 +869,12 @@ fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool)
     notes
 }
 
-/// Ask the user which managed branch to cherry-pick onto, listing the branches
-/// of the managed worktrees. Returns the chosen branch, or `None` when there is
-/// no branch to pick or the user cancels — both reported as "nothing to do".
-fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, Error> {
+/// Ask the user which managed branch to act on, listing the branches of the
+/// managed worktrees. `purpose` names the operation in the prompt and in the
+/// message for having no branches — "cherry-pick onto", "reparent", or
+/// "push". Returns the chosen branch, or `None` when there is no branch to
+/// pick or the user cancels — both reported as "nothing to do".
+fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Error> {
     let mut branches: Vec<String> = Vec::new();
     for worktree in repo.managed_worktrees()? {
         branches.push(worktree_branch(&worktree?));
@@ -836,14 +882,14 @@ fn prompt_branch(repo: &GitKeeper) -> Result<Option<String>, Error> {
 
     if branches.is_empty() {
         println!(
-            "No branches to cherry-pick onto. Create one first with `gitkeeper create <name>`."
+            "No branches to {purpose}. Create one first with `gitkeeper create <name>`."
         );
         return Ok(None);
     }
 
     let selection = Select::new()
         .items(branches.clone())
-        .with_prompt("Select the branch to cherry-pick onto")
+        .with_prompt(format!("Select the branch to {purpose}"))
         .interact_opt()
         .map_err(err_to_error)?;
     match selection {
