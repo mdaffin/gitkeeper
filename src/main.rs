@@ -280,6 +280,9 @@ fn push(
     /// Force the push, overwriting the remote branch even if it has moved
     #[flag(-f)]
     force: bool,
+    /// The remote to push to, defaults to the branch's own remote
+    #[flag(-r)]
+    remote: Option<String>,
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
 
@@ -292,7 +295,12 @@ fn push(
     };
     let worktree_name = branch.replace('/', "-");
     let worktree = repo.managed_worktree(&worktree_name)?;
-    let remote = worktree.default_remote()?;
+    // The push target: what was given with `-r`, or the worktree branch's
+    // own default remote — the one the branch is pushed to without `-r`.
+    let remote = match remote {
+        Some(remote) => remote,
+        None => worktree.default_remote()?,
+    };
     worktree.push(&remote, force)?;
     let suffix = if force { " (force)" } else { "" };
     println!(
@@ -425,6 +433,9 @@ fn pr(
     /// Prompted for if not given
     #[flag(-b)]
     branch: Option<String>,
+    /// The remote to push the branch to, defaults to the branch's own remote
+    #[flag(-r)]
+    remote: Option<String>,
     /// The branch the PR targets, defaults to the branch it is stacked on
     #[flag]
     base: Option<String>,
@@ -440,7 +451,7 @@ fn pr(
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
-        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, and --force-with-lease"
+        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, --remote, and --force-with-lease"
     );
     Ok(())
 }
@@ -452,6 +463,9 @@ fn reparent(
     /// Prompted for if not given
     #[flag(-b)]
     branch: Option<String>,
+    /// The remote to push the rebuilt branches to, defaults to each branch's own remote
+    #[flag(-r)]
+    remote: Option<String>,
     /// The new parent branch, defaults to the default branch
     #[flag]
     onto: Option<String>,
@@ -467,7 +481,7 @@ fn reparent(
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
-        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --push, and --force"
+        "gk reparent: changing a stacked branch's parent, and rebuilding it afterwards, is not yet implemented; the whole command is deferred, including --onto, --no-update, --remote, --push, and --force"
     );
     Ok(())
 }

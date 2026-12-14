@@ -133,22 +133,24 @@ interactive list so you can pick which ones to include.
 
 Push an existing branch and open a GitHub PR for it.
 
-| Flag       | Short | Description                                                       |
-| ---------- | ----- | ----------------------------------------------------------------- |
-| `--branch` | `-b`  | The branch to open a PR for. Prompted for if omitted.             |
-| `--base`   |       | What the PR targets. Defaults to the branch the PR is stacked on. |
-| `--draft`  |       | Create the PR as a draft.                                         |
-| `--no-web` |       | Create the PR directly instead of opening it in the browser.      |
-| `--force`  | `-f`  | Push with `--force-with-lease`.                                   |
+| Flag       | Short | Description                                                            |
+| ---------- | ----- | ---------------------------------------------------------------------- |
+| `--branch` | `-b`  | The branch to open a PR for. Prompted for if omitted.                  |
+| `--remote` | `-r`  | The remote to push the branch to. Defaults to the branch's own remote. |
+| `--base`   |       | What the PR targets. Defaults to the branch the PR is stacked on.      |
+| `--draft`  |       | Create the PR as a draft.                                              |
+| `--no-web` |       | Create the PR directly instead of opening it in the browser.           |
+| `--force`  | `-f`  | Push with `--force-with-lease`.                                        |
 
 ### `gk push`
 
 Push a gitkeeper-managed branch to the remote.
 
-| Flag       | Short | Description                                  |
-| ---------- | ----- | -------------------------------------------- |
-| `--branch` | `-b`  | The branch to push. Prompted for if omitted. |
-| `--force`  | `-f`  | Push with `--force-with-lease`.              |
+| Flag       | Short | Description                                                 |
+| ---------- | ----- | ----------------------------------------------------------- |
+| `--branch` | `-b`  | The branch to push. Prompted for if omitted.                |
+| `--remote` | `-r`  | The remote to push to. Defaults to the branch's own remote. |
+| `--force`  | `-f`  | Push with `--force-with-lease`.                             |
 
 ### `gk update`
 
@@ -190,13 +192,14 @@ Remove a gitkeeper-managed branch and worktree.
 Change the branch a stacked branch is based on, then rebuild it and the branches
 stacked on top.
 
-| Flag          | Short | Description                                                        |
-| ------------- | ----- | ------------------------------------------------------------------ |
-| `--branch`    | `-b`  | The stacked branch to reparent. Prompted for if omitted.           |
-| `--onto`      |       | The new parent branch. Defaults to the default branch.             |
-| `--no-update` |       | Only change the parent, leaving the rebuild to `gk update`.        |
-| `--push`      | `-p`  | Push each rebuilt branch with `--force-with-lease`.                |
-| `--force`     | `-f`  | Rebuild even if the branch has commits not on main, dropping them. |
+| Flag          | Short | Description                                                                       |
+| ------------- | ----- | --------------------------------------------------------------------------------- |
+| `--branch`    | `-b`  | The stacked branch to reparent. Prompted for if omitted.                          |
+| `--remote`    | `-r`  | The remote to push the rebuilt branches to. Defaults to each branch's own remote. |
+| `--onto`      |       | The new parent branch. Defaults to the default branch.                            |
+| `--no-update` |       | Only change the parent, leaving the rebuild to `gk update`.                       |
+| `--push`      | `-p`  | Push each rebuilt branch with `--force-with-lease`.                               |
+| `--force`     | `-f`  | Rebuild even if the branch has commits not on main, dropping them.                |
 
 ### `gk run-in`
 
