@@ -74,8 +74,21 @@ impl Worktree {
     /// Pop the most recent stash back into this worktree — the restore step
     /// of the autostash. Fails when the stashed changes conflict with the
     /// current working tree, leaving the stash in the stash list.
+    ///
+    /// libgit2's `stash_pop` drops the stash even when the apply conflicts —
+    /// it checks the conflict markers out and reports success — so the apply
+    /// and the drop are split here: the stash is only dropped once the apply
+    /// is clean, and a conflict leaves it recoverable from the stash list.
     pub(crate) fn stash_pop(&mut self) -> Result<()> {
-        self.repo.stash_pop(0, None)
+        self.repo.stash_apply(0, None)?;
+        if self.repo.index()?.has_conflicts() {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Conflict,
+                git2::ErrorClass::Stash,
+                "the stashed changes conflict with the working tree",
+            ));
+        }
+        self.repo.stash_drop(0)
     }
 
     /// How the branch this worktree is checked out on compares with its copy

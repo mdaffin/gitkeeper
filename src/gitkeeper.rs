@@ -2944,4 +2944,325 @@ mod reparent_tests {
             "the history is untouched"
         );
     }
+
+    #[test]
+    fn reparent_rebuilds_the_stack_onto_the_new_parent() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+        commit_in_worktree(&repo, "C", "c.txt", "C content", "c commit");
+
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "n.txt", "newbase content", "n commit");
+        let newbase_tip = repo.git_stdout(&["rev-parse", "refs/heads/newbase"]);
+
+        let outcome = repo.keeper().reparent("A", Some("newbase"), false).unwrap();
+
+        assert_eq!(
+            outcome,
+            ReparentOutcome {
+                parent: Some("newbase".to_string()),
+                rebuilt: vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            },
+            "the parent is recorded and the whole subtree is rebuilt, parent-first"
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("newbase".to_string())
+        );
+        assert_eq!(
+            repo.keeper().parent("B").unwrap(),
+            Some("A".to_string()),
+            "the stack below A keeps pointing at it"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\nn commit\ninitial",
+            "the own commit is re-picked on the new base"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
+            "b commit\na commit\nn commit\ninitial",
+            "the child is rebuilt on the parent's new tip"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/C"]),
+            "c commit\nb commit\na commit\nn commit\ninitial"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            Some(newbase_tip),
+            "the bookmark moves with the rebuilt commits"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("B").unwrap().map(|base| base.to_string()),
+            Some(repo.git_stdout(&["rev-parse", "refs/heads/A"])),
+            "the child's bookmark is the parent's new tip"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("C").unwrap().map(|base| base.to_string()),
+            Some(repo.git_stdout(&["rev-parse", "refs/heads/B"]))
+        );
+        assert!(
+            repo.path().join(".git/gitkeeper/A/a.txt").exists(),
+            "the worktree reflects the rebuilt history"
+        );
+    }
+
+    #[test]
+    fn reparent_skips_commits_already_in_the_new_base() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "A", "same.txt", "same content", "a commit");
+
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "same.txt", "same content", "newbase commit");
+        let newbase_tip = repo.git_stdout(&["rev-parse", "refs/heads/newbase"]);
+
+        let outcome = repo.keeper().reparent("A", Some("newbase"), false).unwrap();
+
+        assert_eq!(outcome.rebuilt, vec!["A".to_string()]);
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            newbase_tip,
+            "the already-applied commit is skipped, not duplicated"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "newbase commit\ninitial"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            Some(newbase_tip)
+        );
+    }
+
+    #[test]
+    fn reparent_an_empty_branch_onto_a_new_base() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "n.txt", "newbase content", "n commit");
+        let newbase_tip = repo.git_stdout(&["rev-parse", "refs/heads/newbase"]);
+
+        let outcome = repo.keeper().reparent("A", Some("newbase"), false).unwrap();
+
+        assert_eq!(outcome.rebuilt, vec!["A".to_string()]);
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            newbase_tip,
+            "a branch with no own commits just moves onto the new base"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            Some(newbase_tip)
+        );
+    }
+
+    #[test]
+    fn reparent_autostashes_uncommitted_changes_and_restores_them() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "n.txt", "newbase content", "n commit");
+
+        // An uncommitted tracked change and an untracked file in A's worktree.
+        repo.write_file(".git/gitkeeper/A/a.txt", "dirty content");
+        repo.write_file(".git/gitkeeper/A/untracked.txt", "stay put");
+
+        repo.keeper().reparent("A", Some("newbase"), false).unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\nn commit\ninitial",
+            "the rebuild happened"
+        );
+        assert!(
+            repo.path().join(".git/gitkeeper/A/untracked.txt").exists(),
+            "untracked files stay put"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join(".git/gitkeeper/A/a.txt")).unwrap(),
+            "dirty content",
+            "the stashed change is restored after the rebuild"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", ".git/gitkeeper/A", "diff", "--name-only"]),
+            "a.txt",
+            "the restored change is unstaged, like after a stash pop"
+        );
+    }
+
+    #[test]
+    fn a_stash_pop_conflict_reports_the_rebuilt_branch() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "README.md", "newbase readme", "newbase commit");
+
+        // A dirty change to README.md, the file the new base also changes.
+        repo.write_file(".git/gitkeeper/A/README.md", "dirty readme");
+
+        let err = repo.keeper().reparent("A", Some("newbase"), false).unwrap_err();
+
+        assert_eq!(err.code(), git2::ErrorCode::GenericError);
+        assert!(
+            err.message().contains("could not restore the stashed"),
+            "the error reports the unrestored stash: {}",
+            err.message()
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\nnewbase commit\ninitial",
+            "the branch keeps its rebuilt history"
+        );
+        assert!(
+            !repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash remains in the stash list"
+        );
+        assert!(
+            repo.git_stdout(&["-C", ".git/gitkeeper/A", "status", "--porcelain"])
+                .contains("README.md"),
+            "the conflict is left in the worktree"
+        );
+    }
+
+    #[test]
+    fn a_cherry_pick_conflict_rolls_back_the_whole_subtree() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+        commit_in_worktree(&repo, "C", "c.txt", "C content", "c commit");
+        let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+        let b_tip = repo.git_stdout(&["rev-parse", "refs/heads/B"]);
+        let c_tip = repo.git_stdout(&["rev-parse", "refs/heads/C"]);
+        // B was created from A before A had commits, so the original
+        // bookmarks are captured rather than assumed.
+        let a_base = repo.keeper().base_commit("A").unwrap();
+        let b_base = repo.keeper().base_commit("B").unwrap();
+
+        // The new base adds the file C's commit adds, with different content:
+        // C's pick conflicts after A and B were already rebuilt.
+        repo.keeper()
+            .create("newbase", Some("main"), None, false)
+            .unwrap();
+        commit_in_worktree(&repo, "newbase", "c.txt", "newbase content", "newbase commit");
+
+        let err = repo.keeper().reparent("A", Some("newbase"), false).unwrap_err();
+
+        // libgit2's cherrypick leaves the index conflicted and reports success;
+        // the wrapper's write_tree then surfaces the conflict as Unmerged — the
+        // same error gk cherry-pick gives on a conflict.
+        assert_eq!(err.code(), git2::ErrorCode::Unmerged);
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            a_tip,
+            "the rebuilt ancestors are restored to their original tips"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/B"]),
+            b_tip,
+            "the rebuilt ancestor is restored"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/C"]),
+            c_tip,
+            "the failed branch is restored"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("A").unwrap(),
+            a_base,
+            "the bookmarks are restored"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("B").unwrap(),
+            b_base,
+            "the ancestor's bookmark is restored"
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("main".to_string()),
+            "gk-parent is restored"
+        );
+        assert!(
+            repo.git_stdout(&["-C", ".git/gitkeeper/A", "status", "--porcelain"])
+                .is_empty(),
+            "the restored worktree is clean"
+        );
+    }
+
+    #[test]
+    fn reparent_without_onto_rebuilds_onto_the_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+
+        // Advance the default branch and push it, so the remote default
+        // moves ahead of the stack.
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().reparent("A", None, false).unwrap();
+
+        assert_eq!(
+            outcome,
+            ReparentOutcome {
+                parent: None,
+                rebuilt: vec!["A".to_string(), "B".to_string()],
+            }
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            None,
+            "gk-parent is cleared, the default-branch representation"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\nmain commit\ninitial",
+            "the stack is rebuilt onto the default branch"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
+            "b commit\na commit\nmain commit\ninitial"
+        );
+    }
 }
