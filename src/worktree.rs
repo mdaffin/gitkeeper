@@ -375,7 +375,7 @@ mod worktree_tests {
 
     fn created(repo: &mut TestRepo, name: &str) -> Worktree {
         repo.add_origin("main");
-        repo.keeper().create(name, None, false).unwrap()
+        repo.keeper().create(name, None, None, false).unwrap()
     }
 
     fn branch_exists(repo: &TestRepo, branch: &str) -> bool {
@@ -466,8 +466,14 @@ mod worktree_tests {
     fn remove_only_affects_that_worktree() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let a = repo.keeper().create("feature/a", None, false).unwrap();
-        let b = repo.keeper().create("feature/b", None, false).unwrap();
+        let a = repo
+            .keeper()
+            .create("feature/a", None, None, false)
+            .unwrap();
+        let b = repo
+            .keeper()
+            .create("feature/b", None, None, false)
+            .unwrap();
         let b_path = b.path().to_path_buf();
 
         a.remove(false).unwrap();
@@ -652,7 +658,7 @@ mod sync_status_tests {
 
     fn created(repo: &mut TestRepo) -> Worktree {
         repo.add_origin("main");
-        repo.keeper().create("feature", None, false).unwrap()
+        repo.keeper().create("feature", None, None, false).unwrap()
     }
 
     #[test]
@@ -894,7 +900,7 @@ mod push_tests {
     fn push_creates_remote_branch_and_sets_upstream() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
 
         wt.push("origin", false).unwrap();
 
@@ -920,7 +926,7 @@ mod push_tests {
         let mut repo = TestRepo::new("main");
         repo.add_remote("origin", "main");
         repo.add_remote("upstream", "main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
 
         wt.push("upstream", false).unwrap();
 
@@ -946,7 +952,7 @@ mod push_tests {
     fn push_force_overwrites_an_ahead_remote_branch() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
         let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
 
         repo.write_file("origin-extra.txt", "ahead");
@@ -976,7 +982,7 @@ mod push_tests {
     fn push_force_creates_a_new_remote_branch() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
 
         wt.push("origin", true).unwrap();
 
@@ -991,7 +997,7 @@ mod push_tests {
     fn push_force_refuses_when_the_remote_moved_since_the_last_fetch() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
         wt.push("origin", false).unwrap();
         let local_feature = repo.git_stdout(&["rev-parse", "refs/heads/feature"]);
 
@@ -1023,7 +1029,7 @@ mod push_tests {
     fn push_force_refuses_when_the_remote_exists_but_the_tracking_ref_does_not() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
 
         repo.write_file("origin-extra.txt", "remote only");
         repo.commit_all("origin-only commit");
@@ -1050,7 +1056,7 @@ mod cherry_pick_tests {
 
     fn created(repo: &mut TestRepo) -> crate::Worktree {
         repo.add_origin("main");
-        repo.keeper().create("feature", None, false).unwrap()
+        repo.keeper().create("feature", None, None, false).unwrap()
     }
 
     #[test]
@@ -1307,7 +1313,7 @@ mod reset_to_tests {
 
     fn created_feature_wt(repo: &mut TestRepo) -> crate::Worktree {
         repo.add_origin("main");
-        repo.keeper().create("feature", None, false).unwrap()
+        repo.keeper().create("feature", None, None, false).unwrap()
     }
 
     #[test]

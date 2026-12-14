@@ -144,6 +144,11 @@ fn cherry_pick(
     /// The branch to cherry-pick onto
     #[flag(-b)]
     branch: Option<String>,
+    /// The remote to base a new branch on, list commits against, and push to.
+    /// Defaults to the repo's default remote for the list and branch creation,
+    /// and the branch's own remote for the push
+    #[flag(-r)]
+    remote: Option<String>,
     /// Force branch creation and pushing
     #[flag(-f)]
     force: bool,
@@ -197,22 +202,27 @@ fn cherry_pick(
         }
     };
 
-    // Acquire the worktree: create the branch + worktree (base = `--stack`, else
-    // the default branch) when `--create-branch` is set, otherwise use the
-    // existing managed worktree. `--force` applies to both paths: it recreates
-    // an existing branch on create, and pushes with `--force-with-lease` below.
+    // Acquire the worktree: create the branch + worktree (base = `--stack`,
+    // else the `-r` remote's default branch, else the default remote's) when
+    // `--create-branch` is set, otherwise use the existing managed worktree.
+    // `--force` applies to both paths: it recreates an existing branch on
+    // create, and pushes with `--force-with-lease` below.
     let worktree = if create_branch {
-        repo.create(&branch, stack.as_deref(), force)?
+        repo.create(&branch, stack.as_deref(), remote.as_deref(), force)?
     } else {
         let worktree_name = branch.replace('/', "-");
         repo.managed_worktree(&worktree_name)?
     };
 
     // When no commits are given, list the commits on the current branch that are
-    // ahead of the default remote's default branch and let the user choose which
-    // to pick.
+    // ahead of the default branch of the `-r` remote — or of the repo's default
+    // remote when none is given — and let the user choose which to pick.
     let commits = if commits.is_empty() {
-        let default_branch = format!("refs/remotes/{}/HEAD", repo.default_remote()?);
+        let list_remote = match &remote {
+            Some(remote) => remote.clone(),
+            None => repo.default_remote()?,
+        };
+        let default_branch = format!("refs/remotes/{list_remote}/HEAD");
         let commits: Vec<git2::Commit> = repo
             .commits_in_range(&default_branch, "HEAD")?
             .collect::<Result<Vec<_>, _>>()?;
@@ -257,15 +267,19 @@ fn cherry_pick(
 
     worktree.cherry_pick(&commits)?;
 
-    // Push the branch when asked: `--force` makes the push a
+    // Push the branch when asked, to the `-r` remote or to the worktree
+    // branch's own default remote: `--force` makes the push a
     // `--force-with-lease`, matching the create path above.
     if push {
-        let remote = worktree.default_remote()?;
-        worktree.push(&remote, force)?;
+        let push_remote = match &remote {
+            Some(remote) => remote.clone(),
+            None => worktree.default_remote()?,
+        };
+        worktree.push(&push_remote, force)?;
         let suffix = if force { " (force)" } else { "" };
         println!(
             "{}",
-            color::green(format!("pushed {branch} to {remote}{suffix}"))
+            color::green(format!("pushed {branch} to {push_remote}{suffix}"))
         );
     }
     Ok(())
@@ -315,15 +329,19 @@ fn push(
 fn create(
     /// The name of the branch to create
     branch: String,
-    /// The branch name to base the new one on: the local branch of that name if it exists, otherwise the branch of the same name on the default remote
+    /// The branch name to base the new one on: the local branch of that name if it exists, otherwise the branch of the same name on `-r` or the default remote
     #[flag]
     from: Option<String>,
+    /// The remote whose default branch is the base, or that `--from` resolves
+    /// against; defaults to the repo's default remote
+    #[flag(-r)]
+    remote: Option<String>,
     /// Force recreation of the branch/worktree if they already exist
     #[flag(-f)]
     force: bool,
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
-    repo.create(&branch, from.as_deref(), force)?;
+    repo.create(&branch, from.as_deref(), remote.as_deref(), force)?;
     Ok(())
 }
 

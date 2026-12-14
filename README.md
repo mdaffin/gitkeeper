@@ -116,18 +116,19 @@ Select commits from your main branch and apply them onto a branch.
 This is the heart of gitkeeper. If you don't pass commits explicitly, it shows an
 interactive list so you can pick which ones to include.
 
-| Flag              | Short | Description                                                                                                                                                                          |
-| ----------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--branch`        | `-b`  | The branch to cherry-pick onto. Prompted for if omitted.                                                                                                                             |
-| `--create-branch` | `-c`  | Create the branch and its worktree before the cherry-pick.                                                                                                                           |
-| `--stack`         | `-s`  | Base the new branch on this one, enabling stacked PRs in `gh`.                                                                                                                       |
-| `--push`          | `-p`  | Push the branch to the remote.                                                                                                                                                       |
-| `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                              |
-| `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                     |
-| `--no-web`        |       | Create the PR directly instead of opening it in the browser.                                                                                                                         |
-| `--stacked-prs`   |       | Create a branch and PR for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix. |
-| `--force`         | `-f`  | Force branch creation and pushing.                                                                                                                                                   |
-| `commits`         |       | Commits to cherry-pick, e.g. the hash or range. Omitted, or `--empty`, for the interactive picker.                                                                                   |
+| Flag              | Short | Description                                                                                                                                                                              |
+| ----------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--branch`        | `-b`  | The branch to cherry-pick onto. Prompted for if omitted.                                                                                                                                 |
+| `--remote`        | `-r`  | The remote to list commits against, base a new branch on, and push to. Defaults to the repo's default remote for the list and branch creation, and the branch's own remote for the push. |
+| `--create-branch` | `-c`  | Create the branch and its worktree before the cherry-pick.                                                                                                                               |
+| `--stack`         | `-s`  | Base the new branch on this one, enabling stacked PRs in `gh`.                                                                                                                           |
+| `--push`          | `-p`  | Push the branch to the remote.                                                                                                                                                           |
+| `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                                  |
+| `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                         |
+| `--no-web`        |       | Create the PR directly instead of opening it in the browser.                                                                                                                             |
+| `--stacked-prs`   |       | Create a branch and PR for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix.     |
+| `--force`         | `-f`  | Force branch creation and pushing.                                                                                                                                                       |
+| `commits`         |       | Commits to cherry-pick, e.g. the hash or range. Omitted, or `--empty`, for the interactive picker.                                                                                       |
 
 ### `gk pr`
 
@@ -159,7 +160,7 @@ commits from it, so they track changes, amend, and merges on main.
 
 | Flag            | Short | Description                                                                        |
 | --------------- | ----- | ---------------------------------------------------------------------------------- |
-| `--remote`      | `-r`  | The remote the branches belong to. Defaults to `origin`.                           |
+| `--remote`      | `-r`  | The remote the branch belongs to. Defaults to the repo's default remote.           |
 | `--interactive` | `-i`  | Show a list of commits to edit before rebasing main.                               |
 | `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits. |
 | `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                |
@@ -176,6 +177,13 @@ branches print grouped under their parents, each multi-branch stack carrying an 
 ### `gk create`
 
 Add a new gitkeeper-managed branch and worktree.
+
+| Flag       | Short | Description                                                                                                                                               |
+| ---------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--from`   |       | The branch to base the new one on: the local branch of that name if it exists, otherwise the branch of the same name on `--remote` or the default remote. |
+| `--remote` | `-r`  | The remote whose default branch is the base, or that `--from` resolves against. Defaults to the repo's default remote.                                    |
+| `--force`  | `-f`  | Recreate the branch and worktree if they already exist.                                                                                                   |
+| `branch`   |       | The name of the branch to create.                                                                                                                         |
 
 ### `gk remove`
 

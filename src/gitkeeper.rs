@@ -28,9 +28,9 @@ impl GitKeeper {
     /// worktree under [`Self::data_dir`], with `/` in the name replaced by
     /// `-`. `from` is a branch name, not an arbitrary revision: it resolves
     /// to the local branch of that name if it exists, and otherwise to the
-    /// branch of the same name on the default remote; with `None`, the base
-    /// is the default remote's default branch (`refs/remotes/<remote>/HEAD`
-    /// where `<remote>` is [`Self::default_remote`]).
+    /// branch of the same name on `remote`; with `None`, the base is
+    /// `remote`'s default branch (`refs/remotes/<remote>/HEAD`). `remote`
+    /// defaults to [`Self::default_remote`] when `None`.
     ///
     /// Records `branch.<name>.gk-base-commit` for the new branch, and
     /// `branch.<name>.gk-parent` when `from` is given, in the repository's
@@ -44,19 +44,34 @@ impl GitKeeper {
     /// # fn main() -> Result<(), git2::Error> {
     /// let gk = GitKeeper::discover(".")?;
     /// // `feature`, based on the default remote's default branch.
-    /// gk.create("feature", None, false)?;
+    /// gk.create("feature", None, None, false)?;
     /// // `feature/child`, stacked directly on `feature`.
-    /// gk.create("feature/child", Some("feature"), false)?;
+    /// gk.create("feature/child", Some("feature"), None, false)?;
+    /// // `hotfix`, based on `upstream`'s default branch even when another
+    /// // remote is the default one.
+    /// gk.create("hotfix", None, Some("upstream"), false)?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn create(&self, name: &str, from: Option<&str>, force: bool) -> Result<Worktree> {
+    pub fn create(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        remote: Option<&str>,
+        force: bool,
+    ) -> Result<Worktree> {
         let worktree_name = name.replace("/", "-");
         let path = self.data_dir().join(&worktree_name);
 
         let reference = match from {
-            Some(from) => self.resolve_branch_ref(from)?,
-            None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
+            Some(from) => self.resolve_branch_ref(from, remote)?,
+            None => format!(
+                "refs/remotes/{}/HEAD",
+                match remote {
+                    Some(remote) => remote.to_string(),
+                    None => self.default_remote()?,
+                }
+            ),
         };
 
         let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
@@ -321,7 +336,7 @@ impl GitKeeper {
         let Some(parent) = self.parent(branch)? else {
             return Ok(None);
         };
-        match self.resolve_branch_ref(&parent) {
+        match self.resolve_branch_ref(&parent, None) {
             Ok(reference) => Ok(Some(reference)),
             Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
                 git2::ErrorCode::NotFound,
@@ -574,27 +589,31 @@ impl GitKeeper {
     ///
     /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
     /// refname is not accepted. The local branch wins over a remote branch
-    /// of the same name; otherwise the branch of that name on the default
-    /// remote is used (`refs/remotes/<remote>/<name>` where `<remote>` is
-    /// [`Self::default_remote`]).
+    /// of the same name; otherwise the branch of that name on `remote` is
+    /// used (`refs/remotes/<remote>/<name>`), where `<remote>` is `remote`
+    /// or, when it is `None`, [`Self::default_remote`].
     ///
     /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
     /// remote branch with this name exists.
-    fn resolve_branch_ref(&self, name: &str) -> Result<String> {
+    fn resolve_branch_ref(&self, name: &str, remote: Option<&str>) -> Result<String> {
         let local = format!("refs/heads/{name}");
         // Any error means "no such branch", not just NotFound: a malformed
         // name must not leak a different error code.
         if self.inner.refname_to_id(&local).is_ok() {
             return Ok(local);
         }
-        let remote = format!("refs/remotes/{}/{}", self.default_remote()?, name);
-        if self.inner.refname_to_id(&remote).is_ok() {
-            return Ok(remote);
+        let remote = match remote {
+            Some(remote) => remote.to_string(),
+            None => self.default_remote()?,
+        };
+        let remote_ref = format!("refs/remotes/{remote}/{name}");
+        if self.inner.refname_to_id(&remote_ref).is_ok() {
+            return Ok(remote_ref);
         }
         Err(git2::Error::new(
             git2::ErrorCode::NotFound,
             git2::ErrorClass::Reference,
-            format!("no branch `{name}`: looked for {local} and {remote}"),
+            format!("no branch `{name}`: looked for {local} and {remote_ref}"),
         ))
     }
 }
@@ -721,7 +740,7 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        repo.keeper().create("feature", None, false).unwrap();
+        repo.keeper().create("feature", None, None, false).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
@@ -755,12 +774,76 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_remote("upstream", "main"); // no remote named `origin` at all
 
-        repo.keeper().create("feature", None, false).unwrap();
+        repo.keeper().create("feature", None, None, false).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
             repo.git_stdout(&["rev-parse", "upstream/main"]),
             "the new branch is based on the default remote's default branch"
+        );
+    }
+
+    #[test]
+    fn bases_on_the_given_remote_when_from_is_omitted() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.add_remote("upstream", "main");
+        // Move upstream/main ahead of origin/main so the two candidate bases
+        // differ; the default remote is origin (it wins among remotes with a
+        // HEAD ref), so only an explicit `upstream` picks the newer base.
+        repo.write_file("upstream-only.txt", "newer");
+        repo.commit_all("upstream-only commit");
+        repo.git_run(&["push", "-q", "upstream", "main"]);
+
+        repo.keeper()
+            .create("feature", None, Some("upstream"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "upstream/main"]),
+            "with a remote given, the base is that remote's default branch"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "upstream/main is ahead of origin/main; the default remote is not used"
+        );
+    }
+
+    #[test]
+    fn resolves_from_against_the_given_remote() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.add_remote("upstream", "main");
+        // `topic` exists only on upstream: neither as a local branch nor on
+        // origin, the default remote.
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["push", "-q", "upstream", "topic"]);
+        repo.git_run(&["branch", "-D", "topic"]);
+        repo.git_run(&["fetch", "-q", "upstream"]);
+
+        repo.keeper()
+            .create("feature", Some("topic"), Some("upstream"), false)
+            .unwrap();
+
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature"]),
+            repo.git_stdout(&["rev-parse", "upstream/topic"]),
+            "`from` resolves against the given remote when it is not a local branch"
+        );
+
+        // Without the remote, `topic` exists neither locally nor on origin,
+        // so the creation fails naming both refs it looked for.
+        let err = repo
+            .keeper()
+            .create("feature2", Some("topic"), None, false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "no branch `topic`: looked for refs/heads/topic and refs/remotes/origin/topic"
+            ),
+            "expected a not-found error naming the branch and both refs, got: {err}"
         );
     }
 
@@ -772,7 +855,7 @@ mod create_branch_tests {
         repo.commit_all("unpushed local commit");
 
         repo.keeper()
-            .create("feature", Some("main"), false)
+            .create("feature", Some("main"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -793,7 +876,10 @@ mod create_branch_tests {
         repo.add_origin("main");
         repo.git_run(&["branch", "feature"]); // branch exists, no worktree
 
-        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        let err = repo
+            .keeper()
+            .create("feature", None, None, false)
+            .unwrap_err();
         assert!(
             err.to_string().contains("exists"),
             "expected an 'already exists' error, got: {err}"
@@ -804,9 +890,12 @@ mod create_branch_tests {
     fn errors_when_the_worktree_already_exists() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        repo.keeper().create("feature", None, false).unwrap();
+        repo.keeper().create("feature", None, None, false).unwrap();
 
-        let err = repo.keeper().create("feature", None, false).unwrap_err();
+        let err = repo
+            .keeper()
+            .create("feature", None, None, false)
+            .unwrap_err();
         assert!(
             err.to_string().contains("exists"),
             "expected an 'already exists' error, got: {err}"
@@ -819,7 +908,7 @@ mod create_branch_tests {
         repo.add_origin("main");
 
         repo.keeper()
-            .create("feature", Some("main"), false)
+            .create("feature", Some("main"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -839,7 +928,7 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        repo.keeper().create("feature", None, false).unwrap();
+        repo.keeper().create("feature", None, None, false).unwrap();
 
         assert_eq!(
             repo.keeper().parent("feature").unwrap(),
@@ -876,7 +965,7 @@ mod create_branch_tests {
         repo.git_run(&["config", "branch.feature.gk-parent", "topic"]);
         repo.git_run(&["config", "branch.feature.gk-base-commit", &stale_oid]);
 
-        repo.keeper().create("feature", None, false).unwrap();
+        repo.keeper().create("feature", None, None, false).unwrap();
 
         assert_eq!(
             repo.keeper().parent("feature").unwrap(),
@@ -899,7 +988,7 @@ mod create_branch_tests {
         repo.add_origin("main");
 
         repo.keeper()
-            .create("feature/foo", Some("main"), false)
+            .create("feature/foo", Some("main"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -925,11 +1014,13 @@ mod create_branch_tests {
         // Occupy the `feature-foo` worktree name with a different branch so the
         // next create (which flattens to the same name) fails at worktree creation
         // rather than at branch creation.
-        repo.keeper().create("feature-foo", None, false).unwrap();
+        repo.keeper()
+            .create("feature-foo", None, None, false)
+            .unwrap();
 
         let err = repo
             .keeper()
-            .create("feature/foo", None, false)
+            .create("feature/foo", None, None, false)
             .unwrap_err();
         assert!(err.to_string().contains("exists"), "got: {err}");
         assert!(
@@ -956,7 +1047,7 @@ mod create_branch_tests {
     fn force_reuses_and_resets_an_existing_worktree() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
         let wt_path = wt.path().to_path_buf();
 
         repo.git_run(&[
@@ -970,7 +1061,7 @@ mod create_branch_tests {
         ]);
         std::fs::write(wt_path.join("README.md"), "## Modified (uncommitted)").unwrap();
 
-        let again = repo.keeper().create("feature", None, true).unwrap();
+        let again = repo.keeper().create("feature", None, None, true).unwrap();
 
         assert_eq!(
             again.path(),
@@ -996,7 +1087,7 @@ mod create_branch_tests {
 
         assert!(
             repo.keeper()
-                .create("feature", Some("does-not-exist"), false)
+                .create("feature", Some("does-not-exist"), None, false)
                 .is_err(),
             "basing on a branch with no origin/<branch> must fail"
         );
@@ -1007,7 +1098,7 @@ mod create_branch_tests {
         let repo = TestRepo::new("main"); // no origin
 
         assert!(
-            repo.keeper().create("feature", None, false).is_err(),
+            repo.keeper().create("feature", None, None, false).is_err(),
             "with no origin, the default base (refs/remotes/origin/HEAD) cannot be resolved"
         );
     }
@@ -1017,7 +1108,9 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        repo.keeper().create("feature/foo", None, false).unwrap();
+        repo.keeper()
+            .create("feature/foo", None, None, false)
+            .unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/feature/foo"]),
@@ -1047,7 +1140,7 @@ mod create_branch_tests {
         let wta = repo.add_worktree("wta");
 
         let gk = GitKeeper::discover(&wta).unwrap();
-        gk.create("feature", None, false).unwrap();
+        gk.create("feature", None, None, false).unwrap();
 
         let expected = repo.path().join(".git/gitkeeper/feature");
         assert!(
@@ -1066,7 +1159,7 @@ mod create_branch_tests {
         repo.git_run(&["branch", "-D", "topic"]); // only the remote copy remains
 
         repo.keeper()
-            .create("feature", Some("topic"), false)
+            .create("feature", Some("topic"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -1089,7 +1182,7 @@ mod create_branch_tests {
         repo.git_run(&["branch", "-f", "topic", "HEAD"]);
 
         repo.keeper()
-            .create("feature", Some("topic"), false)
+            .create("feature", Some("topic"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -1116,7 +1209,7 @@ mod create_branch_tests {
         for value in [sha.as_str(), "HEAD~1", "does-not-exist"] {
             let err = repo
                 .keeper()
-                .create("feature", Some(value), false)
+                .create("feature", Some(value), None, false)
                 .unwrap_err();
             assert_eq!(
                 err.code(),
@@ -1134,7 +1227,7 @@ mod create_branch_tests {
 
         let wt = repo
             .keeper()
-            .create("feature", Some("topic"), false)
+            .create("feature", Some("topic"), None, false)
             .unwrap();
         let wt_path = wt.path().to_path_buf();
 
@@ -1143,7 +1236,7 @@ mod create_branch_tests {
         repo.git_run(&["branch", "-f", "topic", "HEAD"]);
 
         repo.keeper()
-            .create("feature", Some("topic"), true)
+            .create("feature", Some("topic"), None, true)
             .unwrap();
 
         assert_eq!(
@@ -1164,9 +1257,11 @@ mod create_branch_tests {
         repo.commit_all("second commit");
 
         repo.keeper()
-            .create("feature", Some("topic"), false)
+            .create("feature", Some("topic"), None, false)
             .unwrap();
-        repo.keeper().create("feature", Some("main"), true).unwrap();
+        repo.keeper()
+            .create("feature", Some("main"), None, true)
+            .unwrap();
 
         assert_eq!(
             repo.keeper().parent("feature").unwrap().as_deref(),
@@ -1187,9 +1282,9 @@ mod create_branch_tests {
         repo.git_run(&["branch", "topic"]);
 
         repo.keeper()
-            .create("feature", Some("topic"), false)
+            .create("feature", Some("topic"), None, false)
             .unwrap();
-        repo.keeper().create("feature", None, true).unwrap();
+        repo.keeper().create("feature", None, None, true).unwrap();
 
         assert_eq!(
             repo.keeper().parent("feature").unwrap(),
@@ -1418,7 +1513,7 @@ mod default_remote_tests {
         let mut repo = TestRepo::new("main");
         repo.add_remote("origin", "main");
         repo.add_remote("upstream", "main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
 
         repo.git_run(&["config", "branch.main.remote", "upstream"]);
         repo.git_run(&["config", "branch.feature.remote", "origin"]);
@@ -1452,7 +1547,7 @@ mod default_remote_tests {
     fn detached_worktree_falls_back_to_repository_signals() {
         let mut repo = TestRepo::new("main");
         repo.add_remote("origin", "main");
-        let wt = repo.keeper().create("feature", None, false).unwrap();
+        let wt = repo.keeper().create("feature", None, None, false).unwrap();
         repo.git_run(&["-C", wt.path().to_str().unwrap(), "switch", "--detach"]);
 
         assert_eq!(
@@ -1794,9 +1889,11 @@ mod children_tests {
     #[test]
     fn chain_returns_only_direct_children() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("A", Some("main"), false).unwrap();
-        repo.keeper().create("B", Some("A"), false).unwrap();
-        repo.keeper().create("C", Some("B"), false).unwrap();
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
 
         assert_eq!(
             repo.keeper().children("A").unwrap(),
@@ -1819,7 +1916,7 @@ mod children_tests {
     fn managed_branch_without_children_is_empty() {
         let repo = TestRepo::new("main");
         repo.keeper()
-            .create("feature", Some("main"), false)
+            .create("feature", Some("main"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -1856,7 +1953,7 @@ mod children_tests {
     fn slashed_child_name_is_found() {
         let repo = TestRepo::new("main");
         repo.keeper()
-            .create("feature/nested", Some("main"), false)
+            .create("feature/nested", Some("main"), None, false)
             .unwrap();
 
         assert_eq!(
@@ -1870,8 +1967,12 @@ mod children_tests {
     #[test]
     fn children_are_sorted() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("zeta", Some("main"), false).unwrap();
-        repo.keeper().create("alpha", Some("main"), false).unwrap();
+        repo.keeper()
+            .create("zeta", Some("main"), None, false)
+            .unwrap();
+        repo.keeper()
+            .create("alpha", Some("main"), None, false)
+            .unwrap();
 
         assert_eq!(
             repo.keeper().children("main").unwrap(),
@@ -1884,7 +1985,7 @@ mod children_tests {
     fn detached_managed_worktree_is_skipped() {
         let repo = TestRepo::new("main");
         repo.keeper()
-            .create("feature", Some("main"), false)
+            .create("feature", Some("main"), None, false)
             .unwrap();
         repo.git_run(&["-C", ".git/gitkeeper/feature", "checkout", "-q", "--detach"]);
 
@@ -1903,9 +2004,11 @@ mod remove_reparent_tests {
     #[test]
     fn removing_a_middle_branch_reparents_its_child() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("A", Some("main"), false).unwrap();
-        repo.keeper().create("B", Some("A"), false).unwrap();
-        repo.keeper().create("C", Some("B"), false).unwrap();
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
         let c_base = repo.keeper().base_commit("C").unwrap();
 
         repo.keeper().remove_and_reparent("B", false).unwrap();
@@ -1932,8 +2035,8 @@ mod remove_reparent_tests {
     fn removing_a_branch_without_a_parent_unsets_its_children_parent() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        repo.keeper().create("A", None, false).unwrap();
-        repo.keeper().create("B", Some("A"), false).unwrap();
+        repo.keeper().create("A", None, None, false).unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
         let b_base = repo.keeper().base_commit("B").unwrap();
 
         repo.keeper().remove_and_reparent("A", false).unwrap();
@@ -1954,9 +2057,11 @@ mod remove_reparent_tests {
     #[test]
     fn removing_a_childless_branch_writes_no_metadata() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("other", Some("main"), false).unwrap();
         repo.keeper()
-            .create("feature", Some("main"), false)
+            .create("other", Some("main"), None, false)
+            .unwrap();
+        repo.keeper()
+            .create("feature", Some("main"), None, false)
             .unwrap();
         let other_parent = repo.keeper().parent("other").unwrap();
         let other_base = repo.keeper().base_commit("other").unwrap();
@@ -1989,9 +2094,11 @@ mod remove_reparent_tests {
     #[test]
     fn a_dirty_worktree_without_force_leaves_children_untouched() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("A", Some("main"), false).unwrap();
-        repo.keeper().create("B", Some("A"), false).unwrap();
-        repo.keeper().create("C", Some("B"), false).unwrap();
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
         let c_base = repo.keeper().base_commit("C").unwrap();
         repo.write_file(".git/gitkeeper/B/dirty.txt", "x");
 
@@ -2034,13 +2141,17 @@ mod remove_reparent_tests {
     #[test]
     fn one_failure_does_not_stop_the_others() {
         let repo = TestRepo::new("main");
-        repo.keeper().create("bad", Some("main"), false).unwrap();
         repo.keeper()
-            .create("badchild", Some("bad"), false)
+            .create("bad", Some("main"), None, false)
             .unwrap();
-        repo.keeper().create("good", Some("main"), false).unwrap();
         repo.keeper()
-            .create("goodchild", Some("good"), false)
+            .create("badchild", Some("bad"), None, false)
+            .unwrap();
+        repo.keeper()
+            .create("good", Some("main"), None, false)
+            .unwrap();
+        repo.keeper()
+            .create("goodchild", Some("good"), None, false)
             .unwrap();
         let goodchild_base = repo.keeper().base_commit("goodchild").unwrap();
         repo.write_file(".git/gitkeeper/bad/dirty.txt", "x");
