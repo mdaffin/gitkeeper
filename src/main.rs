@@ -153,8 +153,11 @@ fn cherry_pick(
     #[flag(-f)]
     force: bool,
     /// Base the new branch on this branch name
-    #[flag(-s)]
-    stack: Option<String>,
+    #[flag(-F)]
+    from: Option<String>,
+    /// Create a chain of branches for each commit, each based on the one before, instead of using a single branch
+    #[flag]
+    chained: bool,
     /// Create the branch and worktree before doing the cherry-pick
     #[flag(-c)]
     create_branch: bool,
@@ -170,16 +173,13 @@ fn cherry_pick(
     /// Create the github pr directly instead of opening it in the browser
     #[flag]
     no_web: bool,
-    /// Create a branch and PR for each commit, each based on the one before, instead of using a single branch
-    #[flag]
-    stacked_prs: bool,
     /// Commits to cherry-pick. If omitted then an interactive list is shown to select them.
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), Error> {
-    if pr || draft || no_web || stacked_prs {
+    if pr || draft || no_web || chained {
         unimplemented!(
-            "gk cherry-pick: GitHub pull-request support is not yet implemented; --pr (which implies a push), --draft, --no-web, and --stacked-prs are deferred"
+            "gk cherry-pick: GitHub pull-request support is not yet implemented; --pr (which implies a push), --draft, --no-web, and --chained are deferred"
         );
     }
 
@@ -202,13 +202,13 @@ fn cherry_pick(
         }
     };
 
-    // Acquire the worktree: create the branch + worktree (base = `--stack`,
+    // Acquire the worktree: create the branch + worktree (base = `--from`,
     // else the `-r` remote's default branch, else the default remote's) when
     // `--create-branch` is set, otherwise use the existing managed worktree.
     // `--force` applies to both paths: it recreates an existing branch on
     // create, and pushes with `--force-with-lease` below.
     let worktree = if create_branch {
-        repo.create(&branch, stack.as_deref(), remote.as_deref(), force)?
+        repo.create(&branch, from.as_deref(), remote.as_deref(), force)?
     } else {
         let worktree_name = branch.replace('/', "-");
         repo.managed_worktree(&worktree_name)?
@@ -330,7 +330,7 @@ fn create(
     /// The name of the branch to create
     branch: String,
     /// The branch name to base the new one on: the local branch of that name if it exists, otherwise the branch of the same name on `-r` or the default remote
-    #[flag]
+    #[flag(-F)]
     from: Option<String>,
     /// The remote whose default branch is the base, or that `--from` resolves
     /// against; defaults to the repo's default remote
@@ -881,9 +881,7 @@ fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Erro
     }
 
     if branches.is_empty() {
-        println!(
-            "No branches to {purpose}. Create one first with `gitkeeper create <name>`."
-        );
+        println!("No branches to {purpose}. Create one first with `gitkeeper create <name>`.");
         return Ok(None);
     }
 
