@@ -4,9 +4,11 @@
 use crate::auth::{approve, remote_callbacks};
 use crate::worktree::{ManagedWorktrees, Worktree};
 use crate::{
-    BranchState, PullOutcome, Result, branch_state, default_remote, porcelain_status_options,
+    BranchState, PullOutcome, ReparentOutcome, Result, branch_state, default_remote,
+    porcelain_status_options,
 };
 use git2::Repository;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Handle to a git repository and its gitkeeper-managed worktrees.
@@ -420,6 +422,265 @@ impl GitKeeper {
         Ok(())
     }
 
+    /// Change the parent of the stacked branch `branch` to `onto`, then
+    /// rebuild `branch` and the branches stacked on top of it onto the new
+    /// parent.
+    ///
+    /// `onto` is a branch name, not a revision: it resolves like
+    /// [`Self::create`]'s `from` — the local branch of that name if it exists,
+    /// and otherwise the branch of the same name on the default remote
+    /// ([`Self::default_remote`]). Nothing is fetched, so a stale remote
+    /// reference resolves to whatever is locally known. `None` reparents onto
+    /// the default branch, recorded by clearing `gk-parent` — the
+    /// representation a branch created without `--from` has — and based on
+    /// `refs/remotes/<default remote>/HEAD`.
+    ///
+    /// With `no_update`, only the parent metadata changes: `gk-parent` is
+    /// rewritten after the same validation, and the history is left alone.
+    /// Otherwise each branch of the subtree — `branch` and its descendants,
+    /// parent-first — is rebuilt: its own commits (`gk-base-commit..branch`)
+    /// are re-picked onto the new base and its `gk-base-commit` bookmark
+    /// moves with them. Uncommitted changes to tracked files are stashed per
+    /// branch and restored after its rebuild, like [`Self::pull`]; untracked
+    /// and ignored files are left in place.
+    ///
+    /// Fails without changing anything when `branch` is not a managed branch,
+    /// `onto` names no branch, `onto` is `branch` itself or one of its
+    /// descendants, or a branch of the subtree has no recorded
+    /// `gk-base-commit` — without the bookmark its own commits are undefined.
+    /// A failure partway through the rebuild — a cherry-pick conflict —
+    /// restores the branches already rebuilt to their original tips and
+    /// `gk-parent` to its previous value. A stash that cannot be restored
+    /// after a successful rebuild is reported with the branch kept rebuilt
+    /// and the stash left in the stash list, like [`Self::pull`].
+    ///
+    /// Returns the parent as recorded and the branches whose history was
+    /// rebuilt, so the caller can report it.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let gk = GitKeeper::discover(".")?;
+    /// // Move `feature` (and whatever is stacked on it) onto `main`.
+    /// gk.reparent("feature", Some("main"), false)?;
+    /// // Move it onto the default branch instead.
+    /// gk.reparent("feature", None, false)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn reparent(
+        &self,
+        branch: &str,
+        onto: Option<&str>,
+        no_update: bool,
+    ) -> Result<ReparentOutcome> {
+        // `branch` must be managed: the same NotFound error `remove` reports
+        // for a branch with no worktree.
+        self.managed_worktree(&branch.replace('/', "-"))?;
+
+        // The new parent: the name as recorded. An explicit `onto` resolves
+        // local-then-remote like `create`'s `from`, and fails before anything
+        // changes when no branch has that name; `None` is the default branch,
+        // recorded by clearing `gk-parent`.
+        let (parent, onto_ref) = match onto {
+            Some(name) => (
+                Some(name.to_string()),
+                Some(self.resolve_branch_ref(name, None)?),
+            ),
+            None => (None, None),
+        };
+
+        // `onto` must not be `branch` itself or a branch stacked on it: walk
+        // up from `onto` through the recorded parents, guarded against
+        // pre-existing cycles.
+        if let Some(name) = onto {
+            let mut seen = HashSet::new();
+            let mut current = Some(name.to_string());
+            while let Some(next) = current {
+                if next == branch {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::Invalid,
+                        git2::ErrorClass::Reference,
+                        format!(
+                            "cannot reparent {branch} onto {name}: {name} is {branch} \
+                             itself or a branch stacked on it"
+                        ),
+                    ));
+                }
+                if !seen.insert(next.clone()) {
+                    break;
+                }
+                current = self.parent(&next)?;
+            }
+        }
+
+        if no_update {
+            // Metadata only: the history is left alone.
+            self.set_parent(branch, parent.as_deref())?;
+            return Ok(ReparentOutcome {
+                parent,
+                rebuilt: Vec::new(),
+            });
+        }
+
+        // Enumerate the subtree — `branch` and its descendants, parent-first —
+        // and record each branch's original tip and bookmark before anything
+        // is mutated, so deterministic failures change nothing and a failed
+        // rebuild can be undone.
+        let order = self.reparent_order(branch)?;
+        let mut originals = Vec::with_capacity(order.len());
+        for name in &order {
+            let Some(base) = self.base_commit(name)? else {
+                return Err(git2::Error::new(
+                    git2::ErrorCode::Invalid,
+                    git2::ErrorClass::Config,
+                    format!(
+                        "{name} has no gk-base-commit recorded, so its own commits \
+                         cannot be identified for the rebuild"
+                    ),
+                ));
+            };
+            let tip = self.inner.refname_to_id(&format!("refs/heads/{name}"))?;
+            originals.push((name.clone(), tip, base));
+        }
+        // The reference the rebuild is based on: the resolved `onto`, or
+        // `refs/remotes/<default remote>/HEAD` for the default branch. Only
+        // resolved here, so `no_update` needs no default remote.
+        let base_ref = match onto_ref {
+            Some(base_ref) => base_ref,
+            None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
+        };
+        let new_base = self.rev_to_id(&base_ref)?;
+        let previous_parent = self.parent(branch)?;
+
+        self.set_parent(branch, parent.as_deref())?;
+
+        // Rebuild parent-first: each child's target is its parent's new tip.
+        // A failed branch is restored by the helper below; the branches
+        // rebuilt before it and the parent metadata are rolled back here,
+        // best-effort, and the original error is what gets reported.
+        let mut rebuilt = Vec::new();
+        let mut base = new_base;
+        for (index, (name, _, bookmark)) in originals.iter().enumerate() {
+            match self.rebuild_branch_onto(name, *bookmark, base) {
+                Ok(RebuildOutcome::Done(new_tip)) => {
+                    rebuilt.push(name.clone());
+                    base = new_tip;
+                }
+                Ok(RebuildOutcome::StashConflict(err)) => {
+                    // The branch keeps its rebuilt history, but the walk
+                    // stops here: its worktree is left with the stash-pop
+                    // conflict markers.
+                    return Err(err);
+                }
+                Err(err) => {
+                    for (done, done_tip, done_bookmark) in &originals[..index] {
+                        if let Ok(worktree) = self.managed_worktree(&done.replace('/', "-")) {
+                            let _ = worktree.hard_reset_to(&done_tip.to_string());
+                            let _ = self.set_base_commit(done, *done_bookmark);
+                        }
+                    }
+                    let _ = self.set_parent(branch, previous_parent.as_deref());
+                    return Err(err);
+                }
+            }
+        }
+        Ok(ReparentOutcome { parent, rebuilt })
+    }
+
+    /// Rebuild `branch` onto `new_base`: stash its uncommitted tracked
+    /// changes, reset the branch to `new_base`, re-pick its own commits
+    /// (`base..branch`) oldest-first, and move the `gk-base-commit` bookmark
+    /// to `new_base`; then restore the stash.
+    ///
+    /// On a rebuild failure the branch is restored to its original tip and
+    /// bookmark, and any stash taken is popped back onto it, best-effort, and
+    /// the error is returned. (`cherry_pick` has already rolled its own picks
+    /// back, so the worktree is at `new_base` when this starts.) A stash that
+    /// conflicts with the rebuilt history is [`RebuildOutcome::StashConflict`]
+    /// : the branch keeps its rebuilt history and the stash remains in the
+    /// stash list.
+    fn rebuild_branch_onto(
+        &self,
+        branch: &str,
+        base: git2::Oid,
+        new_base: git2::Oid,
+    ) -> Result<RebuildOutcome> {
+        let mut worktree = self.managed_worktree(&branch.replace('/', "-"))?;
+        let original_tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
+
+        // The branch's own commits, oldest-first: the revwalk's newest-first
+        // order reversed.
+        let mut own: Vec<String> = self
+            .commits_in_range(&base.to_string(), &format!("refs/heads/{branch}"))?
+            .map(|commit| commit.map(|commit| commit.id().to_string()))
+            .collect::<Result<Vec<_>>>()?;
+        own.reverse();
+
+        let stashed = worktree.stash_tracked_changes()?;
+
+        let rebuilt = (|| -> Result<()> {
+            worktree.hard_reset_to(&new_base.to_string())?;
+            worktree.cherry_pick(own.iter())?;
+            self.set_base_commit(branch, new_base)
+        })();
+
+        match rebuilt {
+            Ok(()) => {
+                if stashed && let Err(err) = worktree.stash_pop() {
+                    return Ok(RebuildOutcome::StashConflict(git2::Error::new(
+                        git2::ErrorCode::GenericError,
+                        git2::ErrorClass::Stash,
+                        format!(
+                            "rebuilt {branch} but could not restore the stashed \
+                             changes (they remain in the stash list): {err}"
+                        ),
+                    )));
+                }
+                let tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
+                Ok(RebuildOutcome::Done(tip))
+            }
+            Err(err) => {
+                // Restore the branch to its original tip and bookmark and pop
+                // the stash back onto it, best-effort: the original error is
+                // what we report.
+                let _ = worktree.hard_reset_to(&original_tip.to_string());
+                let _ = self.set_base_commit(branch, base);
+                if stashed {
+                    let _ = worktree.stash_pop();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// `branch` and its descendants, in depth-first parent-first order, for
+    /// the reparent rebuild: a branch comes before its children, so each
+    /// child can rebuild onto its parent's new tip. Guarded against
+    /// pre-existing cycles in the recorded parents: each branch is visited at
+    /// most once.
+    fn reparent_order(&self, branch: &str) -> Result<Vec<String>> {
+        fn collect(
+            keeper: &GitKeeper,
+            branch: &str,
+            order: &mut Vec<String>,
+            seen: &mut HashSet<String>,
+        ) -> Result<()> {
+            if !seen.insert(branch.to_string()) {
+                return Ok(());
+            }
+            order.push(branch.to_string());
+            for child in keeper.children(branch)? {
+                collect(keeper, &child, order, seen)?;
+            }
+            Ok(())
+        }
+
+        let mut order = Vec::new();
+        collect(self, branch, &mut order, &mut HashSet::new())?;
+        Ok(order)
+    }
+
     /// Update the current branch from `remote` by rebasing the local commits
     /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
     /// `git pull --rebase --autostash`.
@@ -616,6 +877,17 @@ impl GitKeeper {
             format!("no branch `{name}`: looked for {local} and {remote_ref}"),
         ))
     }
+}
+
+/// The outcome of rebuilding one branch of a reparent onto a new base.
+enum RebuildOutcome {
+    /// The branch was rebuilt and any stashed changes restored; the value is
+    /// the branch's new tip.
+    Done(git2::Oid),
+    /// The branch was rebuilt, but its stashed changes conflict with the
+    /// rebuilt history and remain in the stash list; the error is what the
+    /// whole reparent reports.
+    StashConflict(git2::Error),
 }
 
 /// The config key holding the parent branch name of `branch`. The branch
@@ -2474,6 +2746,202 @@ mod pull_tests {
         assert!(
             repo.git_stdout(&["status", "--porcelain"]).is_empty(),
             "the worktree is untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reparent_tests {
+    use crate::testutil::TestRepo;
+    use crate::ReparentOutcome;
+
+    /// Write `file` in `branch`'s managed worktree and commit it there.
+    fn commit_in_worktree(repo: &TestRepo, branch: &str, file: &str, contents: &str, msg: &str) {
+        let dir = format!(".git/gitkeeper/{branch}");
+        repo.write_file(format!("{dir}/{file}"), contents);
+        repo.git_run(&["-C", dir.as_str(), "add", file]);
+        repo.git_run(&["-C", dir.as_str(), "commit", "-q", "-m", msg]);
+    }
+
+    #[test]
+    fn no_update_changes_only_the_parent_metadata() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+        commit_in_worktree(&repo, "C", "c.txt", "C content", "c commit");
+        let b_tip = repo.git_stdout(&["rev-parse", "refs/heads/B"]);
+        let b_base = repo.keeper().base_commit("B").unwrap();
+        let c_tip = repo.git_stdout(&["rev-parse", "refs/heads/C"]);
+        let c_base = repo.keeper().base_commit("C").unwrap();
+
+        let outcome = repo.keeper().reparent("B", Some("main"), true).unwrap();
+
+        assert_eq!(
+            outcome,
+            ReparentOutcome {
+                parent: Some("main".to_string()),
+                rebuilt: Vec::new(),
+            },
+            "the parent is recorded and nothing is rebuilt"
+        );
+        assert_eq!(
+            repo.keeper().parent("B").unwrap(),
+            Some("main".to_string()),
+            "gk-parent is rewritten"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/B"]),
+            b_tip,
+            "the history is left alone"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("B").unwrap(),
+            b_base,
+            "the bookmark is left alone"
+        );
+        assert_eq!(
+            repo.keeper().parent("C").unwrap(),
+            Some("B".to_string()),
+            "descendants are untouched"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/C"]),
+            c_tip,
+            "a descendant's history is left alone"
+        );
+        assert_eq!(
+            repo.keeper().base_commit("C").unwrap(),
+            c_base,
+            "a descendant's bookmark is left alone"
+        );
+    }
+
+    #[test]
+    fn reparent_without_onto_clears_the_parent() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+
+        let outcome = repo.keeper().reparent("A", None, true).unwrap();
+
+        assert_eq!(outcome.parent, None);
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            None,
+            "gk-parent is cleared, the default-branch representation"
+        );
+    }
+
+    #[test]
+    fn reparent_rejects_an_unmanaged_branch() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+
+        let err = repo
+            .keeper()
+            .reparent("ghost", Some("main"), false)
+            .unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("main".to_string()),
+            "nothing changed"
+        );
+    }
+
+    #[test]
+    fn reparent_rejects_an_unknown_onto() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+
+        let err = repo.keeper().reparent("A", Some("nope"), false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert!(
+            err.message().contains("no branch"),
+            "the error names the branch it could not resolve: {}",
+            err.message()
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("main".to_string()),
+            "nothing changed"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            a_tip,
+            "the history is untouched"
+        );
+    }
+
+    #[test]
+    fn reparent_rejects_onto_itself_or_a_descendant() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        repo.keeper().create("C", Some("B"), None, false).unwrap();
+
+        for onto in ["A", "B", "C"] {
+            let err = repo.keeper().reparent("A", Some(onto), false).unwrap_err();
+            assert_eq!(
+                err.code(),
+                git2::ErrorCode::Invalid,
+                "onto {onto} — itself or a descendant — must be rejected"
+            );
+        }
+        let err = repo.keeper().reparent("A", Some("B"), false).unwrap_err();
+        assert!(
+            err.message().contains("stacked on it"),
+            "the error explains the cycle: {}",
+            err.message()
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("main".to_string()),
+            "nothing changed"
+        );
+    }
+
+    #[test]
+    fn reparent_rejects_a_subtree_branch_missing_its_bookmark() {
+        let repo = TestRepo::new("main");
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+        repo.git_run(&["config", "--unset", "branch.B.gk-base-commit"]);
+
+        let err = repo.keeper().reparent("A", Some("main"), false).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::Invalid);
+        assert!(
+            err.message().contains("no gk-base-commit"),
+            "the error names the branch without a bookmark: {}",
+            err.message()
+        );
+        assert_eq!(
+            repo.keeper().parent("A").unwrap(),
+            Some("main".to_string()),
+            "validation happens before anything is mutated"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            a_tip,
+            "the history is untouched"
         );
     }
 }

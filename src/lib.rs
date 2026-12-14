@@ -83,6 +83,19 @@ pub enum PullOutcome {
     },
 }
 
+/// What [`GitKeeper::reparent`] did to a stacked branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReparentOutcome {
+    /// The new parent branch name as recorded, or `None` when the branch was
+    /// reparented onto the default branch (no `gk-parent` recorded — the
+    /// representation a branch created without `--from` has).
+    pub parent: Option<String>,
+    /// The branches whose history was rebuilt, parent-first: the reparented
+    /// branch itself followed by its descendants in depth-first order. Empty
+    /// when the rebuild was skipped (`no_update`).
+    pub rebuilt: Vec<String>,
+}
+
 /// Resolve the default remote of a repository.
 ///
 /// The signals consulted, in order:

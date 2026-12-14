@@ -51,6 +51,33 @@ impl Worktree {
             .is_empty())
     }
 
+    /// Stash the worktree's uncommitted tracked changes — the autostash step
+    /// of the reparent rebuild, which matches [`crate::GitKeeper::pull`]'s —
+    /// and report whether anything was stashed.
+    ///
+    /// Only tracked changes count: untracked and ignored files are left in
+    /// place, matching the check `pull`'s autostash uses.
+    pub(crate) fn stash_tracked_changes(&mut self) -> Result<bool> {
+        let keep = git2::Status::WT_NEW.union(git2::Status::IGNORED);
+        let dirty = self
+            .repo
+            .statuses(None)?
+            .iter()
+            .any(|entry| !entry.status().difference(keep).is_empty());
+        if dirty {
+            self.repo
+                .stash_save2(&self.repo.signature()?, None, None)?;
+        }
+        Ok(dirty)
+    }
+
+    /// Pop the most recent stash back into this worktree — the restore step
+    /// of the autostash. Fails when the stashed changes conflict with the
+    /// current working tree, leaving the stash in the stash list.
+    pub(crate) fn stash_pop(&mut self) -> Result<()> {
+        self.repo.stash_pop(0, None)
+    }
+
     /// How the branch this worktree is checked out on compares with its copy
     /// on `remote`.
     ///
