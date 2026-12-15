@@ -3,6 +3,10 @@ name = "gitkeeper"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "gk"
+path = "src/main.rs"
+
 [dependencies]
 console = "0.16"
 defcmd = "0.1.2"

@@ -80,7 +80,7 @@
         {
           default = {
             type = "app";
-            program = "${gitkeeper}/bin/gitkeeper";
+            program = "${gitkeeper}/bin/gk";
           };
         }
       );
