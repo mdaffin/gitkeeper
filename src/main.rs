@@ -476,9 +476,9 @@ fn reparent(
         );
     }
     if push && no_update {
-        unimplemented!(
-            "gk reparent: --push with --no-update is not supported; pushing a branch whose history did not change is meaningless"
-        );
+        return Err(err_to_error(
+            "gk reparent: --push with --no-update is not supported; pushing a branch whose history did not change is meaningless",
+        ));
     }
     let repo = GitKeeper::discover(".")?;
 
@@ -939,8 +939,8 @@ fn prompt_new_branch_name() -> Result<Option<String>, Error> {
     Ok(Some(name))
 }
 
-/// Wrap an error in an [`Error`], so interactive prompts report
-/// failures like the rest of the CLI.
+/// Wrap an error in an [`Error`], so failures — interactive prompt
+/// failures and CLI validation alike — report like the rest of the CLI.
 fn err_to_error<E: std::fmt::Display>(err: E) -> Error {
     git2::Error::new(
         git2::ErrorCode::GenericError,
