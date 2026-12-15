@@ -147,10 +147,21 @@ impl GitKeeper {
     /// Load a worktree by name.
     ///
     /// Fails with [`git2::ErrorCode::NotFound`] when no worktree has this
-    /// name.
+    /// name; the error names the worktree.
     pub fn managed_worktree(&self, name: &str) -> Result<Worktree> {
-        let worktree = self.inner.find_worktree(name)?;
-        Worktree::open(worktree)
+        match self.inner.find_worktree(name) {
+            Ok(worktree) => Worktree::open(worktree),
+            // libgit2 signals a missing worktree with a bare ENOTFOUND and no
+            // message, so git2 would report whatever stale error libgit2 left
+            // behind — opening a repo swallows the missing `.git/shallow`
+            // without clearing it. Say what actually went wrong instead.
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Worktree,
+                format!("no managed worktree named `{name}`"),
+            )),
+            Err(err) => Err(err),
+        }
     }
 
     /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
@@ -2403,6 +2414,11 @@ mod remove_reparent_tests {
             .remove_and_reparent("ghost", false)
             .unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert_eq!(
+            err.message(),
+            "no managed worktree named `ghost`",
+            "the message names the missing worktree, not a stale libgit2 error"
+        );
         assert_eq!(
             repo.keeper().children("main").unwrap(),
             Vec::<String>::new(),
