@@ -503,6 +503,67 @@ mod worktree_tests {
     }
 
     #[test]
+    fn remove_deletes_the_config_keys_of_the_removed_branch() {
+        let repo = TestRepo::new("main");
+        let wt = repo
+            .keeper()
+            .create("feature", Some("main"), None, false)
+            .unwrap();
+        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        assert!(
+            config.get_string("branch.feature.gk-parent").is_ok()
+                && config.get_string("branch.feature.gk-base-commit").is_ok(),
+            "test setup: both metadata keys are recorded before removal"
+        );
+
+        wt.remove(false).unwrap();
+
+        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        for key in ["branch.feature.gk-parent", "branch.feature.gk-base-commit"] {
+            assert_eq!(
+                config.get_string(key).unwrap_err().code(),
+                git2::ErrorCode::NotFound,
+                "{key} is gone with the branch"
+            );
+        }
+    }
+
+    // `Worktree::remove` deletes the branch after pruning the worktree and
+    // relies on libgit2 to clean up the branch's config section with it.
+    #[test]
+    fn branch_delete_removes_the_config_section_of_the_branch() {
+        let repo = TestRepo::new("main");
+        let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
+
+        let git_repo = git2::Repository::open(repo.path()).unwrap();
+        let commit = git_repo.find_commit(oid).unwrap();
+        let mut branch = git_repo.branch("topic", &commit, false).unwrap();
+        {
+            let mut config = git_repo.config().unwrap();
+            config.set_str("branch.topic.gk-parent", "main").unwrap();
+            config
+                .set_str("branch.topic.gk-base-commit", &oid.to_string())
+                .unwrap();
+            assert!(
+                config.get_string("branch.topic.gk-parent").is_ok()
+                    && config.get_string("branch.topic.gk-base-commit").is_ok(),
+                "test setup: both keys are set before deletion"
+            );
+        }
+
+        branch.delete().unwrap();
+
+        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        for key in ["branch.topic.gk-parent", "branch.topic.gk-base-commit"] {
+            assert_eq!(
+                config.get_string(key).unwrap_err().code(),
+                git2::ErrorCode::NotFound,
+                "{key} is gone with the branch"
+            );
+        }
+    }
+
+    #[test]
     fn remove_only_affects_that_worktree() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");

@@ -1233,8 +1233,9 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
         // Leave stale keys behind, pointing at a commit that is not the default
-        // base: git does not delete `branch.<name>.*` when a branch is deleted,
-        // so keys can outlive the branch they describe.
+        // base. Branch deletion removes the branch's whole `branch.<name>.*`
+        // section (and renaming moves it to the new name), so stale keys can
+        // only come from hand-written config, which `create` must not inherit.
         repo.git_run(&["branch", "topic"]);
         repo.write_file("topic-only.txt", "topic");
         repo.commit_all("topic moves ahead");
