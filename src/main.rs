@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 use std::collections::{HashMap, HashSet};
+use std::process::{Command, ExitCode};
 
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
@@ -517,6 +518,35 @@ fn reparent(
     Ok(())
 }
 
+/// Run a git command inside the worktree associated with the given branch
+#[command]
+fn run_in(
+    /// The branch whose worktree the command runs in
+    branch: String,
+    /// The git command and its arguments; put `--` before them so flags
+    /// belonging to the git command are passed through instead of being
+    /// parsed as flags of this command
+    #[rest]
+    args: Vec<String>,
+) -> Result<ExitCode, Error> {
+    let repo = GitKeeper::discover(".")?;
+    let worktree = repo.managed_worktree(&branch.replace('/', "-"))?;
+
+    // Run git with the worktree as the working directory, so it acts on the
+    // branch's checkout just as `git -C <worktree>` would, and pass its exit
+    // code through so callers can tell success from failure. A git killed by
+    // a signal has no exit code, so that counts as failure.
+    let status = Command::new("git")
+        .args(&args)
+        .current_dir(worktree.path())
+        .status()
+        .map_err(|err| err_to_error(format!("failed to run git: {err}")))?;
+    Ok(match status.code() {
+        Some(code) => ExitCode::from(code as u8),
+        None => ExitCode::FAILURE,
+    })
+}
+
 // Deferred commands (not yet implemented).
 #[allow(unused)]
 /// Push a branch that is managed by gitkeeper and create a github pr for it
@@ -544,17 +574,6 @@ fn pr(
     let repo = GitKeeper::discover(".")?;
     unimplemented!(
         "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, --remote, and --force-with-lease"
-    );
-    Ok(())
-}
-
-#[allow(unused)]
-/// Run the git command in the worktree associated with the given branch
-#[command]
-fn run_in(branch: String, #[rest] args: Vec<String>) -> Result<(), Error> {
-    let repo = GitKeeper::discover(".")?;
-    unimplemented!(
-        "gk run-in: running a git command inside a branch's worktree is not yet implemented; the whole command is deferred (it takes no flags)"
     );
     Ok(())
 }

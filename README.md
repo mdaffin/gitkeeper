@@ -211,10 +211,12 @@ stacked on top.
 
 ### `gk run-in`
 
-Run a git command inside the worktree of a specific branch.
+Run a git command inside the worktree of a specific branch. Put `--` before
+the command's own flags so they are passed through to git instead of being
+parsed as flags of `gk`:
 
 ```sh
-gk run-in my-feature log --oneline -5
+gk run-in my-feature -- log --oneline -5
 ```
 
 ## Managing branches
