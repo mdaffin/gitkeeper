@@ -42,7 +42,7 @@ nix build .                     # or build a release binary
 - **Branch.** A stack of commits picked off your main branch, managed entirely by
   gitkeeper. Each lives in its own `git worktree`, so you never have a dirty
   working tree just to be _on_ a branch.
-- **Stacked PRs.** A chain of branches, each based on the one before and each with
+- **Stacked PRs.** A stack of branches, each based on the one before and each with
   a single commit. Useful when finishing a feature needs a refactor first — raise
   the refactor in isolation, then your feature on top of it, without juggling
   worktrees.
@@ -98,7 +98,7 @@ git commit
 git add -p
 git commit
 
-gk cherry-pick --create-branch --pr --chained
+gk cherry-pick --create-branch --pr --stacked
 gk status
 ```
 
@@ -126,7 +126,7 @@ interactive list so you can pick which ones to include.
 | `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                                  |
 | `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                         |
 | `--no-web`        |       | Create the PR directly instead of opening it in the browser.                                                                                                                             |
-| `--chained`       |       | Create a chain of branches for **each** commit — `prefix-1`, `prefix-2`, and so on — each based on the one before, instead of a single branch. `--branch` is the branch-name prefix.     |
+| `--stacked`       |       | Create a branch for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix.     |
 | `--force`         | `-f`  | Force branch creation and pushing.                                                                                                                                                       |
 | `commits`         |       | Commits to cherry-pick, e.g. the hash or range. Omitted, or `--empty`, for the interactive picker.                                                                                       |
 

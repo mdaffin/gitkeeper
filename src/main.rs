@@ -155,9 +155,9 @@ fn cherry_pick(
     /// Base the new branch on this branch name
     #[flag(-F)]
     from: Option<String>,
-    /// Create a chain of branches for each commit, each based on the one before, instead of using a single branch
+    /// Create a branch for each commit, each stacked on the one before, instead of using a single branch
     #[flag]
-    chained: bool,
+    stacked: bool,
     /// Create the branch and worktree before doing the cherry-pick
     #[flag(-c)]
     create_branch: bool,
@@ -177,9 +177,9 @@ fn cherry_pick(
     #[rest]
     commits: Vec<String>,
 ) -> Result<(), Error> {
-    if pr || draft || no_web || chained {
+    if pr || draft || no_web || stacked {
         unimplemented!(
-            "gk cherry-pick: GitHub pull-request support is not yet implemented; --pr (which implies a push), --draft, --no-web, and --chained are deferred"
+            "gk cherry-pick: GitHub pull-request support is not yet implemented; --pr (which implies a push), --draft, --no-web, and --stacked are deferred"
         );
     }
 
@@ -669,11 +669,11 @@ struct Planned {
 /// print depth-first, a branch's section after its parent's, with stacks and
 /// siblings sorted alphabetically by name. A stack of two or more branches gets
 /// lettered IDs: stacks are lettered `a`, `b`, … in root order (solos consume no
-/// letter) and the root is `<letter>1`; a branch's only child continues the
-/// chain by stepping the number up (`a1` → `a2`), while a branch with several
-/// children forks, each child opening a lettered lineage — `a2a1`, `a2b1`, … —
-/// whose own numbers count its chain. Solo branches (a root with no children)
-/// and detached worktrees get no ID.
+/// letter) and the root is `<letter>1`; a branch's only child continues the stack
+/// by stepping the number up (`a1` → `a2`), while a branch with several children
+/// forks, each child opening a lettered lineage — `a2a1`, `a2b1`, … — numbered
+/// from 1. Solo branches (a root with no children) and detached worktrees get no
+/// ID.
 ///
 /// Solos print before all stacks, keeping the lettered structure contiguous.
 ///
@@ -711,8 +711,9 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
         .collect();
     roots.sort_by_key(|&i| metas[i].name);
 
-    // Reachability from the roots, to break cycles: a branch whose parent chain
-    // never lands on a root is in a cycle and must be printed some other way.
+    // Reachability from the roots, to break cycles: a branch whose recorded
+    // parents never land on a root is in a cycle and must be printed some
+    // other way.
     let mut reached = HashSet::new();
     let mut queue: Vec<usize> = roots.clone();
     while let Some(i) = queue.pop() {
@@ -768,7 +769,7 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
 }
 
 /// Append `index`'s subtree to `planned`, depth-first. The branch prints under
-/// the ID `prefix` plus `number`. A single child continues the chain by stepping
+/// the ID `prefix` plus `number`. A single child continues the stack by stepping
 /// the number up; several children fork, each opening a lettered lineage —
 /// `<id>a1`, `<id>b1`, … — numbered from 1. A branch already `visited` is
 /// skipped, breaking any cycle.
@@ -791,7 +792,7 @@ fn plan_subtree(
     });
     if let Some(kids) = children.get(metas[index].name) {
         if kids.len() == 1 {
-            // A single child continues the chain: the number steps up.
+            // A single child continues the stack: the number steps up.
             plan_subtree(
                 kids[0],
                 prefix,
@@ -1143,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_steps_the_number_up() {
+    fn a_stack_steps_the_number_up() {
         let planned = plan(&[
             ("fix", None, true),
             ("feat", Some("fix"), true),
@@ -1275,9 +1276,9 @@ mod tests {
             ("n4", Some("n3"), true),
             ("fork-a", Some("n4"), true),
             ("fork-b", Some("n4"), true),
-            ("b-chain", Some("fork-b"), true),
-            ("b2-fork-a", Some("b-chain"), true),
-            ("b2-fork-b", Some("b-chain"), true),
+            ("b-stack", Some("fork-b"), true),
+            ("b2-fork-a", Some("b-stack"), true),
+            ("b2-fork-b", Some("b-stack"), true),
         ]);
         assert_eq!(
             planned,
@@ -1288,7 +1289,7 @@ mod tests {
                 ("n4".to_string(), Some("a4".to_string())),
                 ("fork-a".to_string(), Some("a4a1".to_string())),
                 ("fork-b".to_string(), Some("a4b1".to_string())),
-                ("b-chain".to_string(), Some("a4b2".to_string())),
+                ("b-stack".to_string(), Some("a4b2".to_string())),
                 ("b2-fork-a".to_string(), Some("a4b2a1".to_string())),
                 ("b2-fork-b".to_string(), Some("a4b2b1".to_string())),
             ]
@@ -1338,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn chain_removal_orders_children_before_parents() {
+    fn stack_removal_orders_children_before_parents() {
         let parents = |name: &str| match name {
             "B" => Some("A".to_string()),
             "C" => Some("B".to_string()),
@@ -1357,7 +1358,7 @@ mod tests {
         assert_eq!(
             three,
             vec!["C".to_string(), "B".to_string(), "A".to_string()],
-            "a three-branch chain orders from the leaf down"
+            "a three-branch stack orders from the leaf down"
         );
     }
 
@@ -1379,12 +1380,12 @@ mod tests {
             "B".to_string(),
             "y".to_string(),
         ];
-        let chain_parents = |name: &str| match name {
+        let stack_parents = |name: &str| match name {
             "B" => Some("A".to_string()),
             _ => Some("main".to_string()),
         };
         assert_eq!(
-            removal_order(&interleaved, chain_parents),
+            removal_order(&interleaved, stack_parents),
             vec![
                 "x".to_string(),
                 "B".to_string(),

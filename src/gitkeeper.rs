@@ -2159,7 +2159,7 @@ mod children_tests {
     use crate::testutil::TestRepo;
 
     #[test]
-    fn chain_returns_only_direct_children() {
+    fn stack_returns_only_direct_children() {
         let repo = TestRepo::new("main");
         repo.keeper()
             .create("A", Some("main"), None, false)
