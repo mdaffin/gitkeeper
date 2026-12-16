@@ -441,11 +441,11 @@ mod worktree_tests {
     }
 
     #[test]
-    fn name_is_the_flattened_name_for_multi_segment_branches() {
+    fn name_is_the_encoded_branch_name_for_multi_segment_branches() {
         let mut repo = TestRepo::new("main");
         let wt = created(&mut repo, "feature/foo");
 
-        assert_eq!(wt.name().unwrap().unwrap(), "feature-foo");
+        assert_eq!(wt.name().unwrap().unwrap(), "feature%2Ffoo");
     }
 
     #[test]
@@ -590,7 +590,7 @@ mod worktree_tests {
             .unwrap()
             .map(|w| w.unwrap().name().unwrap().unwrap().to_string())
             .collect();
-        assert_eq!(names, vec!["feature-b".to_string()]);
+        assert_eq!(names, vec!["feature%2Fb".to_string()]);
     }
 
     #[test]

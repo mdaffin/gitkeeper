@@ -27,12 +27,15 @@ impl GitKeeper {
     /// Create a new branch and a gitkeeper-managed worktree for it.
     ///
     /// The branch `name` is created based on `from` and checked out in a
-    /// worktree under [`Self::data_dir`], with `/` in the name replaced by
-    /// `-`. `from` is a branch name, not an arbitrary revision: it resolves
-    /// to the local branch of that name if it exists, and otherwise to the
-    /// branch of the same name on `remote`; with `None`, the base is
-    /// `remote`'s default branch (`refs/remotes/<remote>/HEAD`). `remote`
-    /// defaults to [`Self::default_remote`] when `None`.
+    /// worktree at `<data_dir>/<name>` — nested paths that cannot collide,
+    /// since git forbids a branch and one extending its name with `/`. The
+    /// worktree's admin name percent-encodes the branch name (`feature/foo`
+    /// becomes `feature%2Ffoo`), since a worktree name cannot contain `/`.
+    /// `from` is a branch name, not an arbitrary revision: it resolves to the
+    /// local branch of that name if it exists, and otherwise to the branch of
+    /// the same name on `remote`; with `None`, the base is `remote`'s default
+    /// branch (`refs/remotes/<remote>/HEAD`). `remote` defaults to
+    /// [`Self::default_remote`] when `None`.
     ///
     /// Records `branch.<name>.gk-base-commit` for the new branch, and
     /// `branch.<name>.gk-parent` when `from` is given, in the repository's
@@ -61,8 +64,7 @@ impl GitKeeper {
         remote: Option<&str>,
         force: bool,
     ) -> Result<Worktree> {
-        let worktree_name = name.replace("/", "-");
-        let path = self.data_dir().join(&worktree_name);
+        let path = self.data_dir().join(name);
 
         let reference = match from {
             Some(from) => self.resolve_branch_ref(from, remote)?,
@@ -108,11 +110,20 @@ impl GitKeeper {
             .into_reference();
 
         let result = (|| {
-            std::fs::create_dir_all(self.data_dir()).map_err(io_err_to_git2)?;
+            // The worktree path may be nested; ensure its parent exists.
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| io_err_to_git2(std::io::Error::other(
+                        "worktree path has no parent directory",
+                    )))?,
+            )
+            .map_err(io_err_to_git2)?;
 
             let mut options = git2::WorktreeAddOptions::new();
             options.reference(Some(&branch_ref));
-            let worktree = self.inner.worktree(&worktree_name, &path, Some(&options))?;
+            let worktree = self
+                .inner
+                .worktree(&worktree_admin_name(name), &path, Some(&options))?;
             Worktree::open(worktree)
         })();
 
@@ -402,7 +413,7 @@ impl GitKeeper {
         let mut children = Vec::new();
         for worktree in self.managed_worktrees()? {
             let worktree = worktree?;
-            // The worktree's name is the branch name with `/` replaced by `-`,
+            // The worktree's admin name is the percent-encoded branch name,
             // so the config key cannot be derived from it; the checked-out
             // branch's name is the branch name the key uses.
             let checked_out = match worktree.branch() {
@@ -930,7 +941,7 @@ enum RebuildOutcome {
 
 /// The config key holding the parent branch name of `branch`. The branch
 /// name goes into the key verbatim — a name containing `/` is stored
-/// unchanged; only _worktree_ names have `/` replaced by `-`.
+/// unchanged; only _worktree_ admin names are encoded (`/` → `%2F`).
 fn parent_key(branch: &str) -> String {
     format!("branch.{branch}.gk-parent")
 }
@@ -949,6 +960,39 @@ fn remove_key_tolerating_missing(config: &mut git2::Config, key: &str) -> Result
         Ok(()) => Ok(()),
         Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+/// The admin name for a worktree checking out `branch`: the branch name with
+/// `/` and `%` percent-encoded (`feature/foo` becomes `feature%2Ffoo`).
+///
+/// Admin names may not contain `/`, and encoding `%` first keeps the mapping
+/// injective: `a/b` and a literal `a%2Fb` encode differently.
+fn worktree_admin_name(branch: &str) -> String {
+    branch.replace('%', "%25").replace('/', "%2F")
+}
+
+#[cfg(test)]
+mod worktree_admin_name_tests {
+    use super::worktree_admin_name;
+
+    #[test]
+    fn slash_free_names_are_unchanged() {
+        assert_eq!(worktree_admin_name("feature"), "feature");
+        assert_eq!(worktree_admin_name("feature-foo"), "feature-foo");
+    }
+
+    #[test]
+    fn slashes_are_encoded() {
+        assert_eq!(worktree_admin_name("feature/foo"), "feature%2Ffoo");
+        assert_eq!(worktree_admin_name("a/b/c"), "a%2Fb%2Fc");
+    }
+
+    #[test]
+    fn percent_is_encoded_first_so_encoding_is_injective() {
+        assert_eq!(worktree_admin_name("a%2Fb"), "a%252Fb");
+        assert_ne!(worktree_admin_name("a/b"), worktree_admin_name("a%2Fb"));
+        assert_eq!(worktree_admin_name("100%"), "100%25");
     }
 }
 
@@ -1322,12 +1366,9 @@ mod create_branch_tests {
     fn removes_new_branch_when_worktree_creation_fails() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        // Occupy the `feature-foo` worktree name with a different branch so the
-        // next create (which flattens to the same name) fails at worktree creation
-        // rather than at branch creation.
-        repo.keeper()
-            .create("feature-foo", None, None, false)
-            .unwrap();
+        // Occupy the nested path `feature/foo` would use with an unrelated
+        // worktree, so create fails at worktree creation, not branch creation.
+        repo.add_unmanaged_worktree(".git/gitkeeper/feature/foo", "occupant");
 
         let err = repo
             .keeper()
@@ -1339,7 +1380,7 @@ mod create_branch_tests {
             "the newly-created branch must be rolled back when worktree creation fails"
         );
         assert!(
-            repo.has_branch("feature-foo"),
+            repo.has_branch("occupant"),
             "a pre-existing branch must be left alone"
         );
         assert_eq!(
@@ -1428,10 +1469,10 @@ mod create_branch_tests {
             repo.git_stdout(&["rev-parse", "origin/main"]),
             "the multi-segment branch is based on the remote default branch"
         );
-        let wt = repo.path().join(".git/gitkeeper/feature-foo");
+        let wt = repo.path().join(".git/gitkeeper/feature/foo");
         assert!(
             wt.join(".git").exists(),
-            "worktree is checked out at data_dir()/feature-foo"
+            "worktree is checked out at data_dir()/feature/foo"
         );
         assert!(
             repo.keeper().managed_worktrees().unwrap().any(|wt| wt
@@ -1439,8 +1480,96 @@ mod create_branch_tests {
                 .name()
                 .unwrap()
                 .unwrap()
-                == "feature-foo"),
-            "the worktree is listed by managed_worktrees() with `/` replaced by `-`"
+                == "feature%2Ffoo"),
+            "the worktree is listed by managed_worktrees() under its encoded admin name"
+        );
+    }
+
+    #[test]
+    fn slashed_and_flattened_branches_coexist() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        let slashed = repo.keeper().create("feature/foo", None, None, false).unwrap();
+        let flattened = repo.keeper().create("feature-foo", None, None, false).unwrap();
+
+        assert_ne!(
+            slashed.path(),
+            flattened.path(),
+            "the two branches get distinct worktree paths"
+        );
+        assert_eq!(
+            slashed.path(),
+            &repo.path().join(".git/gitkeeper/feature/foo"),
+            "the slashed branch's worktree lives at the nested path"
+        );
+        assert_eq!(
+            flattened.path(),
+            &repo.path().join(".git/gitkeeper/feature-foo")
+        );
+        assert!(
+            repo.keeper().worktree_for_branch("feature/foo").is_ok(),
+            "the slashed branch resolves via worktree_for_branch"
+        );
+        assert_eq!(
+            repo.keeper()
+                .worktree_for_branch("feature-foo")
+                .unwrap()
+                .path(),
+            flattened.path(),
+            "the flattened branch resolves to its own worktree, not the nested one"
+        );
+
+        // The admin name stays slash-free, so `git worktree list` enumerates
+        // the worktree and the `worktrees/<name>/HEAD` revspec (used by
+        // `status`) resolves to the branch's tip.
+        assert_eq!(slashed.name().unwrap().unwrap(), "feature%2Ffoo");
+        let listed = repo.git_stdout(&["worktree", "list", "--porcelain"]);
+        assert!(
+            listed.contains(".git/gitkeeper/feature/foo"),
+            "git enumerates the nested worktree: {listed}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "worktrees/feature%2Ffoo/HEAD"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/feature/foo"]),
+            "the encoded admin name resolves as a revspec"
+        );
+    }
+
+    #[test]
+    fn force_reuses_the_branchs_own_worktree_not_one_sharing_its_old_name() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        // The old flattening collided these two branches on one worktree name.
+        let flattened = repo.keeper().create("feature-foo", None, None, false).unwrap();
+        let flattened_path = flattened.path().to_path_buf();
+        repo.git_run(&[
+            "-C",
+            flattened_path.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "feature-foo work",
+        ]);
+        let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/feature-foo"]);
+
+        repo.keeper()
+            .create("feature/foo", None, None, true)
+            .unwrap();
+
+        assert!(
+            repo.keeper().worktree_for_branch("feature-foo").is_ok(),
+            "the feature-foo worktree survives the force-create"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/feature-foo"]),
+            tip_before,
+            "the feature-foo branch keeps its own commit"
+        );
+        assert!(
+            repo.keeper().worktree_for_branch("feature/foo").is_ok(),
+            "the force-created branch gets its own worktree"
         );
     }
 
