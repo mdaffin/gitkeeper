@@ -211,8 +211,7 @@ fn cherry_pick(
     let worktree = if create_branch {
         repo.create(&branch, from.as_deref(), remote.as_deref(), force)?
     } else {
-        let worktree_name = branch.replace('/', "-");
-        repo.managed_worktree(&worktree_name)?
+        repo.worktree_for_branch(&branch)?
     };
 
     // When no commits are given, list the commits on the current branch that are
@@ -308,8 +307,7 @@ fn push(
             None => return Ok(()),
         },
     };
-    let worktree_name = branch.replace('/', "-");
-    let worktree = repo.managed_worktree(&worktree_name)?;
+    let worktree = repo.worktree_for_branch(&branch)?;
     // The push target: what was given with `-r`, or the worktree branch's
     // own default remote — the one the branch is pushed to without `-r`.
     let remote = match remote {
@@ -503,7 +501,7 @@ fn reparent(
     // target; otherwise each branch is pushed to its own default remote.
     if push {
         for rebuilt in &outcome.rebuilt {
-            let worktree = repo.managed_worktree(&rebuilt.replace('/', "-"))?;
+            let worktree = repo.worktree_for_branch(rebuilt)?;
             let push_remote = match &remote {
                 Some(remote) => remote.clone(),
                 None => worktree.default_remote()?,
@@ -534,7 +532,7 @@ fn run_in(
         return Err(err_to_error("no command given"));
     };
     let repo = GitKeeper::discover(".")?;
-    let worktree = repo.managed_worktree(&branch.replace('/', "-"))?;
+    let worktree = repo.worktree_for_branch(&branch)?;
 
     // Run the command with the worktree as the working directory, so it acts
     // on the branch's checkout just as `git -C <worktree>` would for git, and

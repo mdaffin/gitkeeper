@@ -36,10 +36,9 @@ impl GitKeeper {
     ///
     /// Records `branch.<name>.gk-base-commit` for the new branch, and
     /// `branch.<name>.gk-parent` when `from` is given, in the repository's
-    /// local config. With `force`, an existing branch is replaced and an
-    /// existing worktree is reused: its branch and working tree are reset to
-    /// the base reference and the recorded metadata is updated to match.
-    /// Without `force`, an existing branch or worktree is an error.
+    /// local config. With `force`, an existing branch is replaced and its own
+    /// worktree is reused — reset to the base reference, metadata updated to
+    /// match. Without `force`, an existing branch or worktree is an error.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -79,7 +78,7 @@ impl GitKeeper {
         let base_commit = self.inner.revparse_single(&reference)?.peel_to_commit()?;
 
         if force {
-            match self.managed_worktree(&worktree_name) {
+            match self.worktree_for_branch(name) {
                 Ok(worktree) => {
                     worktree.hard_reset_to(&reference)?;
                     // The branch's base has changed, so rewrite both keys:
@@ -89,9 +88,10 @@ impl GitKeeper {
                     self.set_base_commit(name, base_commit.id())?;
                     return Ok(worktree);
                 }
+                // No worktree has this branch yet: fall through and create one.
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {}
                 Err(err) => return Err(err),
-            };
+            }
         }
 
         // Remember whether we created a new branch, so that if the worktree then
@@ -144,24 +144,52 @@ impl GitKeeper {
         self.inner.commondir().join("gitkeeper")
     }
 
-    /// Load a worktree by name.
+    /// The worktree with `branch` checked out, failing with
+    /// [`git2::ErrorCode::NotFound`] when no worktree has it — the lookup the
+    /// operations that need a worktree start from.
     ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when no worktree has this
-    /// name; the error names the worktree.
-    pub fn managed_worktree(&self, name: &str) -> Result<Worktree> {
-        match self.inner.find_worktree(name) {
-            Ok(worktree) => Worktree::open(worktree),
-            // libgit2 signals a missing worktree with a bare ENOTFOUND and no
-            // message, so git2 would report whatever stale error libgit2 left
-            // behind — opening a repo swallows the missing `.git/shallow`
-            // without clearing it. Say what actually went wrong instead.
-            Err(err) if err.code() == git2::ErrorCode::NotFound => Err(git2::Error::new(
-                git2::ErrorCode::NotFound,
-                git2::ErrorClass::Worktree,
-                format!("no managed worktree named `{name}`"),
-            )),
-            Err(err) => Err(err),
+    /// Git checks a branch out in at most one worktree, so there is at most
+    /// one match. Worktrees with a detached or unborn `HEAD` are skipped:
+    /// they have no branch to match. Every worktree of the repository is
+    /// searched, not only the ones under [`Self::data_dir`], so a single-
+    /// branch operation also reaches an externally placed worktree.
+    pub fn worktree_for_branch(&self, branch: &str) -> Result<Worktree> {
+        let names = self.inner.worktrees()?;
+        for entry in names.iter() {
+            // `iter()` yields `Ok(None)` only for out-of-range indices, which
+            // cannot happen here; skipping keeps the loop total.
+            let Some(name) = entry? else {
+                continue;
+            };
+            let worktree = Worktree::open(self.inner.find_worktree(name)?)?;
+            // The branch check is reduced to a `bool` in its own scope: the
+            // `Branch` borrows the worktree and runs a destructor, so the
+            // borrow must end before the worktree can be returned.
+            let is_match = {
+                let checked_out = match worktree.branch() {
+                    Ok(branch) => branch,
+                    // A detached (or unborn) worktree has no branch to match.
+                    Err(err)
+                        if matches!(
+                            err.code(),
+                            git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                checked_out.name()?.is_some_and(|name| name == branch)
+            };
+            if is_match {
+                return Ok(worktree);
+            }
         }
+        Err(git2::Error::new(
+            git2::ErrorCode::NotFound,
+            git2::ErrorClass::Worktree,
+            format!("branch `{branch}` has no worktree"),
+        ))
     }
 
     /// Iterate over this repo's gitkeeper-managed worktrees (those checked out
@@ -425,8 +453,7 @@ impl GitKeeper {
         // pruned the branch is no longer anyone's child.
         let parent = self.parent(branch)?;
         let children = self.children(branch)?;
-        let worktree_name = branch.replace('/', "-");
-        self.managed_worktree(&worktree_name)?.remove(force)?;
+        self.worktree_for_branch(branch)?.remove(force)?;
         for child in children {
             self.set_parent(&child, parent.as_deref())?;
         }
@@ -487,7 +514,7 @@ impl GitKeeper {
     ) -> Result<ReparentOutcome> {
         // `branch` must be managed: the same NotFound error `remove` reports
         // for a branch with no worktree.
-        self.managed_worktree(&branch.replace('/', "-"))?;
+        self.worktree_for_branch(branch)?;
 
         // The new parent: the name as recorded. An explicit `onto` resolves
         // local-then-remote like `create`'s `from`, and fails before anything
@@ -586,7 +613,7 @@ impl GitKeeper {
                 }
                 Err(err) => {
                     for (done, done_tip, done_bookmark) in &originals[..index] {
-                        if let Ok(worktree) = self.managed_worktree(&done.replace('/', "-")) {
+                        if let Ok(worktree) = self.worktree_for_branch(done) {
                             let _ = worktree.hard_reset_to(&done_tip.to_string());
                             let _ = self.set_base_commit(done, *done_bookmark);
                         }
@@ -617,7 +644,7 @@ impl GitKeeper {
         base: git2::Oid,
         new_base: git2::Oid,
     ) -> Result<RebuildOutcome> {
-        let mut worktree = self.managed_worktree(&branch.replace('/', "-"))?;
+        let mut worktree = self.worktree_for_branch(branch)?;
         let original_tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
 
         // The branch's own commits, oldest-first: the revwalk's newest-first
@@ -2407,7 +2434,7 @@ mod remove_reparent_tests {
     }
 
     #[test]
-    fn a_missing_managed_worktree_is_a_not_found_error() {
+    fn a_missing_worktree_is_a_not_found_error() {
         let repo = TestRepo::new("main");
 
         let err = repo
@@ -2417,8 +2444,8 @@ mod remove_reparent_tests {
         assert_eq!(err.code(), git2::ErrorCode::NotFound);
         assert_eq!(
             err.message(),
-            "no managed worktree named `ghost`",
-            "the message names the missing worktree, not a stale libgit2 error"
+            "branch `ghost` has no worktree",
+            "the message names the branch, not a stale libgit2 error"
         );
         assert_eq!(
             repo.keeper().children("main").unwrap(),
@@ -3280,6 +3307,90 @@ mod reparent_tests {
         assert_eq!(
             repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
             "b commit\na commit\nmain commit\ninitial"
+        );
+    }
+}
+
+#[cfg(test)]
+mod worktree_for_branch_tests {
+    use crate::testutil::TestRepo;
+
+    #[test]
+    fn a_slashed_branch_is_found() {
+        let repo = TestRepo::new("main");
+        let created = repo
+            .keeper()
+            .create("feature/foo", Some("main"), None, false)
+            .unwrap();
+
+        let found = repo
+            .keeper()
+            .worktree_for_branch("feature/foo")
+            .expect("the worktree created for the branch");
+        assert_eq!(found.path(), created.path());
+        assert_eq!(
+            found.branch().unwrap().name().unwrap(),
+            Some("feature/foo"),
+            "the lookup matched the branch the worktree checks out"
+        );
+    }
+
+    #[test]
+    fn an_unmanaged_branch_has_no_worktree() {
+        let repo = TestRepo::new("main");
+        repo.git_run(&["branch", "lonely"]);
+
+        let err = repo.keeper().worktree_for_branch("lonely").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "a branch no worktree checks out has no worktree"
+        );
+        let err = repo.keeper().worktree_for_branch("ghost").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "a branch that does not exist has no worktree"
+        );
+    }
+
+    #[test]
+    fn a_detached_worktree_is_skipped() {
+        let repo = TestRepo::new("main");
+        let path = repo.add_worktree("wip");
+        repo.git_run(&["-C", path.to_str().unwrap(), "checkout", "-q", "--detach"]);
+        assert!(repo.has_branch("wip"), "detaching keeps the branch");
+
+        let err = repo.keeper().worktree_for_branch("wip").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "a detached worktree has no branch to match, so the branch resolves to no worktree"
+        );
+    }
+
+    #[test]
+    fn a_legacy_flattened_worktree_is_found_by_its_branch() {
+        let repo = TestRepo::new("main");
+        // As an older gitkeeper would have left it: the flattened path and
+        // admin name, checking out `feature/foo`.
+        let path = repo.add_unmanaged_worktree(".git/gitkeeper/feature-foo", "feature/foo");
+
+        let err = repo.keeper().worktree_for_branch("feature-foo").unwrap_err();
+        assert_eq!(
+            err.code(),
+            git2::ErrorCode::NotFound,
+            "the flattened worktree name matches no branch"
+        );
+        let found = repo
+            .keeper()
+            .worktree_for_branch("feature/foo")
+            .expect("the legacy worktree");
+        assert_eq!(found.path(), &path);
+        assert_eq!(
+            found.name().unwrap().unwrap(),
+            "feature-foo",
+            "the legacy worktree keeps its flattened admin name"
         );
     }
 }

@@ -153,7 +153,7 @@ impl Worktree {
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let gk = GitKeeper::discover(".")?;
-    /// let wt = gk.managed_worktree("feature")?;
+    /// let wt = gk.worktree_for_branch("feature")?;
     /// wt.push("origin", false)?;
     /// # Ok(())
     /// # }
@@ -244,7 +244,7 @@ impl Worktree {
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let gk = GitKeeper::discover(".")?;
-    /// let wt = gk.managed_worktree("feature")?;
+    /// let wt = gk.worktree_for_branch("feature")?;
     /// // Pick main's tip onto this worktree's branch.
     /// let picked = wt.cherry_pick(["refs/heads/main"])?;
     /// # let _ = picked;
