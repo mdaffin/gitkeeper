@@ -99,8 +99,8 @@ pub struct ReparentOutcome {
 }
 
 /// What [`GitKeeper::update`] did: the pull of the default branch, then every
-/// gitkeeper-managed branch rebuilt onto its (moved) parent, skipped, or
-/// failed.
+/// gitkeeper-managed branch rebuilt onto its (moved) parent, skipped, pruned,
+/// or failed.
 #[derive(Debug)]
 pub struct UpdateOutcome {
     /// The pull of the default branch from the remote.
@@ -111,9 +111,16 @@ pub struct UpdateOutcome {
     /// The branches whose parent has not moved, so rebuilding would only
     /// rewrite shas; skipped.
     pub up_to_date: Vec<String>,
-    /// The branches that could not be rebuilt, each with the error reported
-    /// for it. A failed branch's descendants are not rebuilt either and are
-    /// listed here too. The failed branches keep the history they had.
+    /// The branches `--prune` removed because their rebuild left them with no
+    /// commits of their own — everything they held is in their parent's
+    /// history. Their children were reparented onto their parent. Empty
+    /// without `prune`.
+    pub pruned: Vec<String>,
+    /// The branches that could not be rebuilt, or could not be pruned after
+    /// rebuilding, each with the error reported for it. A failed branch's
+    /// descendants are not rebuilt either and are listed here too. The failed
+    /// branches keep the history they had — one that fails to be pruned keeps
+    /// its rebuilt history.
     pub failed: Vec<(String, git2::Error)>,
 }
 

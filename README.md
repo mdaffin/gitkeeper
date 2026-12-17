@@ -160,9 +160,11 @@ own commits onto its parent's new tip, so they track changes, amendments, and
 merges on the default branch. Run it on your default branch. Commits whose
 changes are already on the parent — a pull request merged, squash-merged, or
 rebase-merged there — are skipped instead of being re-applied, so a branch
-whose work is all merged collapses onto its parent's tip. A branch whose
-rebuild fails — a conflict, say — is reported and skipped along with anything
-stacked on it; the rest still update.
+whose work is all merged collapses onto its parent's tip. With `--prune`, a
+branch left with no commits of its own is removed along with its worktree, and
+whatever is stacked on it falls back to its parent; a branch that still holds
+commits is never removed. A branch whose rebuild fails — a conflict, say — is
+reported and skipped along with anything stacked on it; the rest still update.
 
 | Flag            | Short | Description                                                                                                                                    |
 | --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -170,7 +172,7 @@ stacked on it; the rest still update.
 | `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                                                                            |
 | `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                    |
 | `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits.                                                                               |
-| `--prune`       |       | Remove empty or already-merged branches instead of updating them. (Not implemented yet.)                                                       |
+| `--prune`       |       | Remove branches that end up empty after the update — all their work is merged upstream. Branches still holding commits are never removed.      |
 | `branches`      |       | Limit the update to main and these branches. Defaults to all branches. (Not implemented yet: `gk update` always updates all managed branches.) |
 
 ### `gk status`

@@ -423,7 +423,7 @@ fn update(
     /// Push each updated branch to the remote with --force-with-lease
     #[flag(-p)]
     push: bool,
-    /// Remove branches that are empty or already merged upstream instead of updating them
+    /// Remove branches that end up empty after the update — all their work is merged upstream
     #[flag]
     prune: bool,
 ) -> Result<(), Error> {
@@ -437,13 +437,8 @@ fn update(
             "gk update: --interactive is not yet implemented; `gk update` rebases main without interaction"
         );
     }
-    if prune {
-        unimplemented!(
-            "gk update: --prune is not yet implemented; `gk update` only updates branches, it does not remove them"
-        );
-    }
     let mut repo = GitKeeper::discover(".")?;
-    let outcome = repo.update(remote.as_deref(), force)?;
+    let outcome = repo.update(remote.as_deref(), force, prune)?;
 
     match outcome.pull {
         PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
@@ -472,6 +467,9 @@ fn update(
     for name in &outcome.up_to_date {
         println!("{}", color::cyan(format!("{name} already up to date")));
     }
+    for name in &outcome.pruned {
+        println!("{}", color::green(format!("pruned {name}")));
+    }
 
     let mut push_failed: Vec<String> = Vec::new();
     if push {
@@ -495,7 +493,10 @@ fn update(
 
     let mut problems: Vec<String> = Vec::new();
     if !outcome.failed.is_empty() {
-        let total = outcome.updated.len() + outcome.up_to_date.len() + outcome.failed.len();
+        let total = outcome.updated.len()
+            + outcome.up_to_date.len()
+            + outcome.pruned.len()
+            + outcome.failed.len();
         let failed: Vec<String> = outcome
             .failed
             .iter()
