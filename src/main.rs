@@ -437,18 +437,13 @@ fn update(
             "gk update: --interactive is not yet implemented; `gk update` rebases main without interaction"
         );
     }
-    if force {
-        unimplemented!(
-            "gk update: --force (rebuild even if the branches have commits that are not on main, dropping them) is not yet implemented; the rebuild re-picks each branch's own commits without dropping any"
-        );
-    }
     if prune {
         unimplemented!(
             "gk update: --prune is not yet implemented; `gk update` only updates branches, it does not remove them"
         );
     }
     let mut repo = GitKeeper::discover(".")?;
-    let outcome = repo.update(remote.as_deref())?;
+    let outcome = repo.update(remote.as_deref(), force)?;
 
     match outcome.pull {
         PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),

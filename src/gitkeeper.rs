@@ -649,7 +649,7 @@ impl GitKeeper {
         let mut rebuilt = Vec::new();
         let mut base = new_base;
         for (index, (name, _, bookmark)) in originals.iter().enumerate() {
-            match self.rebuild_branch_onto(name, *bookmark, base) {
+            match self.rebuild_branch_onto(name, *bookmark, base, false) {
                 Ok(RebuildOutcome::Done(new_tip)) => {
                     rebuilt.push(name.clone());
                     base = new_tip;
@@ -675,10 +675,79 @@ impl GitKeeper {
         Ok(ReparentOutcome { parent, rebuilt })
     }
 
+    /// The patch-id of `commit`'s change: its diff against the first parent,
+    /// hashed the way `git patch-id` does. A commit with more than one parent
+    /// has no patch of its own and is `None`.
+    fn patch_id(&self, commit: &git2::Commit<'_>) -> Result<Option<git2::Oid>> {
+        if commit.parent_count() > 1 {
+            return Ok(None);
+        }
+        let old_tree = match commit.parent_count() {
+            0 => None,
+            _ => Some(commit.parent(0)?.tree()?),
+        };
+        let diff = self
+            .inner
+            .diff_tree_to_tree(old_tree.as_ref(), Some(&commit.tree()?), None)?;
+        Ok(Some(diff.patchid(None)?))
+    }
+
+    /// The ids of the branch's own commits (`base..tip`) that are already in
+    /// the parent's new history: patch-equivalent to a commit in
+    /// `merge_base(tip, new_base)..new_base`. Rebasing a branch upstream
+    /// gives its commits new shas, so only their patch identifies them;
+    /// re-picking one onto `new_base` would conflict once the parent has
+    /// touched the same region, so the rebuild drops it instead.
+    fn already_applied(
+        &self,
+        base: git2::Oid,
+        tip: git2::Oid,
+        new_base: git2::Oid,
+    ) -> Result<HashSet<String>> {
+        let mut wanted: HashMap<git2::Oid, String> = HashMap::new();
+        for commit in self.commits_in_range(&base.to_string(), &tip.to_string())? {
+            let commit = commit?;
+            if let Some(id) = self.patch_id(&commit)? {
+                wanted.entry(id).or_insert_with(|| commit.id().to_string());
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        // Unrelated histories have no new range to compare against.
+        let from = match self.inner.merge_base(tip, new_base) {
+            Ok(from) => from,
+            Err(err) if err.code() == git2::ErrorCode::NotFound => {
+                return Ok(HashSet::new());
+            }
+            Err(err) => return Err(err),
+        };
+        let mut dropped = HashSet::new();
+        for commit in self.commits_in_range(&from.to_string(), &new_base.to_string())? {
+            let commit = commit?;
+            let Some(id) = self.patch_id(&commit)? else {
+                continue;
+            };
+            if let Some(own) = wanted.get(&id) {
+                dropped.insert(own.clone());
+                if dropped.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+        Ok(dropped)
+    }
+
     /// Rebuild `branch` onto `new_base`: stash its uncommitted tracked
     /// changes, reset the branch to `new_base`, re-pick its own commits
     /// (`base..branch`) oldest-first, and move the `gk-base-commit` bookmark
     /// to `new_base`; then restore the stash.
+    ///
+    /// Own commits that are patch-equivalent to a commit in the parent's new
+    /// history (see [`Self::already_applied`]) are dropped instead of
+    /// re-picked; with `force`, all own commits are dropped and the branch
+    /// collapses onto `new_base`.
     ///
     /// On a rebuild failure the branch is restored to its original tip and
     /// bookmark, and any stash taken is popped back onto it, best-effort, and
@@ -692,6 +761,7 @@ impl GitKeeper {
         branch: &str,
         base: git2::Oid,
         new_base: git2::Oid,
+        force: bool,
     ) -> Result<RebuildOutcome> {
         let mut worktree = self.worktree_for_branch(branch)?;
         let original_tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
@@ -703,6 +773,13 @@ impl GitKeeper {
             .map(|commit| commit.map(|commit| commit.id().to_string()))
             .collect::<Result<Vec<_>>>()?;
         own.reverse();
+
+        if force {
+            own.clear();
+        } else {
+            let dropped = self.already_applied(base, original_tip, new_base)?;
+            own.retain(|id| !dropped.contains(id));
+        }
 
         let stashed = worktree.stash_tracked_changes()?;
 
@@ -966,15 +1043,21 @@ impl GitKeeper {
     /// no worktree) is recorded in [`UpdateOutcome::failed`] and its
     /// descendants are skipped; the remaining branches still update.
     ///
+    /// Commits the branch has of its own that are already in the parent's new
+    /// history — patch-equivalent to one of its commits, as when the branch
+    /// was rebased or squash-merged upstream — are dropped from the rebuild
+    /// instead of re-picked. With `force`, every one of the branch's own
+    /// commits is dropped and the branch collapses onto the parent's tip.
+    ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let mut gk = GitKeeper::discover(".")?;
-    /// gk.update(None)?;
+    /// gk.update(None, false)?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn update(&mut self, remote: Option<&str>) -> Result<UpdateOutcome> {
+    pub fn update(&mut self, remote: Option<&str>, force: bool) -> Result<UpdateOutcome> {
         let remote_name = match remote {
             Some(remote) => remote.to_string(),
             None => self.default_remote()?,
@@ -1058,7 +1141,8 @@ impl GitKeeper {
                 if base == bookmark {
                     return Ok(None);
                 }
-                self.rebuild_branch_onto(&branch, bookmark, base).map(Some)
+                self.rebuild_branch_onto(&branch, bookmark, base, force)
+                    .map(Some)
             })();
 
             match result {
@@ -3867,7 +3951,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert!(
             matches!(outcome.pull, PullOutcome::UpToDate),
@@ -3898,7 +3982,7 @@ mod update_tests {
         commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
         let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.up_to_date, ["A"]);
@@ -3927,7 +4011,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
         assert!(outcome.failed.is_empty());
@@ -3943,7 +4027,7 @@ mod update_tests {
         repo.add_origin("main");
         repo.git_run(&["switch", "-q", "-c", "elsewhere"]);
 
-        let err = repo.keeper().update(None).unwrap_err();
+        let err = repo.keeper().update(None, false).unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         let msg = err.message();
         assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
@@ -3968,7 +4052,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
         assert_eq!(outcome.updated, ["A"]);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/loose"]),
@@ -3996,7 +4080,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-a", "-m", "amended base"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4025,7 +4109,7 @@ mod update_tests {
         repo.git_run(&["config", "branch.B.gk-parent", "ghost"]);
         repo.git_run(&["config", "branch.B.gk-base-commit", &head]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4051,7 +4135,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert_eq!(outcome.updated, ["A"], "the healthy branch still updates");
         assert!(outcome.up_to_date.is_empty());
@@ -4073,7 +4157,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None).unwrap();
+        let outcome = repo.keeper().update(None, false).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.updated, ["A"]);
@@ -4082,6 +4166,103 @@ mod update_tests {
             repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
             "squashed a commit\ninitial",
             "A's commit is already in main, so A collapses onto main's tip"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            repo.git_stdout(&["rev-parse", "main"]),
+            "A sits at main's tip"
+        );
+    }
+
+    #[test]
+    fn update_drops_a_commit_already_rebase_merged_into_its_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("f.txt", "base");
+        repo.commit_all("base content");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "f.txt", "A version", "a commit");
+
+        // Rebase-merged into main: the same change lands upstream under a new
+        // sha, and a later main commit extends the same region — re-picking
+        // A's commit onto the new tip would conflict.
+        repo.write_file("f.txt", "A version");
+        repo.commit_all("squashed a commit");
+        repo.write_file("f.txt", "A version\nmain extends the region");
+        repo.commit_all("main extends the region");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.updated, ["A"]);
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "main extends the region\nsquashed a commit\nbase content\ninitial",
+            "the rebase-merged commit is dropped instead of re-picked"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            repo.git_stdout(&["rev-parse", "main"]),
+            "A collapses onto main's tip"
+        );
+    }
+
+    #[test]
+    fn update_keeps_a_branch_only_commit_when_another_is_dropped() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("f.txt", "base");
+        repo.commit_all("base content");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "f.txt", "A version", "a commit");
+        commit_in_worktree(&repo, "A", "second.txt", "second content", "second commit");
+
+        // The first commit is rebase-merged into main and the region is
+        // extended there; the second commit exists only on A.
+        repo.write_file("f.txt", "A version");
+        repo.commit_all("squashed a commit");
+        repo.write_file("f.txt", "A version\nmain extends the region");
+        repo.commit_all("main extends the region");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.updated, ["A"]);
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "second commit\nmain extends the region\nsquashed a commit\nbase content\ninitial",
+            "only the already-merged commit is dropped; the branch-only commit survives"
+        );
+    }
+
+    #[test]
+    fn update_force_drops_the_branchs_own_commits() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "A", "b.txt", "B content", "b commit");
+
+        // main moves after A was created, so A has to be rebuilt.
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.updated, ["A"]);
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "main commit\ninitial",
+            "force drops the commits that are only on the branch"
         );
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/A"]),
