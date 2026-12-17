@@ -1,0 +1,137 @@
+//! CLI-level tests for `gk update`: the up-to-date, updated, and failed
+//! paths, asserted on the binary's own output.
+
+use std::process::Command;
+
+struct Repo {
+    _tmp: tempfile::TempDir,
+    _origin: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl Repo {
+    fn new() -> Repo {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_path_buf();
+        let origin = tempfile::tempdir().unwrap();
+        let repo = Repo {
+            _tmp: tmp,
+            _origin: origin,
+            path,
+        };
+
+        repo.git(&["init", "-q", "-b", "main", "."]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path.join("README.md"), "## Project").unwrap();
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "initial"]);
+
+        let bare = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(repo._origin.path())
+            .output()
+            .expect("failed to spawn git");
+        assert!(bare.status.success(), "git init --bare failed");
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            repo._origin.path().to_str().unwrap(),
+        ]);
+        repo.git(&["push", "-q", "origin", "main"]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["remote", "set-head", "origin", "main"]);
+
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.path)
+            .output()
+            .expect("failed to spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn gk(&self, args: &[&str]) -> (bool, String, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_gk"))
+            .args(args)
+            .current_dir(&self.path)
+            .output()
+            .expect("failed to spawn gk");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    }
+}
+
+fn assert_contains(haystack: &str, needle: &str, context: &str) {
+    assert!(
+        haystack.contains(needle),
+        "{context}: {haystack:?} does not contain {needle:?}"
+    );
+}
+
+#[test]
+fn update_reports_when_everything_is_up_to_date() {
+    let repo = Repo::new();
+    let (ok, stdout, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+
+    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    assert!(ok, "gk update failed: {stdout}{stderr}");
+    assert_contains(&stdout, "already up to date", "pull line");
+    assert_contains(&stdout, "A already up to date", "branch line");
+}
+
+#[test]
+fn update_reports_rebuilt_branches() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+
+    std::fs::write(repo.path.join("README.md"), "## Project v2").unwrap();
+    repo.git(&["commit", "-q", "-am", "v2"]);
+    repo.git(&["push", "-q", "origin", "main"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    assert!(ok, "gk update failed: {stdout}{stderr}");
+    assert_contains(&stdout, "updated A", "branch line");
+    assert_eq!(
+        repo.git(&["log", "--format=%s", "-1", "refs/heads/A"]),
+        "v2",
+        "A sits on the new default-branch tip"
+    );
+}
+
+#[test]
+fn update_fails_when_a_branch_cannot_rebuild() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+
+    repo.git(&["branch", "B", "main"]);
+    repo.git(&["config", "branch.B.gk-parent", "ghost"]);
+    repo.git(&[
+        "config",
+        "branch.B.gk-base-commit",
+        &repo.git(&["rev-parse", "main"]),
+    ]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    assert!(!ok, "gk update should fail");
+    assert_contains(&stdout, "A already up to date", "healthy branch still reports");
+    assert_contains(&stderr, "failed to update", "aggregate");
+    assert_contains(&stderr, "could not update B", "per-branch failure");
+}
+

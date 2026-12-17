@@ -399,8 +399,13 @@ fn remove(
     Ok(())
 }
 
-/// Update the current branch of the main worktree from the remote by rebasing
-/// its commits on top of it — the equivalent of `git pull --rebase --autostash`.
+/// Update the default branch from the remote, then rebuild every
+/// gitkeeper-managed branch on top of its (new) parent, so branches track
+/// changes, amendments, and merges on the default branch.
+///
+/// ```console
+/// $ gk update
+/// ```
 #[command]
 fn update(
     /// Update main and these branches only, defaults to all branches
@@ -422,22 +427,91 @@ fn update(
     #[flag]
     prune: bool,
 ) -> Result<(), Error> {
-    if !branch.is_empty() || interactive || force || push || prune {
+    if !branch.is_empty() {
         unimplemented!(
-            "gk update: only `gk update [-r <remote>]` is supported; branch selection, --interactive, --force, --push, and --prune are not yet implemented"
+            "gk update: branch selection is not yet implemented; `gk update` always updates main and every managed branch"
+        );
+    }
+    if interactive {
+        unimplemented!(
+            "gk update: --interactive is not yet implemented; `gk update` rebases main without interaction"
+        );
+    }
+    if force {
+        unimplemented!(
+            "gk update: --force (rebuild even if the branches have commits that are not on main, dropping them) is not yet implemented; the rebuild re-picks each branch's own commits without dropping any"
+        );
+    }
+    if prune {
+        unimplemented!(
+            "gk update: --prune is not yet implemented; `gk update` only updates branches, it does not remove them"
         );
     }
     let mut repo = GitKeeper::discover(".")?;
-    let remote = match remote {
-        Some(remote) => remote,
-        None => repo.default_remote()?,
-    };
-    match repo.pull(&remote)? {
+    let outcome = repo.update(remote.as_deref())?;
+
+    match outcome.pull {
         PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
         PullOutcome::Updated { branch, remote } => println!(
             "{}",
             color::green(format!("updated {branch} from {remote}/{branch}"))
         ),
+    }
+    for name in &outcome.updated {
+        println!("{}", color::green(format!("updated {name}")));
+    }
+    for name in &outcome.up_to_date {
+        println!("{}", color::cyan(format!("{name} already up to date")));
+    }
+
+    let mut push_failed: Vec<String> = Vec::new();
+    if push {
+        for name in &outcome.updated {
+            let result = repo.worktree_for_branch(name).and_then(|worktree| {
+                let push_remote = match &remote {
+                    Some(remote) => remote.clone(),
+                    None => worktree.default_remote()?,
+                };
+                worktree.push(&push_remote, true).map(|()| push_remote)
+            });
+            match result {
+                Ok(push_remote) => println!(
+                    "{}",
+                    color::green(format!("pushed {name} to {push_remote} (force)"))
+                ),
+                Err(err) => push_failed.push(format!("could not push {name}: {err}")),
+            }
+        }
+    }
+
+    let mut problems: Vec<String> = Vec::new();
+    if !outcome.failed.is_empty() {
+        let total = outcome.updated.len() + outcome.up_to_date.len() + outcome.failed.len();
+        let failed: Vec<String> = outcome
+            .failed
+            .iter()
+            .map(|(name, err)| format!("could not update {name}: {err}"))
+            .collect();
+        problems.push(format!(
+            "{} of {total} branch(es) failed to update:\n{}",
+            failed.len(),
+            failed.join("\n")
+        ));
+    }
+    if !push_failed.is_empty() {
+        problems.push(format!(
+            "{} branch(es) failed to push:\n{}",
+            push_failed.len(),
+            push_failed.join("\n")
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(git2::Error::new(
+            git2::ErrorCode::GenericError,
+            git2::ErrorClass::Worktree,
+            problems.join("\n"),
+        )
+        .into());
     }
     Ok(())
 }

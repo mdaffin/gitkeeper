@@ -83,8 +83,8 @@ gk status
 gk cherry-pick --create-branch --pr
 gk status
 
-# Pull main, then update every branch from it and delete the ones that merged
-gk update --prune
+# Pull main, then rebuild every branch on top of it
+gk update
 gk status
 ```
 
@@ -155,17 +155,20 @@ Push a gitkeeper-managed branch to the remote.
 
 ### `gk update`
 
-Pull your main branch, then rebuild every gitkeeper branch by re-picking its
-commits from it, so they track changes, amend, and merges on main.
+Pull your default branch, then rebuild every gitkeeper branch by re-picking its
+own commits onto its parent's new tip, so they track changes, amendments, and
+merges on the default branch. Run it on your default branch. A branch whose
+rebuild fails — a conflict, say — is reported and skipped along with anything
+stacked on it; the rest still update.
 
-| Flag            | Short | Description                                                                        |
-| --------------- | ----- | ---------------------------------------------------------------------------------- |
-| `--remote`      | `-r`  | The remote the branch belongs to. Defaults to the repo's default remote.           |
-| `--interactive` | `-i`  | Show a list of commits to edit before rebasing main.                               |
-| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits. |
-| `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                |
-| `--prune`       |       | Remove empty or already-merged branches instead of updating them.                  |
-| `branches`      |       | Limit the update to main and these branches. Defaults to all branches.             |
+| Flag            | Short | Description                                                                                                                                    |
+| --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--remote`      | `-r`  | The remote whose default branch is updated. Defaults to the repo's default remote.                                                             |
+| `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                                                                            |
+| `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                    |
+| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits. (Not implemented yet.)                                      |
+| `--prune`       |       | Remove empty or already-merged branches instead of updating them. (Not implemented yet.)                                                       |
+| `branches`      |       | Limit the update to main and these branches. Defaults to all branches. (Not implemented yet: `gk update` always updates all managed branches.) |
 
 ### `gk status`
 
@@ -228,12 +231,12 @@ Every branch gitkeeper creates lives in its own worktree inside the repository's
 that would normally require the worktree to be checked out. There's no need to switch
 to these worktrees yourself, since `gk` runs the commands inside them as needed.
 
-- **Pick, don't edit.** A branch's history is rebuilt by re-picking commits off
-  your main branch, so the branch never keeps commits that main doesn't. That
-  means `gk update` can pick up amendments and reorders on main.
-- **Safety.** By default `gk update` and `gk remove` refuse to touch a branch that
-  has commits not on main, and `gk remove` won't delete a branch with uncommitted
-  changes. Use `--force` when you mean it.
+- **Pick, don't edit.** A branch's history is rebuilt by re-picking its own
+  commits onto its parent's tip, so the branch keeps its commits while picking
+  up changes, amendments, and reorders on the default branch. That means
+  `gk update` never drops commits you did not ask it to.
+- **Safety.** `gk remove` won't delete a branch with uncommitted changes. Use
+  `--force` when you mean it.
 
 ## Frequently asked questions
 
