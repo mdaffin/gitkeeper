@@ -115,6 +115,42 @@ fn update_reports_rebuilt_branches() {
 }
 
 #[test]
+fn update_reports_commits_skipped_as_already_in_upstream() {
+    let repo = Repo::new();
+
+    // An equivalent squashed commit upstream: the local one is skipped.
+    std::fs::write(repo.path.join("local.txt"), "local content").unwrap();
+    repo.git(&["add", "local.txt"]);
+    repo.git(&["commit", "-q", "-m", "local commit"]);
+    repo.git(&["switch", "-q", "-c", "squash", "HEAD~1"]);
+    std::fs::write(repo.path.join("local.txt"), "local content").unwrap();
+    repo.git(&["add", "local.txt"]);
+    repo.git(&["commit", "-q", "-m", "squashed local commit"]);
+    repo.git(&["push", "-q", "origin", "squash:refs/heads/main"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["branch", "-q", "-D", "squash"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    assert!(ok, "gk update failed: {stdout}{stderr}");
+    assert_contains(&stdout, "updated main from origin/main", "pull line");
+    assert_contains(
+        &stdout,
+        "skipped 1 commit already in upstream",
+        "the skip is reported",
+    );
+    assert_eq!(
+        repo.git(&["log", "--format=%s", "main"]),
+        "squashed local commit\ninitial",
+        "main takes the upstream history"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD"]),
+        repo.git(&["rev-parse", "origin/main"]),
+        "main is at the upstream tip"
+    );
+}
+
+#[test]
 fn update_fails_when_a_branch_cannot_rebuild() {
     let repo = Repo::new();
     let (ok, _, stderr) = repo.gk(&["create", "A"]);
@@ -130,8 +166,11 @@ fn update_fails_when_a_branch_cannot_rebuild() {
 
     let (ok, stdout, stderr) = repo.gk(&["update"]);
     assert!(!ok, "gk update should fail");
-    assert_contains(&stdout, "A already up to date", "healthy branch still reports");
+    assert_contains(
+        &stdout,
+        "A already up to date",
+        "healthy branch still reports",
+    );
     assert_contains(&stderr, "failed to update", "aggregate");
     assert_contains(&stderr, "could not update B", "per-branch failure");
 }
-

@@ -827,6 +827,9 @@ impl GitKeeper {
     /// Uncommitted changes to tracked files are stashed before the rebase and
     /// popped back afterwards; untracked and ignored files are left in place.
     ///
+    /// Commits already applied upstream are skipped rather than rebased
+    /// again; [`PullOutcome::Updated::skipped_commits`] counts them.
+    ///
     /// This updates only the branch `HEAD` points at. A detached `HEAD` has
     /// no branch to update and is an error, as is a branch with no upstream
     /// on `remote`.
@@ -915,7 +918,7 @@ impl GitKeeper {
         let result = Self::run_rebase(&self.inner, head_commit, upstream_commit);
 
         match result {
-            Ok(()) => {
+            Ok(skipped) => {
                 if stashed && let Err(err) = self.inner.stash_pop(0, None) {
                     return Err(git2::Error::new(
                         git2::ErrorCode::GenericError,
@@ -930,6 +933,7 @@ impl GitKeeper {
                 Ok(PullOutcome::Updated {
                     branch,
                     remote: remote_name.to_string(),
+                    skipped_commits: skipped,
                 })
             }
             Err(err) => {
@@ -1079,6 +1083,9 @@ impl GitKeeper {
     /// each rebased operation in turn. On any failure the rebase is aborted
     /// and the original error is returned.
     ///
+    /// A commit already applied upstream is skipped rather than rebased
+    /// again; the number skipped is returned.
+    ///
     /// The annotated commits are passed by value: libgit2 copies what it needs
     /// into the new rebase, so they (and their borrows of the repository)
     /// drop when this function returns, releasing the repository before the
@@ -1087,7 +1094,7 @@ impl GitKeeper {
         repo: &'repo Repository,
         head_commit: git2::AnnotatedCommit<'repo>,
         upstream_commit: git2::AnnotatedCommit<'repo>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut rebase = repo.rebase(
             Some(&head_commit),
             Some(&upstream_commit),
@@ -1096,16 +1103,26 @@ impl GitKeeper {
         )?;
 
         let committer = repo.signature()?;
-        let finished = (|| {
+        let mut skipped = 0;
+        let finished = (|| -> Result<usize> {
             while let Some(op) = rebase.next() {
                 // `RebaseOperation` borrows the rebase, so read what we need
                 // out of it before committing the patch.
                 let is_exec = op?.kind() == Some(git2::RebaseOperationType::Exec);
-                if !is_exec {
-                    rebase.commit(None, &committer, None)?;
+                if is_exec {
+                    continue;
+                }
+                match rebase.commit(None, &committer, None) {
+                    Ok(_) => {}
+                    Err(err) if err.code() == git2::ErrorCode::Applied => {
+                        // Already applied upstream: skip it.
+                        skipped += 1;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-            rebase.finish(None)
+            rebase.finish(None)?;
+            Ok(skipped)
         })();
 
         if finished.is_err() {
@@ -2888,6 +2905,7 @@ mod remove_reparent_tests {
 
 #[cfg(test)]
 mod pull_tests {
+    use crate::PullOutcome;
     use crate::testutil::TestRepo;
 
     fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
@@ -2900,6 +2918,18 @@ mod pull_tests {
         repo.git_run(&["push", "-q", "origin", "advance:refs/heads/main"]);
         repo.git_run(&["switch", "-q", "main"]);
         repo.git_run(&["branch", "-q", "-D", "advance"]);
+    }
+
+    /// Push `contents` as the new remote `main` on top of `base`, then return
+    /// to local `main`.
+    fn push_remote_commit(repo: &TestRepo, base: &str, file: &str, contents: &str, msg: &str) {
+        repo.git_run(&["switch", "-q", "-c", "remote-work", base]);
+        repo.write_file(file, contents);
+        repo.git_run(&["add", file]);
+        repo.git_run(&["commit", "-q", "-m", msg]);
+        repo.git_run(&["push", "-q", "origin", "remote-work:refs/heads/main"]);
+        repo.git_run(&["switch", "-q", "main"]);
+        repo.git_run(&["branch", "-q", "-D", "remote-work"]);
     }
 
     #[test]
@@ -3180,6 +3210,116 @@ mod pull_tests {
         assert!(
             repo.git_stdout(&["status", "--porcelain"]).is_empty(),
             "the worktree is untouched"
+        );
+    }
+
+    #[test]
+    fn pull_skips_a_commit_already_squashed_into_upstream() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        // Squash-merged upstream: same content, different sha.
+        push_remote_commit(
+            &repo,
+            "main~1",
+            "local.txt",
+            "local content",
+            "squashed local commit",
+        );
+
+        let mut keeper = repo.keeper();
+        let outcome = keeper.pull("origin").unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                PullOutcome::Updated {
+                    skipped_commits: 1,
+                    ..
+                }
+            ),
+            "the applied commit is skipped once, got: {outcome:?}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            repo.git_stdout(&["rev-parse", "origin/main"]),
+            "the branch moves to the upstream tip"
+        );
+        assert_ne!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch actually moved"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "squashed local commit\ninitial",
+            "the local commit is not replayed on top"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("local.txt")).unwrap(),
+            "local content",
+            "the change survives"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_skips_only_the_commits_already_upstream() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+        repo.write_file("new.txt", "new content");
+        repo.commit_all("second local commit");
+
+        // Only the first commit was squashed upstream; the second is new work.
+        push_remote_commit(
+            &repo,
+            "main~2",
+            "local.txt",
+            "local content",
+            "squashed local commit",
+        );
+
+        let mut keeper = repo.keeper();
+        let outcome = keeper.pull("origin").unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                PullOutcome::Updated {
+                    skipped_commits: 1,
+                    ..
+                }
+            ),
+            "only the applied commit is skipped, got: {outcome:?}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "second local commit\nsquashed local commit\ninitial",
+            "the unapplied commit is replayed on top of the remote history"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("local.txt")).unwrap(),
+            "local content",
+            "the squashed change survives"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("new.txt")).unwrap(),
+            "new content",
+            "the new commit's change survives"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
         );
     }
 }
@@ -3919,6 +4059,35 @@ mod update_tests {
         assert_eq!(outcome.failed[0].0, "C");
         let msg = outcome.failed[0].1.message();
         assert!(msg.contains("has no worktree"), "{msg}");
+    }
+
+    #[test]
+    fn a_branch_squash_merged_into_its_parent_collapses_onto_the_parent() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        // Squash-merged into main: A's own commit is already applied there.
+        repo.write_file("a.txt", "A content");
+        repo.commit_all("squashed a commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert!(matches!(outcome.pull, PullOutcome::UpToDate));
+        assert_eq!(outcome.updated, ["A"]);
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "squashed a commit\ninitial",
+            "A's commit is already in main, so A collapses onto main's tip"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            repo.git_stdout(&["rev-parse", "main"]),
+            "A sits at main's tip"
+        );
     }
 }
 
