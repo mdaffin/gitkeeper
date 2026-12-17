@@ -1,5 +1,5 @@
-//! CLI-level tests for `gk update`: the up-to-date, updated, and failed
-//! paths, asserted on the binary's own output.
+//! CLI-level tests for `gk update`: the up-to-date, updated, pruned, and
+//! failed paths, asserted on the binary's own output.
 
 use std::process::Command;
 
@@ -59,6 +59,28 @@ impl Repo {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn has_branch(&self, name: &str) -> bool {
+        Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{name}"),
+            ])
+            .current_dir(&self.path)
+            .output()
+            .expect("failed to spawn git")
+            .status
+            .success()
+    }
+
+    fn commit_in_worktree(&self, branch: &str, file: &str, contents: &str, msg: &str) {
+        let dir = format!(".git/gitkeeper/{branch}");
+        std::fs::write(self.path.join(&dir).join(file), contents).unwrap();
+        self.git(&["-C", dir.as_str(), "add", file]);
+        self.git(&["-C", dir.as_str(), "commit", "-q", "-m", msg]);
     }
 
     fn gk(&self, args: &[&str]) -> (bool, String, String) {
@@ -176,5 +198,47 @@ fn update_fails_when_a_branch_cannot_rebuild() {
     assert!(
         !stderr.contains("class=") && !stderr.contains("code="),
         "libgit2 error-class trivia is not shown: {stderr:?}"
+    );
+}
+
+#[test]
+fn update_prune_removes_a_fully_merged_branch() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+    repo.commit_in_worktree("A", "a.txt", "A content", "a commit");
+
+    // The same change lands on main as a squash-merge: A's work is upstream.
+    std::fs::write(repo.path.join("a.txt"), "A content").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-q", "-m", "squashed a commit"]);
+    repo.git(&["push", "-q", "origin", "main"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update", "--prune"]);
+    assert!(ok, "gk update --prune failed: {stdout}{stderr}");
+    assert_contains(&stdout, "pruned A", "the merged branch is reported");
+    assert!(!repo.has_branch("A"), "the merged branch is removed");
+}
+
+#[test]
+fn update_prune_keeps_a_branch_with_unmerged_commits() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+    repo.commit_in_worktree("A", "a.txt", "A content", "a commit");
+
+    // An unrelated commit moves main; A's commit exists only on A.
+    std::fs::write(repo.path.join("README.md"), "## Project v2").unwrap();
+    repo.git(&["commit", "-q", "-am", "v2"]);
+    repo.git(&["push", "-q", "origin", "main"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update", "--prune"]);
+    assert!(ok, "gk update --prune failed: {stdout}{stderr}");
+    assert_contains(&stdout, "updated A", "the unmerged branch is rebuilt");
+    assert!(repo.has_branch("A"), "the unmerged branch survives");
+    assert_eq!(
+        repo.git(&["log", "--format=%s", "-1", "refs/heads/A"]),
+        "a commit",
+        "A keeps its commit on the new base"
     );
 }

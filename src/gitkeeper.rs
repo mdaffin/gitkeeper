@@ -1051,15 +1051,30 @@ impl GitKeeper {
     /// instead of re-picked. With `force`, every one of the branch's own
     /// commits is dropped and the branch collapses onto the parent's tip.
     ///
+    /// With `prune`, a branch the rebuild leaves with no commits of its own —
+    /// its tip equals its parent's tip, so everything it held is in the
+    /// parent's history — is removed with [`Self::remove_and_reparent`], and
+    /// its children are reparented onto its parent. A forced rebuild collapses
+    /// the branch by dropping its own commits, so a forced branch is never
+    /// pruned: only a rebuild that kept every unmerged commit can have landed
+    /// the tip on the parent because the work is merged. The removal is never
+    /// forced — a branch that cannot be removed (a dirty worktree, say) is
+    /// recorded in [`UpdateOutcome::failed`] and its descendants are skipped.
+    ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let mut gk = GitKeeper::discover(".")?;
-    /// gk.update(None, false)?;
+    /// gk.update(None, false, false)?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn update(&mut self, remote: Option<&str>, force: bool) -> Result<UpdateOutcome> {
+    pub fn update(
+        &mut self,
+        remote: Option<&str>,
+        force: bool,
+        prune: bool,
+    ) -> Result<UpdateOutcome> {
         let remote_name = match remote {
             Some(remote) => remote.to_string(),
             None => self.default_remote()?,
@@ -1113,11 +1128,12 @@ impl GitKeeper {
 
         let mut updated = Vec::new();
         let mut up_to_date = Vec::new();
+        let mut pruned = Vec::new();
         let mut failed: Vec<(String, git2::Error)> = Vec::new();
         let mut failed_names: HashSet<String> = HashSet::new();
 
         for branch in self.update_order()? {
-            let result = (|| -> Result<Option<RebuildOutcome>> {
+            let result = (|| -> Result<Option<(git2::Oid, RebuildOutcome)>> {
                 if let Some(parent) = self.parent(&branch)?
                     && failed_names.contains(&parent)
                 {
@@ -1144,13 +1160,24 @@ impl GitKeeper {
                     return Ok(None);
                 }
                 self.rebuild_branch_onto(&branch, bookmark, base, force)
-                    .map(Some)
+                    .map(|outcome| Some((base, outcome)))
             })();
 
             match result {
                 Ok(None) => up_to_date.push(branch),
-                Ok(Some(RebuildOutcome::Done(_))) => updated.push(branch),
-                Ok(Some(RebuildOutcome::StashConflict(err))) | Err(err) => {
+                Ok(Some((base, RebuildOutcome::Done(tip)))) if prune && !force && tip == base => {
+                    // The rebuild kept every unmerged commit and still landed
+                    // on the parent: the branch's work is all merged upstream.
+                    match self.remove_and_reparent(&branch, false) {
+                        Ok(()) => pruned.push(branch),
+                        Err(err) => {
+                            failed.push((branch.clone(), err));
+                            failed_names.insert(branch);
+                        }
+                    }
+                }
+                Ok(Some((_, RebuildOutcome::Done(_)))) => updated.push(branch),
+                Ok(Some((_, RebuildOutcome::StashConflict(err)))) | Err(err) => {
                     failed.push((branch.clone(), err));
                     failed_names.insert(branch);
                 }
@@ -1161,6 +1188,7 @@ impl GitKeeper {
             pull,
             updated,
             up_to_date,
+            pruned,
             failed,
         })
     }
@@ -3953,7 +3981,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(
             matches!(outcome.pull, PullOutcome::UpToDate),
@@ -3984,7 +4012,7 @@ mod update_tests {
         commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
         let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.up_to_date, ["A"]);
@@ -4013,7 +4041,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
         assert!(outcome.failed.is_empty());
@@ -4029,7 +4057,7 @@ mod update_tests {
         repo.add_origin("main");
         repo.git_run(&["switch", "-q", "-c", "elsewhere"]);
 
-        let err = repo.keeper().update(None, false).unwrap_err();
+        let err = repo.keeper().update(None, false, false).unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         let msg = err.message();
         assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
@@ -4054,7 +4082,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
         assert_eq!(outcome.updated, ["A"]);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/loose"]),
@@ -4082,7 +4110,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-a", "-m", "amended base"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4111,7 +4139,7 @@ mod update_tests {
         repo.git_run(&["config", "branch.B.gk-parent", "ghost"]);
         repo.git_run(&["config", "branch.B.gk-base-commit", &head]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4137,7 +4165,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert_eq!(outcome.updated, ["A"], "the healthy branch still updates");
         assert!(outcome.up_to_date.is_empty());
@@ -4159,7 +4187,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.updated, ["A"]);
@@ -4196,7 +4224,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4232,7 +4260,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4257,7 +4285,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true).unwrap();
+        let outcome = repo.keeper().update(None, true, false).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4271,6 +4299,144 @@ mod update_tests {
             repo.git_stdout(&["rev-parse", "main"]),
             "A sits at main's tip"
         );
+    }
+
+    #[test]
+    fn update_prune_removes_a_branch_whose_work_is_merged() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        // Squash-merged into main: A's own commit is already applied there.
+        repo.write_file("a.txt", "A content");
+        repo.commit_all("squashed a commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert!(outcome.updated.is_empty());
+        assert!(!repo.has_branch("A"), "the merged branch is removed");
+    }
+
+    #[test]
+    fn update_prune_keeps_a_branch_with_unmerged_commits() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("f.txt", "base");
+        repo.commit_all("base content");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "f.txt", "A version", "a commit");
+        commit_in_worktree(&repo, "A", "second.txt", "second content", "second commit");
+
+        // The first commit is rebase-merged into main and the region is
+        // extended there; the second commit exists only on A.
+        repo.write_file("f.txt", "A version");
+        repo.commit_all("squashed a commit");
+        repo.write_file("f.txt", "A version\nmain extends the region");
+        repo.commit_all("main extends the region");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.pruned.is_empty(), "A still holds a commit");
+        assert_eq!(outcome.updated, ["A"]);
+        assert!(repo.has_branch("A"));
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "second commit\nmain extends the region\nsquashed a commit\nbase content\ninitial"
+        );
+    }
+
+    #[test]
+    fn update_prune_reparents_the_children_of_a_pruned_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+
+        // A's commit is squash-merged into main; B's is not.
+        repo.write_file("a.txt", "A content");
+        repo.commit_all("squashed a commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert_eq!(outcome.updated, ["B"], "B is rebuilt after A's removal");
+        assert!(!repo.has_branch("A"));
+        assert_eq!(
+            repo.keeper().parent("B").unwrap(),
+            None,
+            "B falls back to the default branch"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
+            "b commit\nsquashed a commit\nmain commit\ninitial"
+        );
+    }
+
+    #[test]
+    fn update_prune_removes_a_branch_squashed_into_one_upstream_commit() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        commit_in_worktree(&repo, "A", "b.txt", "B content", "b commit");
+
+        // Both commits are squash-merged into a single upstream commit: no
+        // patch-id matches, but every re-pick is already applied, so the
+        // branch lands on the parent and is pruned.
+        repo.write_file("a.txt", "A content");
+        repo.write_file("b.txt", "B content");
+        repo.commit_all("squashed both commits");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert!(!repo.has_branch("A"));
+    }
+
+    #[test]
+    fn update_prune_never_removes_a_forced_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        // main moves after A was created, so A has to be rebuilt.
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, true, true).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(
+            outcome.pruned.is_empty(),
+            "a forced rebuild collapses the branch by dropping its commits, \
+             which is not the same as the work being merged"
+        );
+        assert!(repo.has_branch("A"));
     }
 }
 
