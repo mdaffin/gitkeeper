@@ -158,18 +158,18 @@ Push a gitkeeper-managed branch to the remote.
 Pull your default branch, then rebuild every gitkeeper branch by re-picking its
 own commits onto its parent's new tip, so they track changes, amendments, and
 merges on the default branch. Run it on your default branch. Commits whose
-changes are already on the parent — a pull request merged or squash-merged
-there — are skipped instead of being re-applied, so a branch whose work is all
-merged collapses onto its parent's tip. A branch whose rebuild fails — a
-conflict, say — is reported and skipped along with anything stacked on it; the
-rest still update.
+changes are already on the parent — a pull request merged, squash-merged, or
+rebase-merged there — are skipped instead of being re-applied, so a branch
+whose work is all merged collapses onto its parent's tip. A branch whose
+rebuild fails — a conflict, say — is reported and skipped along with anything
+stacked on it; the rest still update.
 
 | Flag            | Short | Description                                                                                                                                    |
 | --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--remote`      | `-r`  | The remote whose default branch is updated. Defaults to the repo's default remote.                                                             |
 | `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                                                                            |
 | `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                    |
-| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits. (Not implemented yet.)                                      |
+| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits.                                                                               |
 | `--prune`       |       | Remove empty or already-merged branches instead of updating them. (Not implemented yet.)                                                       |
 | `branches`      |       | Limit the update to main and these branches. Defaults to all branches. (Not implemented yet: `gk update` always updates all managed branches.) |
 
@@ -238,8 +238,8 @@ to these worktrees yourself, since `gk` runs the commands inside them as needed.
   commits onto its parent's tip, so the branch keeps its commits while picking
   up changes, amendments, and reorders on the default branch. That means
   `gk update` never drops commits you did not ask it to — unless their changes
-  are already on the parent, as with a squash-merged pull request, in which
-  case they are skipped.
+  are already on the parent, as with a squash- or rebase-merged pull request,
+  in which case they are skipped.
 - **Safety.** `gk remove` won't delete a branch with uncommitted changes. Use
   `--force` when you mean it.
 
