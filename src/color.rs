@@ -6,7 +6,8 @@
 //! while `CLICOLOR_FORCE` forces them on. The helpers here centralize the
 //! scheme, one per role:
 //!
-//! - branch names in section headers: bold,
+//! - branch names in section headers, and the branch a per-branch error line
+//!   is about: bold,
 //! - stack IDs in section headers: dim, as a structural rail that should not
 //!   compete with the bold branch name,
 //! - dirty branches: red,
@@ -30,17 +31,15 @@ pub fn dim(text: impl AsRef<str>) -> console::StyledObject<String> {
     Style::new().dim().apply_to(text.as_ref().to_string())
 }
 
+/// Bold — the branch name at the start of a per-branch error line written to
+/// stderr, so the branch that failed stands out in the message.
+pub fn bold_stderr(text: impl AsRef<str>) -> console::StyledObject<String> {
+    Style::new().bold().for_stderr().apply_to(text.as_ref().to_string())
+}
+
 /// Red — dirty branches.
 pub fn red(text: impl AsRef<str>) -> console::StyledObject<String> {
     Style::new().red().apply_to(text.as_ref().to_string())
-}
-
-/// Red — messages reported to stderr, like failures and errors.
-pub fn red_stderr(text: impl AsRef<str>) -> console::StyledObject<String> {
-    Style::new()
-        .red()
-        .for_stderr()
-        .apply_to(text.as_ref().to_string())
 }
 
 /// Yellow — commit hashes, as in `git log`, and branches out of sync with

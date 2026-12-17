@@ -720,7 +720,8 @@ impl GitKeeper {
                         git2::ErrorClass::Stash,
                         format!(
                             "rebuilt {branch} but could not restore the stashed \
-                             changes (they remain in the stash list): {err}"
+                             changes (they remain in the stash list): {}",
+                            err.message()
                         ),
                     )));
                 }
@@ -922,7 +923,8 @@ impl GitKeeper {
                         git2::ErrorClass::Stash,
                         format!(
                             "updated {branch} but could not restore the stashed changes \
-                                 (they remain in the stash list): {err}"
+                                 (they remain in the stash list): {}",
+                            err.message()
                         ),
                     ));
                 }
