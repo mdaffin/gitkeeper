@@ -522,10 +522,10 @@ fn run_in(
     /// The branch whose worktree the command runs in
     branch: String,
     /// The command to run and its arguments. The first word is the program,
-    /// so a git command names it explicitly (`git log`). Put `--` before
-    /// them so flags belonging to the command are passed through instead of
-    /// being parsed as flags of this command
-    #[rest]
+    /// so a git command names it explicitly (`git log`). The words after it
+    /// are passed through as they are, so the command's own flags need no
+    /// `--`
+    #[rest(passthrough)]
     args: Vec<String>,
 ) -> Result<ExitCode, Error> {
     let Some((command, args)) = args.split_first() else {

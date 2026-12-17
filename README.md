@@ -126,7 +126,7 @@ interactive list so you can pick which ones to include.
 | `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                                  |
 | `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                         |
 | `--no-web`        |       | Create the PR directly instead of opening it in the browser.                                                                                                                             |
-| `--stacked`       |       | Create a branch for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix.     |
+| `--stacked`       |       | Create a branch for **each** commit — `prefix-1`, `prefix-2`, and so on — each stacked on the previous one, instead of a single branch. `--branch` is the branch-name prefix.            |
 | `--force`         | `-f`  | Force branch creation and pushing.                                                                                                                                                       |
 | `commits`         |       | Commits to cherry-pick, e.g. the hash or range. Omitted, or `--empty`, for the interactive picker.                                                                                       |
 
@@ -213,13 +213,12 @@ stacked on top.
 
 Run a command inside the worktree of a specific branch — handy for running
 tests or linters against a branch's checkout. The first word is the command,
-so a git command names it explicitly. Put `--` before the command's own
-flags so they are passed through to it instead of being parsed as flags of
-`gk`:
+so a git command names it explicitly. The words after it are passed through
+as they are, so the command's own flags need no `--`:
 
 ```sh
-gk run-in my-feature -- git log --oneline -5
-gk run-in my-feature -- cargo test
+gk run-in my-feature git log --oneline -5
+gk run-in my-feature cargo test
 ```
 
 ## Managing branches
