@@ -376,9 +376,9 @@ fn remove(
             let detail = if err.code() == git2::ErrorCode::NotFound {
                 "no such managed worktree or branch".to_string()
             } else {
-                err.to_string()
+                err.message().to_string()
             };
-            failed.push(format!("could not remove {name}: {detail}"));
+            failed.push(format!("{}: {detail}", color::bold_stderr(&name)));
         }
     }
     if !failed.is_empty() {
@@ -479,7 +479,9 @@ fn update(
                     "{}",
                     color::green(format!("pushed {name} to {push_remote} (force)"))
                 ),
-                Err(err) => push_failed.push(format!("could not push {name}: {err}")),
+                Err(err) => {
+                    push_failed.push(format!("{}: {}", color::bold_stderr(name), err.message()))
+                }
             }
         }
     }
@@ -490,7 +492,7 @@ fn update(
         let failed: Vec<String> = outcome
             .failed
             .iter()
-            .map(|(name, err)| format!("could not update {name}: {err}"))
+            .map(|(name, err)| format!("{}: {}", color::bold_stderr(name), err.message()))
             .collect();
         problems.push(format!(
             "{} of {total} branch(es) failed to update:\n{}",
@@ -1083,17 +1085,21 @@ fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -
     ordered
 }
 
-/// An error the CLI reports to the user: a [`git2::Error`] whose message is
-/// written in red when the stderr terminal supports colors.
+/// An error the CLI reports to the user: a [`git2::Error`] rendered as its
+/// plain libgit2 message.
 ///
 /// Commands return this so their failures stand out from the data they print;
-/// any [`git2::Error`] converts into it with `?` or `.into()`.
+/// any [`git2::Error`] converts into it with `?` or `.into()`. defcmd prints
+/// it after an `Error:` prefix, which is the marker that a failure happened.
+/// [`git2::Error`]'s own `Display` appends `; class=…; code=…` trivia that
+/// says nothing to the user, so the message comes from [`git2::Error::message`]
+/// instead.
 #[derive(Debug)]
 struct Error(git2::Error);
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", color::red_stderr(self.0.to_string()))
+        write!(f, "{}", self.0.message())
     }
 }
 

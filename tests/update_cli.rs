@@ -132,6 +132,10 @@ fn update_fails_when_a_branch_cannot_rebuild() {
     assert!(!ok, "gk update should fail");
     assert_contains(&stdout, "A already up to date", "healthy branch still reports");
     assert_contains(&stderr, "failed to update", "aggregate");
-    assert_contains(&stderr, "could not update B", "per-branch failure");
+    assert_contains(&stderr, "B: ", "per-branch failure is `<branch>: <message>`");
+    assert!(
+        !stderr.contains("class=") && !stderr.contains("code="),
+        "libgit2 error-class trivia is not shown: {stderr:?}"
+    );
 }
 
