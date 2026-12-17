@@ -904,6 +904,9 @@ impl GitKeeper {
     ///
     /// Uncommitted changes to tracked files are stashed before the rebase and
     /// popped back afterwards; untracked and ignored files are left in place.
+    /// Changes the stash cannot clear — a submodule whose HEAD moved, for
+    /// instance — fail the pull with an error naming them, once the stashed
+    /// changes are restored.
     ///
     /// Commits already applied upstream are skipped rather than rebased
     /// again; [`PullOutcome::Updated::skipped_commits`] counts them.
@@ -914,8 +917,9 @@ impl GitKeeper {
     ///
     /// When a rebased commit cannot be applied cleanly, the rebase is
     /// aborted, the branch, index, and working tree are restored to their
-    /// state before the call (including any stashed changes), and the
-    /// original error is returned.
+    /// state before the call (including any stashed changes), and an error
+    /// naming the commit and the conflicting paths is returned. Every pull
+    /// error names the branch it failed on.
     ///
     /// Returns which of [`PullOutcome::UpToDate`] or
     /// [`PullOutcome::Updated`] happened, so the caller can report it.
@@ -929,7 +933,7 @@ impl GitKeeper {
     /// # }
     /// ```
     pub fn pull(&mut self, remote: &str) -> Result<PullOutcome> {
-        let head = self.inner.head()?;
+        let head = self.inner.head().map_err(|err| pull_error(None, err))?;
         if !head.is_branch() {
             return Err(git2::Error::new(
                 git2::ErrorCode::Invalid,
@@ -937,20 +941,38 @@ impl GitKeeper {
                 "cannot pull on a detached HEAD: there is no branch to update",
             ));
         }
-        let branch = head.shorthand()?.to_string();
-        let head_id = head.peel_to_commit()?.id();
+        let branch = head
+            .shorthand()
+            .map_err(|err| pull_error(None, err))?
+            .to_string();
+        let head_id = head
+            .peel_to_commit()
+            .map_err(|err| pull_error(None, err))?
+            .id();
         drop(head);
 
         let remote_name = remote;
-        let mut remote = self.inner.find_remote(remote_name)?;
-        let auth = remote_callbacks(self.inner.config()?);
+        let mut remote = self
+            .inner
+            .find_remote(remote_name)
+            .map_err(|err| pull_error(Some(&branch), err))?;
+        let auth = remote_callbacks(
+            self.inner
+                .config()
+                .map_err(|err| pull_error(Some(&branch), err))?,
+        );
         let mut fetch = git2::FetchOptions::new();
         fetch.remote_callbacks(auth.callbacks);
-        remote.fetch::<&str>(&[], Some(&mut fetch), None)?;
+        remote
+            .fetch::<&str>(&[], Some(&mut fetch), None)
+            .map_err(|err| pull_error(Some(&branch), err))?;
         drop(remote);
         if let Some(credential) = auth.capture.resolved() {
             approve(
-                &self.inner.config()?,
+                &self
+                    .inner
+                    .config()
+                    .map_err(|err| pull_error(Some(&branch), err))?,
                 &credential.url,
                 &credential.username,
                 &credential.password,
@@ -972,27 +994,73 @@ impl GitKeeper {
                 }
             })?;
 
-        if head_id == upstream || self.inner.merge_base(head_id, upstream)? == upstream {
+        if head_id == upstream
+            || self
+                .inner
+                .merge_base(head_id, upstream)
+                .map_err(|err| pull_error(Some(&branch), err))?
+                == upstream
+        {
             return Ok(PullOutcome::UpToDate);
         }
 
-        let mut stashed = false;
         let keep = git2::Status::WT_NEW.union(git2::Status::IGNORED);
-        let dirty = self
-            .inner
-            .statuses(None)?
-            .iter()
-            .any(|entry| !entry.status().difference(keep).is_empty());
-        if dirty {
+        let unstaged = |repo: &git2::Repository| -> Result<Vec<String>> {
+            let statuses = repo
+                .statuses(None)
+                .map_err(|err| pull_error(Some(&branch), err))?;
+            Ok(statuses
+                .iter()
+                .filter(|entry| !entry.status().difference(keep).is_empty())
+                .map(|entry| String::from_utf8_lossy(entry.path_bytes()).into_owned())
+                .collect())
+        };
+
+        let mut stashed = false;
+        if !unstaged(&self.inner)?.is_empty() {
             self.inner
-                .stash_save2(&self.inner.signature()?, None, None)?;
+                .stash_save2(
+                    &self
+                        .inner
+                        .signature()
+                        .map_err(|err| pull_error(Some(&branch), err))?,
+                    None,
+                    None,
+                )
+                .map_err(|err| pull_error(Some(&branch), err))?;
             stashed = true;
+            // The rebase refuses to start while the worktree differs from the
+            // index, and stashing cannot clear everything — a submodule whose
+            // HEAD moved, for one. Name the leftovers instead of letting the
+            // rebase's boilerplate "unstaged changes exist in workdir" surface.
+            let leftover = unstaged(&self.inner)?;
+            if !leftover.is_empty() {
+                let _ = self.inner.stash_pop(0, None);
+                return Err(git2::Error::new(
+                    git2::ErrorCode::Unmerged,
+                    git2::ErrorClass::Rebase,
+                    format!(
+                        "cannot pull {branch}: stashing cannot clear {}, \
+                         which would block the rebase",
+                        leftover.join(", ")
+                    ),
+                ));
+            }
         }
 
-        let head_ref = self.inner.find_reference(&format!("refs/heads/{branch}"))?;
-        let head_commit = self.inner.reference_to_annotated_commit(&head_ref)?;
+        let head_ref = self
+            .inner
+            .find_reference(&format!("refs/heads/{branch}"))
+            .map_err(|err| pull_error(Some(&branch), err))?;
+        let head_commit = self
+            .inner
+            .reference_to_annotated_commit(&head_ref)
+            .map_err(|err| pull_error(Some(&branch), err))?;
         drop(head_ref);
-        let upstream_commit = self.inner.find_annotated_commit(upstream)?;
+        let upstream_commit = self
+            .inner
+            .find_annotated_commit(upstream)
+            .map_err(|err| pull_error(Some(&branch), err))?;
         let result = Self::run_rebase(&self.inner, head_commit, upstream_commit);
 
         match result {
@@ -1022,7 +1090,7 @@ impl GitKeeper {
                 if stashed {
                     let _ = self.inner.stash_pop(0, None);
                 }
-                Err(err)
+                Err(pull_error(Some(&branch), err))
             }
         }
     }
@@ -1124,7 +1192,19 @@ impl GitKeeper {
         }
 
         let pull = self.pull(&remote_name)?;
-        let default_tip = self.inner.refname_to_id(&format!("refs/heads/{default_branch}"))?;
+        let default_tip = self
+            .inner
+            .refname_to_id(&format!("refs/heads/{default_branch}"))
+            .map_err(|err| {
+                git2::Error::new(
+                    err.code(),
+                    err.class(),
+                    format!(
+                        "branch {default_branch} is missing after the pull: {}",
+                        err.message()
+                    ),
+                )
+            })?;
 
         let mut updated = Vec::new();
         let mut up_to_date = Vec::new();
@@ -1195,7 +1275,8 @@ impl GitKeeper {
 
     /// Run a rebase moving `head_commit` onto `upstream_commit`, committing
     /// each rebased operation in turn. On any failure the rebase is aborted
-    /// and the original error is returned.
+    /// and the error is returned; a conflict is reported as the commit being
+    /// applied and its conflicting paths.
     ///
     /// A commit already applied upstream is skipped rather than rebased
     /// again; the number skipped is returned.
@@ -1222,7 +1303,9 @@ impl GitKeeper {
             while let Some(op) = rebase.next() {
                 // `RebaseOperation` borrows the rebase, so read what we need
                 // out of it before committing the patch.
-                let is_exec = op?.kind() == Some(git2::RebaseOperationType::Exec);
+                let op = op?;
+                let is_exec = op.kind() == Some(git2::RebaseOperationType::Exec);
+                let op_id = op.id();
                 if is_exec {
                     continue;
                 }
@@ -1232,7 +1315,7 @@ impl GitKeeper {
                         // Already applied upstream: skip it.
                         skipped += 1;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(Self::rebase_conflict(repo, op_id, err)),
                 }
             }
             rebase.finish(None)?;
@@ -1245,6 +1328,59 @@ impl GitKeeper {
             let _ = rebase.abort();
         }
         finished
+    }
+
+    /// Describe a failed `rebase.commit`: a conflict leaves the index
+    /// conflicted and libgit2 reports its boilerplate "unstaged changes exist
+    /// in workdir", naming neither the commit being applied nor the paths.
+    /// Name both instead; anything else passes through unchanged. The index
+    /// is read here because the caller aborts the rebase right after.
+    fn rebase_conflict(repo: &Repository, commit_id: git2::Oid, err: git2::Error) -> git2::Error {
+        let Ok(index) = repo.index() else {
+            return err;
+        };
+        if !index.has_conflicts() {
+            return err;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        let Ok(conflicts) = index.conflicts() else {
+            return err;
+        };
+        for conflict in conflicts.flatten() {
+            let path = conflict
+                .their
+                .or(conflict.our)
+                .or(conflict.ancestor)
+                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
+            if let Some(path) = path.filter(|path| !paths.contains(path)) {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            return err;
+        }
+        let Ok(commit) = repo.find_commit(commit_id) else {
+            return err;
+        };
+        let detail = (|| {
+            let short = commit
+                .as_object()
+                .short_id()
+                .ok()?
+                .as_str()
+                .ok()?
+                .to_string();
+            let summary = commit.summary().ok()?.unwrap_or_default();
+            Some(git2::Error::new(
+                git2::ErrorCode::Unmerged,
+                git2::ErrorClass::Rebase,
+                format!(
+                    "rebasing {short} ({summary}) conflicts: {}",
+                    paths.join(", ")
+                ),
+            ))
+        })();
+        detail.unwrap_or(err)
     }
 
     /// Resolve a branch name to a full refname, local branch first.
@@ -1278,6 +1414,21 @@ impl GitKeeper {
             format!("no branch `{name}`: looked for {local} and {remote_ref}"),
         ))
     }
+}
+
+/// Name the branch in a raw [`GitKeeper::pull`] error, keeping its code and
+/// class. `branch` is `None` while the branch is not known yet, e.g. when
+/// HEAD itself cannot be read.
+fn pull_error(branch: Option<&str>, err: git2::Error) -> git2::Error {
+    let what = match branch {
+        Some(branch) => format!("cannot pull {branch}"),
+        None => "cannot pull".to_string(),
+    };
+    git2::Error::new(
+        err.code(),
+        err.class(),
+        format!("{what}: {}", err.message()),
+    )
 }
 
 /// The outcome of rebuilding one branch of a reparent onto a new base.
@@ -3164,6 +3315,56 @@ mod pull_tests {
     }
 
     #[test]
+    fn pull_failure_names_changes_stash_cannot_clear() {
+        let mut repo = TestRepo::new("main");
+        let sub = TestRepo::new("main");
+
+        repo.git_run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub.path().to_str().unwrap(),
+            "sub",
+        ]);
+        repo.commit_all("add submodule");
+        repo.add_origin("main");
+
+        advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
+
+        // An unstaged change the stash can sweep away, and a submodule whose
+        // clone has moved past the recorded gitlink, which it cannot.
+        repo.write_file("README.md", "## Project (uncommitted)");
+        std::fs::write(repo.path().join("sub/s.txt"), "new").unwrap();
+        repo.git_run(&["-C", "sub", "config", "user.email", "s@example.com"]);
+        repo.git_run(&["-C", "sub", "config", "user.name", "S"]);
+        repo.git_run(&["-C", "sub", "add", "-A"]);
+        repo.git_run(&["-C", "sub", "commit", "-q", "-m", "sub commit"]);
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        assert!(
+            err.message().contains("sub") && err.message().contains("main"),
+            "the error names the branch and the leftover path: {}",
+            err.message()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "## Project (uncommitted)",
+            "the stashed change is restored"
+        );
+        assert!(
+            !repo.path().join(".git/rebase-apply").exists()
+                && !repo.path().join(".git/rebase-merge").exists(),
+            "no rebase is left in progress"
+        );
+        assert!(
+            repo.git_stdout(&["stash", "list"]).is_empty(),
+            "the stash is popped"
+        );
+    }
+
+    #[test]
     fn pull_conflict_aborts_and_restores_state() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
@@ -3175,9 +3376,16 @@ mod pull_tests {
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
         let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        let msg = err.message();
+        assert!(msg.contains("main"), "the error names the branch: {msg}");
         assert!(
-            keeper.pull("origin").is_err(),
-            "a conflicting rebase must fail"
+            msg.contains("x.txt"),
+            "the error names the conflicting path: {msg}"
+        );
+        assert!(
+            msg.contains("local commit"),
+            "the error names the rebased commit: {msg}"
         );
 
         assert_eq!(
@@ -3215,9 +3423,11 @@ mod pull_tests {
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
         let mut keeper = repo.keeper();
+        let err = keeper.pull("origin").unwrap_err();
+        let msg = err.message();
         assert!(
-            keeper.pull("origin").is_err(),
-            "a conflicting rebase must fail"
+            msg.contains("main") && msg.contains("x.txt"),
+            "the error names the branch and the conflicting path: {msg}"
         );
 
         assert_eq!(
@@ -3872,8 +4082,8 @@ mod reparent_tests {
         let err = repo.keeper().reparent("A", Some("newbase"), false).unwrap_err();
 
         // libgit2's cherrypick leaves the index conflicted and reports success;
-        // the wrapper's write_tree then surfaces the conflict as Unmerged — the
-        // same error gk cherry-pick gives on a conflict.
+        // the wrapper reports the conflict as Unmerged, naming the commit and
+        // the conflicting paths — the same error gk cherry-pick gives.
         assert_eq!(err.code(), git2::ErrorCode::Unmerged);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/A"]),

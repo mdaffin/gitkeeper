@@ -242,3 +242,48 @@ fn update_prune_keeps_a_branch_with_unmerged_commits() {
         "A keeps its commit on the new base"
     );
 }
+
+#[test]
+fn update_names_the_branch_when_the_pull_conflicts() {
+    let repo = Repo::new();
+
+    // A local commit on main touching x.txt...
+    std::fs::write(repo.path.join("x.txt"), "local content").unwrap();
+    repo.git(&["add", "x.txt"]);
+    repo.git(&["commit", "-q", "-m", "local commit"]);
+
+    // ...and a divergent remote commit touching the same file.
+    let clone = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(clone.path())
+            .output()
+            .expect("failed to spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["clone", "-q", repo._origin.path().to_str().unwrap(), "."]);
+    git(&["checkout", "-q", "-B", "main", "origin/main"]);
+    std::fs::write(clone.path().join("x.txt"), "remote content").unwrap();
+    git(&["config", "user.email", "remote@example.com"]);
+    git(&["config", "user.name", "Remote"]);
+    git(&["add", "x.txt"]);
+    git(&["commit", "-q", "-m", "remote commit"]);
+    git(&["push", "-q", "origin", "main"]);
+    repo.git(&["fetch", "-q", "origin"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    assert!(!ok, "gk update should fail");
+    assert_contains(&stderr, "cannot pull main", "the error names the branch");
+    assert_contains(&stderr, "x.txt", "the error names the conflicting path");
+    assert_contains(
+        &stderr,
+        "local commit",
+        "the error names the rebased commit",
+    );
+}
