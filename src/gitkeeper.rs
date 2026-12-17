@@ -4,11 +4,11 @@
 use crate::auth::{approve, remote_callbacks};
 use crate::worktree::{ManagedWorktrees, Worktree};
 use crate::{
-    BranchState, PullOutcome, ReparentOutcome, Result, branch_state, default_remote,
-    porcelain_status_options,
+    BranchState, PullOutcome, ReparentOutcome, UpdateOutcome, Result, branch_state,
+    default_remote, porcelain_status_options,
 };
 use git2::Repository;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Handle to a git repository and its gitkeeper-managed worktrees.
@@ -373,6 +373,44 @@ impl GitKeeper {
         remove_key_tolerating_missing(&mut config, &base_commit_key(branch))
     }
 
+    /// Whether `branch` is gitkeeper-managed: [`base_commit`] is recorded for
+    /// it, the key [`Self::create`] writes for every branch it makes.
+    pub fn is_managed(&self, branch: &str) -> Result<bool> {
+        Ok(self.base_commit(branch)?.is_some())
+    }
+
+    /// The gitkeeper-managed branches that exist locally, sorted by name.
+    ///
+    /// A branch is managed when a `branch.<name>.gk-base-commit` key is set
+    /// in the repository's config; keys for branches that no longer exist
+    /// locally are skipped, so the result lists branches [`Self::create`] can
+    /// still act on.
+    pub fn managed_branches(&self) -> Result<Vec<String>> {
+        let mut branches = BTreeSet::new();
+        let config = self.inner.config()?;
+        let mut entries = config.entries(None)?;
+        while let Some(entry) = entries.next() {
+            let name = entry?.name().unwrap_or_default().to_string();
+            let Some(branch) = name
+                .strip_prefix("branch.")
+                .and_then(|rest| rest.strip_suffix(".gk-base-commit"))
+            else {
+                continue;
+            };
+            if branch.is_empty() {
+                continue;
+            }
+            if self
+                .inner
+                .find_branch(branch, git2::BranchType::Local)
+                .is_ok()
+            {
+                branches.insert(branch.to_string());
+            }
+        }
+        Ok(branches.into_iter().collect())
+    }
+
     /// The full refname of the branch `branch` is stacked on, or `None` when no
     /// parent is recorded for it — the case for a branch based on the default
     /// branch.
@@ -730,6 +768,58 @@ impl GitKeeper {
         Ok(order)
     }
 
+    /// The managed branches ordered parent-first for [`Self::update`]: every
+    /// branch comes after the managed branches it is stacked on, so each
+    /// rebuilds onto its parent's new tip.
+    ///
+    /// The roots are the managed branches with no recorded parent, or whose
+    /// parent is not managed itself. Cycles in the recorded parents cannot
+    /// strand a branch: any branch left unvisited is appended in name order.
+    fn update_order(&self) -> Result<Vec<String>> {
+        let managed = self.managed_branches()?;
+        let managed_set: HashSet<String> = managed.iter().cloned().collect();
+
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut roots = Vec::new();
+        for branch in &managed {
+            match self.parent(branch)? {
+                Some(parent) if managed_set.contains(&parent) => {
+                    children.entry(parent).or_default().push(branch.clone());
+                }
+                _ => roots.push(branch.clone()),
+            }
+        }
+
+        fn visit(
+            branch: &str,
+            children: &HashMap<String, Vec<String>>,
+            order: &mut Vec<String>,
+            seen: &mut HashSet<String>,
+        ) {
+            if !seen.insert(branch.to_string()) {
+                return;
+            }
+            order.push(branch.to_string());
+            if let Some(kids) = children.get(branch) {
+                for child in kids {
+                    visit(child.as_str(), children, order, seen);
+                }
+            }
+        }
+
+        let mut order = Vec::with_capacity(managed.len());
+        let mut seen = HashSet::new();
+        for root in &roots {
+            visit(root, &children, &mut order, &mut seen);
+        }
+        for branch in &managed {
+            if seen.insert(branch.clone()) {
+                order.push(branch.clone());
+            }
+        }
+        Ok(order)
+    }
+
     /// Update the current branch from `remote` by rebasing the local commits
     /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
     /// `git pull --rebase --autostash`.
@@ -852,6 +942,137 @@ impl GitKeeper {
                 Err(err)
             }
         }
+    }
+
+    /// Update the default branch from `remote`, then rebuild every
+    /// gitkeeper-managed branch on top of its parent's new tip, so branches
+    /// track new commits, amendments, and merges on the default branch.
+    ///
+    /// The default branch is the target of `refs/remotes/<remote>/HEAD`;
+    /// `remote` defaults to [`Self::default_remote`]. The pull rebases
+    /// `HEAD`, so `HEAD` must be on the default branch — anywhere else is an
+    /// error, before anything changes.
+    ///
+    /// The managed branches ([`Self::managed_branches`]) are then rebuilt
+    /// parent-first. A branch whose parent has moved — its tip differs from
+    /// the recorded `gk-base-commit` bookmark — is re-picked onto the
+    /// parent's new tip, with its uncommitted changes stashed and restored
+    /// like [`Self::pull`]; a branch whose parent has not moved is left
+    /// alone. A branch that fails (a conflict, a parent that exists nowhere,
+    /// no worktree) is recorded in [`UpdateOutcome::failed`] and its
+    /// descendants are skipped; the remaining branches still update.
+    ///
+    /// ```no_run
+    /// # use gitkeeper::GitKeeper;
+    /// # fn main() -> Result<(), git2::Error> {
+    /// let mut gk = GitKeeper::discover(".")?;
+    /// gk.update(None)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn update(&mut self, remote: Option<&str>) -> Result<UpdateOutcome> {
+        let remote_name = match remote {
+            Some(remote) => remote.to_string(),
+            None => self.default_remote()?,
+        };
+
+        let head_ref = self
+            .inner
+            .find_reference(&format!("refs/remotes/{remote_name}/HEAD"))
+            .map_err(|err| {
+                if err.code() == git2::ErrorCode::NotFound {
+                    git2::Error::new(
+                        git2::ErrorCode::NotFound,
+                        git2::ErrorClass::Reference,
+                        format!(
+                            "remote `{remote_name}` has no default branch: \
+                             refs/remotes/{remote_name}/HEAD does not exist"
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        let prefix = format!("refs/remotes/{remote_name}/");
+        let Some(default_branch) = head_ref
+            .symbolic_target()?
+            .and_then(|target| target.strip_prefix(&prefix))
+            .map(str::to_string)
+        else {
+            return Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Reference,
+                format!("remote `{remote_name}` has no default branch"),
+            ));
+        };
+        drop(head_ref);
+
+        let current = self.current_branch()?;
+        if current != default_branch {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Invalid,
+                git2::ErrorClass::Reference,
+                format!(
+                    "cannot update on `{current}`: the default branch of \
+                     `{remote_name}` is `{default_branch}`"
+                ),
+            ));
+        }
+
+        let pull = self.pull(&remote_name)?;
+        let default_tip = self.inner.refname_to_id(&format!("refs/heads/{default_branch}"))?;
+
+        let mut updated = Vec::new();
+        let mut up_to_date = Vec::new();
+        let mut failed: Vec<(String, git2::Error)> = Vec::new();
+        let mut failed_names: HashSet<String> = HashSet::new();
+
+        for branch in self.update_order()? {
+            let result = (|| -> Result<Option<RebuildOutcome>> {
+                if let Some(parent) = self.parent(&branch)?
+                    && failed_names.contains(&parent)
+                {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::Invalid,
+                        git2::ErrorClass::Reference,
+                        format!("skipped: its parent `{parent}` failed to update"),
+                    ));
+                }
+
+                let base = match self.parent_ref(&branch)? {
+                    Some(reference) => self.inner.refname_to_id(&reference)?,
+                    None => default_tip,
+                };
+
+                let Some(bookmark) = self.base_commit(&branch)? else {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::Invalid,
+                        git2::ErrorClass::Config,
+                        format!("{branch} has no gk-base-commit recorded"),
+                    ));
+                };
+                if base == bookmark {
+                    return Ok(None);
+                }
+                self.rebuild_branch_onto(&branch, bookmark, base).map(Some)
+            })();
+
+            match result {
+                Ok(None) => up_to_date.push(branch),
+                Ok(Some(RebuildOutcome::Done(_))) => updated.push(branch),
+                Ok(Some(RebuildOutcome::StashConflict(err))) | Err(err) => {
+                    failed.push((branch.clone(), err));
+                    failed_names.insert(branch);
+                }
+            }
+        }
+
+        Ok(UpdateOutcome {
+            pull,
+            updated,
+            up_to_date,
+            failed,
+        })
     }
 
     /// Run a rebase moving `head_commit` onto `upstream_commit`, committing
@@ -2106,6 +2327,46 @@ mod parent_metadata_tests {
         assert_eq!(gk.parent("feature/foo").unwrap().as_deref(), Some("main"));
         gk.set_base_commit("feature/foo", oid).unwrap();
         assert_eq!(gk.base_commit("feature/foo").unwrap(), Some(oid));
+    }
+
+    #[test]
+    fn is_managed_follows_the_base_commit_key() {
+        let repo = TestRepo::new("main");
+        let gk = repo.keeper();
+
+        assert!(!gk.is_managed("feature").unwrap(), "no key, not managed");
+
+        gk.set_parent("feature", Some("main")).unwrap();
+        assert!(
+            !gk.is_managed("feature").unwrap(),
+            "gk-parent alone does not make a branch managed"
+        );
+
+        gk.set_base_commit("feature", git2::Oid::ZERO_SHA1).unwrap();
+        assert!(gk.is_managed("feature").unwrap());
+
+        gk.clear_parent_metadata("feature").unwrap();
+        assert!(!gk.is_managed("feature").unwrap());
+    }
+
+    #[test]
+    fn managed_branches_lists_managed_branches_that_exist_locally_sorted() {
+        let repo = TestRepo::new("main");
+        let oid = git2::Oid::ZERO_SHA1.to_string();
+
+        let gk = repo.keeper();
+        for name in ["zed", "feature/foo", "v1.2"] {
+            gk.set_base_commit(name, git2::Oid::ZERO_SHA1).unwrap();
+            repo.git_run(&["branch", name]);
+        }
+        repo.git_run(&["config", "branch.ghost.gk-base-commit", &oid]);
+        repo.git_run(&["config", "branch.unmanaged.gk-parent", "main"]);
+
+        assert_eq!(
+            gk.managed_branches().unwrap(),
+            ["feature/foo", "v1.2", "zed"],
+            "sorted, names with `/` and `.` kept whole"
+        );
     }
 
     #[test]
@@ -3437,6 +3698,227 @@ mod reparent_tests {
             repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
             "b commit\na commit\nmain commit\ninitial"
         );
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use crate::testutil::TestRepo;
+    use crate::PullOutcome;
+
+    fn commit_in_worktree(repo: &TestRepo, branch: &str, file: &str, contents: &str, msg: &str) {
+        let dir = format!(".git/gitkeeper/{branch}");
+        repo.write_file(format!("{dir}/{file}"), contents);
+        repo.git_run(&["-C", dir.as_str(), "add", file]);
+        repo.git_run(&["-C", dir.as_str(), "commit", "-q", "-m", msg]);
+    }
+
+    #[test]
+    fn a_branch_tracks_an_amended_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert!(
+            matches!(outcome.pull, PullOutcome::UpToDate),
+            "local main is already at origin/main"
+        );
+        assert_eq!(outcome.updated, ["A"]);
+        assert!(outcome.up_to_date.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\namended main commit\ninitial",
+            "A's own commit is re-picked onto the amended base"
+        );
+        let main_tip =
+            git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "main"])).unwrap();
+        assert_eq!(
+            repo.keeper().base_commit("A").unwrap(),
+            Some(main_tip),
+            "the bookmark moves to the new base"
+        );
+    }
+
+    #[test]
+    fn a_branch_is_skipped_when_its_parent_has_not_moved() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert!(matches!(outcome.pull, PullOutcome::UpToDate));
+        assert_eq!(outcome.up_to_date, ["A"]);
+        assert!(outcome.updated.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            tip_before,
+            "the branch is not touched"
+        );
+    }
+
+    #[test]
+    fn children_follow_their_parents() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
+            "b commit\na commit\namended main commit\ninitial"
+        );
+    }
+
+    #[test]
+    fn update_errors_when_head_is_not_the_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.git_run(&["switch", "-q", "-c", "elsewhere"]);
+
+        let err = repo.keeper().update(None).unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::Invalid);
+        let msg = err.message();
+        assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
+        assert!(msg.contains("the default branch of `origin` is `main`"), "{msg}");
+    }
+
+    #[test]
+    fn unmanaged_branches_are_untouched() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        repo.add_unmanaged_worktree("loose-wt", "loose");
+        repo.write_file("loose-wt/l.txt", "loose content");
+        repo.git_run(&["-C", "loose-wt", "add", "l.txt"]);
+        repo.git_run(&["-C", "loose-wt", "commit", "-q", "-m", "loose commit"]);
+        let loose_tip = repo.git_stdout(&["rev-parse", "refs/heads/loose"]);
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+        assert_eq!(outcome.updated, ["A"]);
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/loose"]),
+            loose_tip,
+            "the unmanaged branch is not in the registry, so not updated"
+        );
+    }
+
+    #[test]
+    fn a_conflict_fails_the_branch_and_skips_its_descendants() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("f.txt", "base");
+        repo.commit_all("base content");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "f.txt", "A version", "a commit");
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
+        let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+        let b_tip = repo.git_stdout(&["rev-parse", "refs/heads/B"]);
+
+        repo.write_file("f.txt", "main version");
+        repo.git_run(&["commit", "-q", "--amend", "-a", "-m", "amended base"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert!(outcome.updated.is_empty());
+        assert!(outcome.up_to_date.is_empty());
+        assert_eq!(outcome.failed.len(), 2, "A fails, B is skipped after it");
+        assert_eq!(outcome.failed[0].0, "A");
+        assert_eq!(outcome.failed[1].0, "B");
+        assert!(
+            outcome.failed[1].1.message().contains("skipped"),
+            "{}",
+            outcome.failed[1].1.message()
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            a_tip,
+            "the failed branch keeps its history"
+        );
+        assert_eq!(repo.git_stdout(&["rev-parse", "refs/heads/B"]), b_tip);
+    }
+
+    #[test]
+    fn a_branch_whose_parent_is_missing_fails() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        let head = repo.git_stdout(&["rev-parse", "HEAD"]);
+        repo.git_run(&["branch", "B"]);
+        repo.git_run(&["config", "branch.B.gk-parent", "ghost"]);
+        repo.git_run(&["config", "branch.B.gk-base-commit", &head]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert!(outcome.updated.is_empty());
+        assert!(outcome.up_to_date.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, "B");
+        let msg = outcome.failed[0].1.message();
+        assert!(msg.contains("ghost"), "{msg}");
+    }
+
+    #[test]
+    fn a_managed_branch_without_a_worktree_fails_alongside_updated_ones() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        repo.git_run(&["branch", "C"]);
+        let head = repo.git_stdout(&["rev-parse", "HEAD"]);
+        repo.git_run(&["config", "branch.C.gk-base-commit", &head]);
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None).unwrap();
+
+        assert_eq!(outcome.updated, ["A"], "the healthy branch still updates");
+        assert!(outcome.up_to_date.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, "C");
+        let msg = outcome.failed[0].1.message();
+        assert!(msg.contains("has no worktree"), "{msg}");
     }
 }
 

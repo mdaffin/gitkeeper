@@ -96,6 +96,25 @@ pub struct ReparentOutcome {
     pub rebuilt: Vec<String>,
 }
 
+/// What [`GitKeeper::update`] did: the pull of the default branch, then every
+/// gitkeeper-managed branch rebuilt onto its (moved) parent, skipped, or
+/// failed.
+#[derive(Debug)]
+pub struct UpdateOutcome {
+    /// The pull of the default branch from the remote.
+    pub pull: PullOutcome,
+    /// The branches whose history was rebuilt onto their parent's new tip,
+    /// parent-first.
+    pub updated: Vec<String>,
+    /// The branches whose parent has not moved, so rebuilding would only
+    /// rewrite shas; skipped.
+    pub up_to_date: Vec<String>,
+    /// The branches that could not be rebuilt, each with the error reported
+    /// for it. A failed branch's descendants are not rebuilt either and are
+    /// listed here too. The failed branches keep the history they had.
+    pub failed: Vec<(String, git2::Error)>,
+}
+
 /// Resolve the default remote of a repository.
 ///
 /// The signals consulted, in order:
