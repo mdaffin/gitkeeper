@@ -80,6 +80,8 @@ pub enum PullOutcome {
         branch: String,
         /// The remote it was updated from.
         remote: String,
+        /// Commits skipped because their patches are already upstream.
+        skipped_commits: usize,
     },
 }
 

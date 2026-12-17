@@ -452,10 +452,24 @@ fn update(
 
     match outcome.pull {
         PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
-        PullOutcome::Updated { branch, remote } => println!(
-            "{}",
-            color::green(format!("updated {branch} from {remote}/{branch}"))
-        ),
+        PullOutcome::Updated {
+            branch,
+            remote,
+            skipped_commits,
+        } => {
+            let mut line = format!("updated {branch} from {remote}/{branch}");
+            if skipped_commits > 0 {
+                let plural = if skipped_commits == 1 {
+                    "commit"
+                } else {
+                    "commits"
+                };
+                line.push_str(&format!(
+                    " (skipped {skipped_commits} {plural} already in upstream)"
+                ));
+            }
+            println!("{}", color::green(line));
+        }
     }
     for name in &outcome.updated {
         println!("{}", color::green(format!("updated {name}")));

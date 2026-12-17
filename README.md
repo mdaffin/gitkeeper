@@ -157,9 +157,12 @@ Push a gitkeeper-managed branch to the remote.
 
 Pull your default branch, then rebuild every gitkeeper branch by re-picking its
 own commits onto its parent's new tip, so they track changes, amendments, and
-merges on the default branch. Run it on your default branch. A branch whose
-rebuild fails — a conflict, say — is reported and skipped along with anything
-stacked on it; the rest still update.
+merges on the default branch. Run it on your default branch. Commits whose
+changes are already on the parent — a pull request merged or squash-merged
+there — are skipped instead of being re-applied, so a branch whose work is all
+merged collapses onto its parent's tip. A branch whose rebuild fails — a
+conflict, say — is reported and skipped along with anything stacked on it; the
+rest still update.
 
 | Flag            | Short | Description                                                                                                                                    |
 | --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -234,7 +237,9 @@ to these worktrees yourself, since `gk` runs the commands inside them as needed.
 - **Pick, don't edit.** A branch's history is rebuilt by re-picking its own
   commits onto its parent's tip, so the branch keeps its commits while picking
   up changes, amendments, and reorders on the default branch. That means
-  `gk update` never drops commits you did not ask it to.
+  `gk update` never drops commits you did not ask it to — unless their changes
+  are already on the parent, as with a squash-merged pull request, in which
+  case they are skipped.
 - **Safety.** `gk remove` won't delete a branch with uncommitted changes. Use
   `--force` when you mean it.
 
