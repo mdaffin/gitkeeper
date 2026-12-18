@@ -3,6 +3,7 @@
 //! repository's managed worktrees.
 
 use crate::auth::{approve, remote_callbacks};
+use crate::gitkeeper::io_err_to_git2;
 use crate::{BranchState, Result, branch_state, default_remote, porcelain_status_options};
 use git2::Repository;
 use std::path::{Path, PathBuf};
@@ -347,7 +348,7 @@ impl Worktree {
     }
 
     /// Remove this worktree: its entry, its working-tree directory, and the
-    /// branch it is checked out on.
+    /// branch it is checked out on, its config section included.
     ///
     /// Without `force`, this refuses when the worktree has uncommitted
     /// changes or untracked files — like `git worktree remove` with or
@@ -365,12 +366,64 @@ impl Worktree {
         }
 
         let mut branch = self.branch()?;
+        let branch_name = branch.name()?.map(str::to_owned);
         let mut opts = git2::WorktreePruneOptions::new();
         opts.valid(true).working_tree(true);
         self.worktree.prune(Some(&mut opts))?;
         branch.delete()?;
+        // `Branch::delete` empties the branch's config section but leaves the
+        // section header behind, unlike `git branch -D`.
+        if let Some(name) = branch_name {
+            remove_config_section_header(&self.repo, &name)?;
+        }
         Ok(())
     }
+}
+
+/// Remove the `[branch "<branch>"]` section header from the repository's
+/// config file.
+///
+/// [`git2::Branch::delete`] removes the section's keys, but libgit2's config
+/// writer keeps the section header line when its last key goes; git's writer
+/// drops empty sections, so `git branch -D` leaves nothing behind. Only the
+/// header line exactly as git and libgit2 write it is removed — a hand-edited
+/// header in another spelling is left alone.
+fn remove_config_section_header(repo: &Repository, branch: &str) -> Result<()> {
+    let path = repo.commondir().join("config");
+    let Ok(contents) = std::fs::read(&path) else {
+        // No config file: no section to remove.
+        return Ok(());
+    };
+    let header = config_section_header(branch);
+    let mut cleaned = Vec::with_capacity(contents.len());
+    for line in contents.split_inclusive(|byte| *byte == b'\n') {
+        let mut end = line.len();
+        if end > 0 && line[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if &line[..end] != header {
+            cleaned.extend_from_slice(line);
+        }
+    }
+    if cleaned != contents {
+        std::fs::write(&path, cleaned).map_err(io_err_to_git2)?;
+    }
+    Ok(())
+}
+
+/// The config file line of the `[branch "<branch>"]` section header, as git
+/// and libgit2 write it: the subsection quoted, `"` and `\` escaped.
+fn config_section_header(branch: &str) -> Vec<u8> {
+    let mut header = Vec::with_capacity(branch.len() + 16);
+    header.extend_from_slice(b"[branch \"");
+    for &byte in branch.as_bytes() {
+        if byte == b'"' || byte == b'\\' {
+            header.push(b'\\');
+        }
+        header.push(byte);
+    }
+    header.extend_from_slice(b"\"]");
+    header
 }
 
 impl std::fmt::Debug for Worktree {
@@ -444,6 +497,7 @@ impl Iterator for ManagedWorktrees<'_> {
 
 #[cfg(test)]
 mod worktree_tests {
+    use crate::worktree::config_section_header;
     use crate::{GitKeeper, Worktree, testutil::TestRepo};
 
     fn created(repo: &mut TestRepo, name: &str) -> Worktree {
@@ -561,10 +615,57 @@ mod worktree_tests {
         }
     }
 
-    // `Worktree::remove` deletes the branch after pruning the worktree and
-    // relies on libgit2 to clean up the branch's config section with it.
     #[test]
-    fn branch_delete_removes_the_config_section_of_the_branch() {
+    fn remove_deletes_the_config_section_header_of_the_removed_branch() {
+        let repo = TestRepo::new("main");
+        let wt = repo
+            .keeper()
+            .create("feature/a", Some("main"), None, false)
+            .unwrap();
+        let config_path = repo.path().join(".git/config");
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            before
+                .lines()
+                .any(|line| line.trim() == r#"[branch "feature/a"]"#),
+            "test setup: the section header is in the config before removal"
+        );
+
+        wt.remove(false).unwrap();
+
+        let after = std::fs::read_to_string(&config_path).unwrap();
+        let expected: Vec<&str> = before
+            .lines()
+            .filter(|line| {
+                !line.trim().starts_with(r#"[branch "feature/a"]"#)
+                    && !line.trim().starts_with("gk-parent")
+                    && !line.trim().starts_with("gk-base-commit")
+            })
+            .collect();
+        assert_eq!(
+            after.lines().collect::<Vec<_>>(),
+            expected,
+            "only the branch's config section is removed"
+        );
+    }
+
+    #[test]
+    fn config_section_header_escapes_the_subsection() {
+        assert_eq!(
+            String::from_utf8(config_section_header("feature/a")).unwrap(),
+            r#"[branch "feature/a"]"#
+        );
+        assert_eq!(
+            String::from_utf8(config_section_header(r#"we"ird\path"#)).unwrap(),
+            r#"[branch "we\"ird\\path"]"#
+        );
+    }
+
+    // `Branch::delete` removes the section's keys, but libgit2's config
+    // writer keeps the section header line when its last key goes — which is
+    // why `Worktree::remove` removes the orphaned header itself.
+    #[test]
+    fn branch_delete_removes_the_config_keys_but_keeps_the_section_header() {
         let repo = TestRepo::new("main");
         let oid = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "HEAD"])).unwrap();
 
@@ -594,6 +695,14 @@ mod worktree_tests {
                 "{key} is gone with the branch"
             );
         }
+
+        let config_file = std::fs::read_to_string(repo.path().join(".git/config")).unwrap();
+        assert!(
+            config_file
+                .lines()
+                .any(|line| line.trim() == r#"[branch "topic"]"#),
+            "libgit2 leaves the empty section header behind, got:\n{config_file}"
+        );
     }
 
     #[test]
