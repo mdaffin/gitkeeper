@@ -5,11 +5,16 @@
 #![warn(missing_docs)]
 
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::process::{Command, ExitCode};
 
+use console::{Key, Term};
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
-use gitkeeper::{BranchState, GitKeeper, PullOutcome};
+use gitkeeper::{
+    BranchState, GitKeeper, PullConflict, PullOutcome, cancel_update_on_ctrl_c, cancelled,
+    prompt_disabled, prompt_failed,
+};
 
 mod color;
 
@@ -438,7 +443,24 @@ fn update(
         );
     }
     let mut repo = GitKeeper::discover(".")?;
-    let outcome = repo.update(remote.as_deref(), force, prune)?;
+    // Ctrl+C cancels the update at its next safe point, restoring the
+    // repository, instead of killing the process mid-operation.
+    cancel_update_on_ctrl_c();
+    // On a terminal, offer to drop a commit that conflicts and continue;
+    // anywhere else — or with prompting disabled — the pull fails with the
+    // conflict named, as before.
+    let prompt = std::io::stdin().is_terminal() && !prompt_disabled()?;
+    let outcome = if prompt {
+        // The handler shows conflict details, so it needs its own handle:
+        // `repo` is borrowed mutably by `update`.
+        let detail_repo = git2::Repository::discover(".")?;
+        let mut handler = move |conflict: &PullConflict| -> Result<bool, git2::Error> {
+            prompt_drop_conflict(&detail_repo, conflict)
+        };
+        repo.update(remote.as_deref(), force, prune, Some(&mut handler))?
+    } else {
+        repo.update(remote.as_deref(), force, prune, None)?
+    };
 
     match outcome.pull {
         PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
@@ -446,17 +468,30 @@ fn update(
             branch,
             remote,
             skipped_commits,
+            dropped_commits,
         } => {
             let mut line = format!("updated {branch} from {remote}/{branch}");
+            let mut notes: Vec<String> = Vec::new();
             if skipped_commits > 0 {
                 let plural = if skipped_commits == 1 {
                     "commit"
                 } else {
                     "commits"
                 };
-                line.push_str(&format!(
-                    " (skipped {skipped_commits} {plural} already in upstream)"
+                notes.push(format!(
+                    "skipped {skipped_commits} {plural} already in upstream"
                 ));
+            }
+            if dropped_commits > 0 {
+                let plural = if dropped_commits == 1 {
+                    "commit"
+                } else {
+                    "commits"
+                };
+                notes.push(format!("dropped {dropped_commits} conflicting {plural}"));
+            }
+            if !notes.is_empty() {
+                line.push_str(&format!(" ({})", notes.join(", ")));
             }
             println!("{}", color::green(line));
         }
@@ -474,6 +509,9 @@ fn update(
     let mut push_failed: Vec<String> = Vec::new();
     if push {
         for name in &outcome.updated {
+            if cancelled() {
+                return Err(err_to_error("update cancelled"));
+            }
             let result = repo.worktree_for_branch(name).and_then(|worktree| {
                 let push_remote = match &remote {
                     Some(remote) => remote.clone(),
@@ -1045,6 +1083,122 @@ fn prompt_new_branch_name() -> Result<Option<String>, Error> {
         return Ok(None);
     }
     Ok(Some(name))
+}
+
+/// Ask whether to drop a conflicting commit and continue the update: the
+/// `gk update` pull's conflict handler on a terminal. `y` drops the commit;
+/// `N` — also Enter, Ctrl+C, and Esc — stops the update, which fails naming
+/// the conflict; `d` shows the commit's diff and the conflict hunks, then
+/// asks again.
+fn prompt_drop_conflict(
+    repo: &git2::Repository,
+    conflict: &PullConflict,
+) -> Result<bool, git2::Error> {
+    eprintln!(
+        "rebasing {} conflicts\n  summary: {}\n  paths: {}",
+        conflict.commit,
+        conflict.summary,
+        conflict.paths.join(", ")
+    );
+    let term = Term::stdout();
+    loop {
+        // Ctrl+C can land while the previous `d` is being shown, before the
+        // next raw-mode read starts.
+        if cancelled() {
+            return Ok(false);
+        }
+        eprintln!("Drop {} and continue the update? [y/N/d]", conflict.commit);
+        eprintln!("  y  drop it and continue");
+        eprintln!("  N  stop the update");
+        eprintln!("  d  show the conflict, then ask again");
+        let key = term
+            .read_key_raw()
+            .map_err(|err| prompt_failed(err.into()))?;
+        match key {
+            Key::Char('y') | Key::Char('Y') => return Ok(true),
+            Key::Char('d') | Key::Char('D') => {
+                if let Err(err) = show_conflict(repo, conflict) {
+                    eprintln!("cannot show the conflict: {}", err.message());
+                }
+            }
+            Key::Enter | Key::Char('n') | Key::Char('N') | Key::CtrlC | Key::Escape => {
+                return Ok(false)
+            }
+            // Unknown: the terminal cannot deliver keys — stop rather than
+            // ask forever.
+            Key::Unknown => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+/// Print what the conflicting commit changes — its diff against its parent —
+/// and where it conflicts: the marked-up hunks in the working tree.
+fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(), git2::Error> {
+    let commit = repo
+        .revparse_single(&conflict.commit)?
+        .peel_to_commit()?;
+    let new_tree = commit.tree()?;
+    let diff = if commit.parent_count() == 0 {
+        repo.diff_tree_to_tree(None, Some(&new_tree), None)?
+    } else {
+        let old_tree = commit.parent(0)?.tree()?;
+        repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)?
+    };
+    println!("--- {} {}", conflict.commit, conflict.summary);
+    // git2's print invokes the callback per patch line; nothing is written
+    // unless the callback writes it. Headers ('F', 'H', 'B') carry their own
+    // formatting; content lines get their origin sigil.
+    diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+        let origin = line.origin();
+        let content = String::from_utf8_lossy(line.content());
+        if matches!(origin, 'F' | 'H' | 'B') {
+            print!("{content}");
+        } else {
+            // The no-newline-at-EOF sigils render as their base sigil, as in
+            // git's patch output.
+            let sigil = match origin {
+                '=' => ' ',
+                '>' => '+',
+                '<' => '-',
+                _ => origin,
+            };
+            print!("{sigil}{content}");
+            if !content.ends_with('\n') {
+                println!();
+            }
+        }
+        true
+    })?;
+    for path in &conflict.paths {
+        print_conflict_hunks(repo, path);
+    }
+    Ok(())
+}
+
+/// Print the conflict hunks — the marked-up region between `<<<<<<<` and
+/// `>>>>>>>` — that the conflicted cherry-pick left in `path`.
+fn print_conflict_hunks(repo: &git2::Repository, path: &str) {
+    let Some(workdir) = repo.workdir() else {
+        return;
+    };
+    println!("--- conflict in {path}");
+    let Ok(contents) = std::fs::read_to_string(workdir.join(path)) else {
+        println!("  (cannot read the file to show the conflict)");
+        return;
+    };
+    let mut in_hunk = false;
+    for line in contents.lines() {
+        if line.starts_with("<<<<<<<") {
+            in_hunk = true;
+        }
+        if in_hunk {
+            println!("{line}");
+        }
+        if line.starts_with(">>>>>>>") {
+            in_hunk = false;
+        }
+    }
 }
 
 /// Wrap an error in an [`Error`], so failures — interactive prompt

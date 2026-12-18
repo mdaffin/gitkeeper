@@ -4,9 +4,10 @@
 
 mod gitkeeper;
 mod worktree;
-pub use gitkeeper::GitKeeper;
+pub use gitkeeper::{GitKeeper, cancel_update_on_ctrl_c, cancelled};
 pub use worktree::{ManagedWorktrees, Worktree};
 pub(crate) mod auth;
+pub use auth::{prompt_disabled, prompt_failed};
 
 use git2::Repository;
 type Result<T> = std::result::Result<T, git2::Error>;
@@ -82,7 +83,24 @@ pub enum PullOutcome {
         remote: String,
         /// Commits skipped because their patches are already upstream.
         skipped_commits: usize,
+        /// Commits dropped after conflicting, because the pull's conflict
+        /// handler said to drop them; always 0 without one.
+        dropped_commits: usize,
     },
+}
+
+/// A commit a pull could not apply cleanly, what the conflict handler is
+/// asked about. Returning `true` drops the commit and continues, like
+/// `git rebase --skip`; declining — or a handler error — stops the pull,
+/// which restores the branch and fails with the conflict named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullConflict {
+    /// The conflicting commit's short id.
+    pub commit: String,
+    /// The conflicting commit's summary line.
+    pub summary: String,
+    /// The paths that conflict.
+    pub paths: Vec<String>,
 }
 
 /// What [`GitKeeper::reparent`] did to a stacked branch.
