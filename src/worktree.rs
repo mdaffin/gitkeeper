@@ -236,9 +236,10 @@ impl Worktree {
     /// creating an empty commit.
     ///
     /// Returns the ids of the new commits, in the order they were created.
-    /// When a pick fails, the branch, index, and working tree are restored
-    /// to their state before the call, discarding the picks already made,
-    /// and the original error is returned.
+    /// A pick that conflicts is an error naming the commit and the conflicting
+    /// paths. When a pick fails, the branch, index, and working tree are
+    /// restored to their state before the call, discarding the picks already
+    /// made, and the original error is returned.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -266,6 +267,33 @@ impl Worktree {
                 self.repo.cherrypick(&commit, None)?;
 
                 let mut index = self.repo.index()?;
+                if index.has_conflicts() {
+                    // libgit2's cherrypick leaves the index conflicted and
+                    // reports success; write_tree would then refuse with a
+                    // boilerplate message naming neither commit nor paths.
+                    let mut paths: Vec<String> = Vec::new();
+                    for conflict in index.conflicts()? {
+                        let conflict = conflict?;
+                        let path = conflict
+                            .their
+                            .or(conflict.our)
+                            .or(conflict.ancestor)
+                            .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
+                        if let Some(path) = path.filter(|path| !paths.contains(path)) {
+                            paths.push(path);
+                        }
+                    }
+                    let short = commit.as_object().short_id()?.as_str()?.to_string();
+                    let summary = commit.summary()?.unwrap_or_default();
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::Unmerged,
+                        git2::ErrorClass::Index,
+                        format!(
+                            "cherry-picking {short} ({summary}) conflicts with the current head: {}",
+                            paths.join(", ")
+                        ),
+                    ));
+                }
                 let tree_id = index.write_tree()?;
                 if tree_id == head.tree()?.id() {
                     // Already applied, so skip rather than make an empty commit.
@@ -1367,10 +1395,19 @@ mod cherry_pick_tests {
 
         let a = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let b = repo.git_stdout(&["rev-parse", "HEAD"]);
-        // The conflict must fail the run; the exact error class is
-        // libgit2's business, so we assert failure here and the rollback
-        // below (which only makes sense if the run actually failed).
-        assert!(worktree.cherry_pick([&a, &b]).is_err());
+        // The conflict must fail the run and say which commit and paths
+        // conflicted; the rollback below only makes sense if the run failed.
+        let err = worktree.cherry_pick([&a, &b]).unwrap_err();
+        assert!(
+            err.message().contains("x.txt"),
+            "the conflict names the conflicting path: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("B: conflicts"),
+            "the conflict names the commit: {}",
+            err.message()
+        );
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
             local,
