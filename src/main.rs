@@ -406,10 +406,12 @@ fn remove(
 
 /// Update the default branch from the remote, then rebuild every
 /// gitkeeper-managed branch on top of its (new) parent, so branches track
-/// changes, amendments, and merges on the default branch.
+/// changes, amendments, and merges on the default branch. Passing branch
+/// names limits the update to those branches and the default branch.
 ///
 /// ```console
 /// $ gk update
+/// $ gk update my-branch
 /// ```
 #[command]
 fn update(
@@ -432,11 +434,6 @@ fn update(
     #[flag]
     prune: bool,
 ) -> Result<(), Error> {
-    if !branch.is_empty() {
-        unimplemented!(
-            "gk update: branch selection is not yet implemented; `gk update` always updates main and every managed branch"
-        );
-    }
     if interactive {
         unimplemented!(
             "gk update: --interactive is not yet implemented; `gk update` rebases main without interaction"
@@ -457,9 +454,9 @@ fn update(
         let mut handler = move |conflict: &PullConflict| -> Result<bool, git2::Error> {
             prompt_drop_conflict(&detail_repo, conflict)
         };
-        repo.update(remote.as_deref(), force, prune, Some(&mut handler))?
+        repo.update(remote.as_deref(), &branch, force, prune, Some(&mut handler))?
     } else {
-        repo.update(remote.as_deref(), force, prune, None)?
+        repo.update(remote.as_deref(), &branch, force, prune, None)?
     };
 
     match outcome.pull {

@@ -287,3 +287,44 @@ fn update_names_the_branch_when_the_pull_conflicts() {
         "the error names the rebased commit",
     );
 }
+
+#[test]
+fn update_limits_the_update_to_the_named_branches() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+    let (ok, _, stderr) = repo.gk(&["create", "B"]);
+    assert!(ok, "gk create failed: {stderr}");
+
+    std::fs::write(repo.path.join("README.md"), "## Project v2").unwrap();
+    repo.git(&["commit", "-q", "-am", "v2"]);
+    repo.git(&["push", "-q", "origin", "main"]);
+
+    let (ok, stdout, stderr) = repo.gk(&["update", "A"]);
+    assert!(ok, "gk update failed: {stdout}{stderr}");
+    assert_contains(&stdout, "updated A", "the selected branch is rebuilt");
+    assert!(
+        !stdout.contains('B'),
+        "the unselected branch is not mentioned: {stdout:?}"
+    );
+    assert_eq!(
+        repo.git(&["log", "--format=%s", "-1", "refs/heads/B"]),
+        "initial",
+        "the unselected branch keeps its base"
+    );
+}
+
+#[test]
+fn update_fails_on_a_branch_that_is_not_managed() {
+    let repo = Repo::new();
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
+    assert!(ok, "gk create failed: {stderr}");
+
+    let (ok, stdout, stderr) = repo.gk(&["update", "nope"]);
+    assert!(!ok, "gk update should fail");
+    assert_contains(&stderr, "nope", "the error names the branch");
+    assert!(
+        !stdout.contains("updated main"),
+        "the update fails before the pull: {stdout:?}"
+    );
+}
