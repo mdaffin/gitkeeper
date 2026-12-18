@@ -1655,7 +1655,7 @@ mod worktree_admin_name_tests {
 
 /// Wrap an [`std::io::Error`] in a [`git2::Error`], since this module's
 /// functions report git2 errors uniformly.
-fn io_err_to_git2(err: std::io::Error) -> git2::Error {
+pub(crate) fn io_err_to_git2(err: std::io::Error) -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::GenericError,
         git2::ErrorClass::Os,
