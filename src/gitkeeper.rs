@@ -1184,6 +1184,11 @@ impl GitKeeper {
     /// gitkeeper-managed branch on top of its parent's new tip, so branches
     /// track new commits, amendments, and merges on the default branch.
     ///
+    /// `branches` limits the update to the named branches — matched exactly,
+    /// not their descendants — which are rebuilt parent-first after the
+    /// default branch. A name that is not a managed branch fails before
+    /// anything changes. An empty slice updates every managed branch.
+    ///
     /// The default branch is the target of `refs/remotes/<remote>/HEAD`;
     /// `remote` defaults to [`Self::default_remote`]. The pull rebases
     /// `HEAD`, so `HEAD` must be on the default branch — anywhere else is an
@@ -1230,13 +1235,14 @@ impl GitKeeper {
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let mut gk = GitKeeper::discover(".")?;
-    /// gk.update(None, false, false, None)?;
+    /// gk.update(None, &[], false, false, None)?;
     /// # Ok(())
     /// # }
     /// ```
     pub fn update(
         &mut self,
         remote: Option<&str>,
+        branches: &[String],
         force: bool,
         prune: bool,
         on_conflict: Option<&mut dyn FnMut(&PullConflict) -> Result<bool>>,
@@ -1289,6 +1295,29 @@ impl GitKeeper {
             ));
         }
 
+        let order = self.update_order()?;
+        let selected: Vec<String> = if branches.is_empty() {
+            order
+        } else {
+            for name in branches {
+                if !order.iter().any(|branch| branch == name) {
+                    return Err(git2::Error::new(
+                        git2::ErrorCode::NotFound,
+                        git2::ErrorClass::Reference,
+                        format!(
+                            "no managed branch `{name}`: see `gk status` for the branches gitkeeper manages"
+                        ),
+                    ));
+                }
+            }
+            // The managed order filtered in place, so the selection keeps
+            // its parent-first order.
+            order
+                .into_iter()
+                .filter(|branch| branches.iter().any(|name| name == branch))
+                .collect()
+        };
+
         let pull = self.pull(&remote_name, on_conflict)?;
         if cancelled() {
             return Err(cancelled_error());
@@ -1313,7 +1342,7 @@ impl GitKeeper {
         let mut failed: Vec<(String, git2::Error)> = Vec::new();
         let mut failed_names: HashSet<String> = HashSet::new();
 
-        for branch in self.update_order()? {
+        for branch in selected {
             if cancelled() {
                 return Err(cancelled_error());
             }
@@ -4524,7 +4553,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(
             matches!(outcome.pull, PullOutcome::UpToDate),
@@ -4561,7 +4590,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
         assert_eq!(outcome.updated, ["A"], "A is rebuilt onto the amended base");
 
         let gitdir =
@@ -4582,7 +4611,7 @@ mod update_tests {
         commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
         let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.up_to_date, ["A"]);
@@ -4605,7 +4634,10 @@ mod update_tests {
         let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
         let _cancel = super::arm_cancellation();
-        let err = repo.keeper().update(None, false, false, None).unwrap_err();
+        let err = repo
+            .keeper()
+            .update(None, &[], false, false, None)
+            .unwrap_err();
         let msg = err.message();
         assert!(
             msg.contains("update cancelled"),
@@ -4643,7 +4675,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
         assert!(outcome.failed.is_empty());
@@ -4659,7 +4691,10 @@ mod update_tests {
         repo.add_origin("main");
         repo.git_run(&["switch", "-q", "-c", "elsewhere"]);
 
-        let err = repo.keeper().update(None, false, false, None).unwrap_err();
+        let err = repo
+            .keeper()
+            .update(None, &[], false, false, None)
+            .unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         let msg = err.message();
         assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
@@ -4684,7 +4719,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
         assert_eq!(outcome.updated, ["A"]);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/loose"]),
@@ -4712,7 +4747,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-a", "-m", "amended base"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4741,7 +4776,7 @@ mod update_tests {
         repo.git_run(&["config", "branch.B.gk-parent", "ghost"]);
         repo.git_run(&["config", "branch.B.gk-base-commit", &head]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4767,7 +4802,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert_eq!(outcome.updated, ["A"], "the healthy branch still updates");
         assert!(outcome.up_to_date.is_empty());
@@ -4789,7 +4824,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.updated, ["A"]);
@@ -4826,7 +4861,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4862,7 +4897,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4887,7 +4922,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true, false, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], true, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4915,7 +4950,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -4943,7 +4978,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert!(outcome.pruned.is_empty(), "A still holds a commit");
@@ -4973,7 +5008,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -5010,7 +5045,7 @@ mod update_tests {
         repo.commit_all("squashed both commits");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -5030,7 +5065,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], true, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert!(
@@ -5049,7 +5084,7 @@ mod update_tests {
         // A is created but never committed on, and its parent has not moved.
         repo.keeper().create("A", None, None, false).unwrap();
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -5070,7 +5105,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -5090,7 +5125,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], true, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -5107,11 +5142,98 @@ mod update_tests {
         let tip = repo.git_stdout(&["rev-parse", "refs/heads/main"]);
         repo.git_run(&["config", "branch.main.gk-base-commit", &tip]);
 
-        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert!(outcome.pruned.is_empty());
         assert!(repo.has_branch("main"), "the default branch stays");
+    }
+
+    #[test]
+    fn update_rebuilds_only_the_selected_branches() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        repo.keeper().create("B", None, None, false).unwrap();
+        commit_in_worktree(&repo, "B", "b.txt", "b content", "b commit");
+        let b_tip = repo.git_stdout(&["rev-parse", "refs/heads/B"]);
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo
+            .keeper()
+            .update(None, &["A".to_string()], false, false, None)
+            .unwrap();
+
+        assert_eq!(outcome.updated, ["A"]);
+        assert!(outcome.up_to_date.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/B"]),
+            b_tip,
+            "the unselected branch is not touched"
+        );
+    }
+
+    #[test]
+    fn update_orders_the_selection_parent_first() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        repo.keeper().create("B", Some("A"), None, false).unwrap();
+        commit_in_worktree(&repo, "B", "b.txt", "b content", "b commit");
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo
+            .keeper()
+            .update(
+                None,
+                &["B".to_string(), "A".to_string()],
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome.updated,
+            ["A", "B"],
+            "the selection keeps the managed parent-first order"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
+            "b commit\na commit\namended main commit\ninitial"
+        );
+    }
+
+    #[test]
+    fn update_errors_on_a_branch_that_is_not_managed() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, None, false).unwrap();
+
+        let err = repo
+            .keeper()
+            .update(None, &["nope".to_string()], false, false, None)
+            .unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        let msg = err.message();
+        assert!(msg.contains("nope"), "{msg}");
+        assert!(msg.contains("gk status"), "{msg}");
+        assert!(repo.has_branch("A"), "nothing changed");
     }
 }
 

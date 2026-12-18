@@ -175,7 +175,7 @@ anything stacked on it; the rest still update.
 | `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                    |
 | `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits.                                                                               |
 | `--prune`       |       | Remove branches that hold no commits of their own — already empty, or emptied by the update with their work merged upstream. Branches still holding commits are never removed, and the default branch is never pruned. |
-| `branches`      |       | Limit the update to main and these branches. Defaults to all branches. (Not implemented yet: `gk update` always updates all managed branches.) |
+| `branches`      |       | Limit the update to main and these branches. Defaults to all branches.                                                                         |
 
 ### `gk status`
 
