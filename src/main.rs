@@ -363,19 +363,24 @@ fn remove(
     branch: Vec<String>,
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
+    // `--empty` adds every managed branch that holds no commits of its own
+    // to the set to remove; a branch named and empty is removed once.
+    let mut targets = branch;
     if empty {
-        unimplemented!(
-            "gk remove: --empty (remove all empty branches and worktrees) is not yet implemented; only `gk remove [-f] <branch>...` is supported, removing the named branches"
-        );
+        for name in empty_branches(&repo)? {
+            if !targets.contains(&name) {
+                targets.push(name);
+            }
+        }
     }
     // Read each branch's recorded parent up front: the ordering needs them,
     // and a config read failure must fail loudly rather than be swallowed.
     let mut parents = std::collections::HashMap::new();
-    for name in &branch {
+    for name in &targets {
         parents.insert(name.clone(), repo.parent(name)?);
     }
     let mut failed: Vec<String> = Vec::new();
-    for name in removal_order(&branch, |name| parents.get(name).cloned().flatten()) {
+    for name in removal_order(&targets, |name| parents.get(name).cloned().flatten()) {
         let result = repo.remove_and_reparent(&name, force);
         if let Err(err) = result {
             let detail = if err.code() == git2::ErrorCode::NotFound {
@@ -395,7 +400,7 @@ fn remove(
             format!(
                 "{} of {} worktree(s) failed to remove:\n{}",
                 failed.len(),
-                branch.len(),
+                targets.len(),
                 failed.join("\n")
             ),
         )
@@ -1215,6 +1220,27 @@ fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     let mut picked = idx.iter().map(|&i| items[i].clone()).collect::<Vec<_>>();
     picked.reverse();
     picked
+}
+
+/// The managed branches that hold no commits of their own, sorted by name:
+/// the `--empty` removal targets. A branch's own commits are exactly
+/// `gk-base-commit..branch`, so the branch is empty when that range is.
+fn empty_branches(repo: &GitKeeper) -> Result<Vec<String>, Error> {
+    let mut empty = Vec::new();
+    for name in repo.managed_branches()? {
+        let Some(bookmark) = repo.base_commit(&name)? else {
+            continue;
+        };
+        let head = format!("refs/heads/{name}");
+        if repo
+            .commits_in_range(&bookmark.to_string(), &head)?
+            .next()
+            .is_none()
+        {
+            empty.push(name);
+        }
+    }
+    Ok(empty)
 }
 
 /// Order the requested branch names for removal so that, within the requested
