@@ -675,10 +675,14 @@ impl GitKeeper {
         Ok(ReparentOutcome { parent, rebuilt })
     }
 
-    /// The patch-id of `commit`'s change: its diff against the first parent,
-    /// hashed the way `git patch-id` does. A commit with more than one parent
-    /// has no patch of its own and is `None`.
-    fn patch_id(&self, commit: &git2::Commit<'_>) -> Result<Option<git2::Oid>> {
+    /// A context-insensitive identity for the change `commit` makes: the
+    /// paths, modes, and statuses its diff touches, plus the content of its
+    /// added and removed lines — binary files contribute their blob ids
+    /// instead. Unlike a patch-id this ignores surrounding context and line
+    /// numbers, so a commit squash-merged after an unrelated change rewrote
+    /// nearby lines still matches its own. A commit with more than one
+    /// parent has no change of its own and is `None`.
+    fn change_signature(&self, commit: &git2::Commit<'_>) -> Result<Option<Vec<u8>>> {
         if commit.parent_count() > 1 {
             return Ok(None);
         }
@@ -689,26 +693,91 @@ impl GitKeeper {
         let diff = self
             .inner
             .diff_tree_to_tree(old_tree.as_ref(), Some(&commit.tree()?), None)?;
-        Ok(Some(diff.patchid(None)?))
+
+        // Collected per callback category and concatenated in a fixed order:
+        // `foreach` interleaves the callbacks per delta, so the parts cannot
+        // be appended to one buffer from three closures.
+        let mut files: Vec<u8> = Vec::new();
+        let mut binaries: Vec<u8> = Vec::new();
+        let mut lines: Vec<u8> = Vec::new();
+        {
+            let mut file_cb = |delta: git2::DiffDelta<'_>, _: f32| -> bool {
+                for file in [delta.old_file(), delta.new_file()] {
+                    let path = file.path_bytes();
+                    files.push(u8::from(path.is_some()));
+                    if let Some(path) = path {
+                        files.extend_from_slice(&(path.len() as u64).to_le_bytes());
+                        files.extend_from_slice(path);
+                    }
+                    files.extend_from_slice(&i32::from(file.mode()).to_le_bytes());
+                }
+                files.push(match delta.status() {
+                    git2::Delta::Unmodified => 0,
+                    git2::Delta::Added => 1,
+                    git2::Delta::Deleted => 2,
+                    git2::Delta::Modified => 3,
+                    git2::Delta::Renamed => 4,
+                    git2::Delta::Copied => 5,
+                    git2::Delta::Ignored => 6,
+                    git2::Delta::Untracked => 7,
+                    git2::Delta::Typechange => 8,
+                    git2::Delta::Unreadable => 9,
+                    git2::Delta::Conflicted => 10,
+                });
+                true
+            };
+            let mut binary_cb = |delta: git2::DiffDelta<'_>, _: git2::DiffBinary<'_>| -> bool {
+                // The delta's blob ids stand in for the (unavailable) binary
+                // content: equal oids are equal bytes.
+                for id in [delta.old_file().id(), delta.new_file().id()] {
+                    binaries.extend_from_slice(id.as_bytes());
+                }
+                true
+            };
+            let mut line_cb = |_: git2::DiffDelta<'_>,
+                               _: Option<git2::DiffHunk<'_>>,
+                               line: git2::DiffLine<'_>|
+             -> bool {
+                // Context lines carry the drift this signature must ignore;
+                // the EOFNL markers are kept distinct so a change that only
+                // differs in trailing-newline handling is not dropped.
+                let tag = match line.origin_value() {
+                    git2::DiffLineType::Addition => 1,
+                    git2::DiffLineType::AddEOFNL => 2,
+                    git2::DiffLineType::Deletion => 3,
+                    git2::DiffLineType::DeleteEOFNL => 4,
+                    _ => return true,
+                };
+                lines.push(tag);
+                let content = line.content();
+                lines.extend_from_slice(&(content.len() as u64).to_le_bytes());
+                lines.extend_from_slice(content);
+                true
+            };
+            diff.foreach(&mut file_cb, Some(&mut binary_cb), None, Some(&mut line_cb))?;
+        }
+        files.extend(binaries);
+        files.extend(lines);
+        Ok(Some(files))
     }
 
     /// The ids of the branch's own commits (`base..tip`) that are already in
-    /// the parent's new history: patch-equivalent to a commit in
+    /// the parent's new history: change-equivalent to a commit in
     /// `merge_base(tip, new_base)..new_base`. Rebasing a branch upstream
-    /// gives its commits new shas, so only their patch identifies them;
-    /// re-picking one onto `new_base` would conflict once the parent has
-    /// touched the same region, so the rebuild drops it instead.
+    /// gives its commits new shas, so only the change they make identifies
+    /// them; re-picking one onto `new_base` would conflict once the parent
+    /// has touched the same region, so the rebuild drops it instead.
     fn already_applied(
         &self,
         base: git2::Oid,
         tip: git2::Oid,
         new_base: git2::Oid,
     ) -> Result<HashSet<String>> {
-        let mut wanted: HashMap<git2::Oid, String> = HashMap::new();
+        let mut wanted: HashMap<Vec<u8>, String> = HashMap::new();
         for commit in self.commits_in_range(&base.to_string(), &tip.to_string())? {
             let commit = commit?;
-            if let Some(id) = self.patch_id(&commit)? {
-                wanted.entry(id).or_insert_with(|| commit.id().to_string());
+            if let Some(sig) = self.change_signature(&commit)? {
+                wanted.entry(sig).or_insert_with(|| commit.id().to_string());
             }
         }
         if wanted.is_empty() {
@@ -726,10 +795,10 @@ impl GitKeeper {
         let mut dropped = HashSet::new();
         for commit in self.commits_in_range(&from.to_string(), &new_base.to_string())? {
             let commit = commit?;
-            let Some(id) = self.patch_id(&commit)? else {
+            let Some(sig) = self.change_signature(&commit)? else {
                 continue;
             };
-            if let Some(own) = wanted.get(&id) {
+            if let Some(own) = wanted.get(&sig) {
                 dropped.insert(own.clone());
                 if dropped.len() == wanted.len() {
                     break;
@@ -744,7 +813,7 @@ impl GitKeeper {
     /// (`base..branch`) oldest-first, and move the `gk-base-commit` bookmark
     /// to `new_base`; then restore the stash.
     ///
-    /// Own commits that are patch-equivalent to a commit in the parent's new
+    /// Own commits that are change-equivalent to a commit in the parent's new
     /// history (see [`Self::already_applied`]) are dropped instead of
     /// re-picked; with `force`, all own commits are dropped and the branch
     /// collapses onto `new_base`.
@@ -1063,7 +1132,7 @@ impl GitKeeper {
         }
 
         // The branch's own commits, oldest-first: the revwalk's newest-first
-        // order reversed. Those patch-equivalent to a commit upstream added
+        // order reversed. Those change-equivalent to a commit upstream added
         // are dropped rather than re-picked (see `already_applied`); the rest
         // are cherry-picked onto the upstream tip below.
         let mut own: Vec<git2::Oid> = self
@@ -1209,7 +1278,7 @@ impl GitKeeper {
     /// descendants are skipped; the remaining branches still update.
     ///
     /// Commits the branch has of its own that are already in the parent's new
-    /// history — patch-equivalent to one of its commits, as when the branch
+    /// history — change-equivalent to one of its commits, as when the branch
     /// was rebased or squash-merged upstream — are dropped from the rebuild
     /// instead of re-picked. With `force`, every one of the branch's own
     /// commits is dropped and the branch collapses onto the parent's tip.
@@ -4969,6 +5038,89 @@ mod update_tests {
             repo.git_stdout(&["rev-parse", "main"]),
             "A collapses onto main's tip"
         );
+    }
+
+    #[test]
+    fn update_drops_a_commit_squashed_upstream_next_to_reformatted_lines() {
+        // Minimal fixture: a paragraph A rewrites, an adjacent table an
+        // unrelated commit reformats, and trailing content A drops.
+        const BASE: &str = r"## update
+
+p1
+p2
+p3
+p4
+
+| t1 |
+| t2 |
+
+z1
+";
+        const THEIRS: &str = r"## update
+
+q1
+q2
+q3
+q4
+q5
+q6
+
+| t1 |
+| t2 |
+";
+        const REFORMAT: &str = r"## update
+
+p1
+p2
+p3
+p4
+
+| T1 |
+| T2 |
+
+z1
+";
+        const FINAL: &str = r"## update
+
+q1
+q2
+q3
+q4
+q5
+q6
+
+| T1 |
+| T2 |
+";
+
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("README.md", BASE);
+        repo.commit_all("base content");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "README.md", THEIRS, "a commit");
+
+        // Merged out of order: the reformat lands on main before the squash,
+        // so the squashed commit's diff carries different context lines.
+        // Re-picking A's commit onto the new tip conflicts, so the squash
+        // must be recognised as the same change and the commit dropped.
+        repo.write_file("README.md", REFORMAT);
+        repo.commit_all("reformat the table");
+        repo.write_file("README.md", FINAL);
+        repo.commit_all("squashed a commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(
+            outcome.pruned,
+            ["A"],
+            "the squashed commit is dropped and A empties"
+        );
+        assert!(!repo.has_branch("A"), "the merged branch is removed");
     }
 
     #[test]
