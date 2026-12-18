@@ -4,12 +4,14 @@
 use crate::auth::{approve, remote_callbacks};
 use crate::worktree::{ManagedWorktrees, Worktree};
 use crate::{
-    BranchState, PullOutcome, ReparentOutcome, UpdateOutcome, Result, branch_state,
+    BranchState, PullConflict, PullOutcome, ReparentOutcome, UpdateOutcome, Result,
+    branch_state,
     default_remote, porcelain_status_options,
 };
 use git2::Repository;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {
@@ -915,11 +917,14 @@ impl GitKeeper {
     /// no branch to update and is an error, as is a branch with no upstream
     /// on `remote`.
     ///
-    /// When a rebased commit cannot be applied cleanly, the rebase is
-    /// aborted, the branch, index, and working tree are restored to their
-    /// state before the call (including any stashed changes), and an error
-    /// naming the commit and the conflicting paths is returned. Every pull
-    /// error names the branch it failed on.
+    /// When a commit cannot be applied cleanly, `on_conflict` — when given —
+    /// is asked whether to drop it and continue: dropping skips the commit,
+    /// like `git rebase --skip`, and is counted in
+    /// [`PullOutcome::Updated::dropped_commits`]. Declining — or no handler —
+    /// stops the pull: the branch, index, and working tree are restored to
+    /// their state before the call (including any stashed changes), and an
+    /// error naming the commit and the conflicting paths is returned. Every
+    /// pull error names the branch it failed on.
     ///
     /// Returns which of [`PullOutcome::UpToDate`] or
     /// [`PullOutcome::Updated`] happened, so the caller can report it.
@@ -928,11 +933,15 @@ impl GitKeeper {
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let mut gk = GitKeeper::discover(".")?;
-    /// gk.pull("origin")?;
+    /// gk.pull("origin", None)?;
     /// # Ok(())
     /// # }
     /// ```
-    pub fn pull(&mut self, remote: &str) -> Result<PullOutcome> {
+    pub fn pull(
+        &mut self,
+        remote: &str,
+        mut on_conflict: Option<&mut dyn FnMut(&PullConflict) -> Result<bool>>,
+    ) -> Result<PullOutcome> {
         let head = self.inner.head().map_err(|err| pull_error(None, err))?;
         if !head.is_branch() {
             return Err(git2::Error::new(
@@ -1048,23 +1057,89 @@ impl GitKeeper {
             }
         }
 
-        let head_ref = self
-            .inner
-            .find_reference(&format!("refs/heads/{branch}"))
-            .map_err(|err| pull_error(Some(&branch), err))?;
-        let head_commit = self
-            .inner
-            .reference_to_annotated_commit(&head_ref)
-            .map_err(|err| pull_error(Some(&branch), err))?;
-        drop(head_ref);
-        let upstream_commit = self
-            .inner
-            .find_annotated_commit(upstream)
-            .map_err(|err| pull_error(Some(&branch), err))?;
-        let result = Self::run_rebase(&self.inner, head_commit, upstream_commit);
+        // The branch's own commits, oldest-first: the revwalk's newest-first
+        // order reversed. Those patch-equivalent to a commit upstream added
+        // are dropped rather than re-picked (see `already_applied`); the rest
+        // are cherry-picked onto the upstream tip below.
+        let mut own: Vec<git2::Oid> = self
+            .commits_in_range(&upstream.to_string(), &head_id.to_string())?
+            .map(|commit| commit.map(|commit| commit.id()))
+            .collect::<Result<Vec<_>>>()?;
+        own.reverse();
+        let applied = self.already_applied(upstream, head_id, upstream)?;
+        let total = own.len();
+        own.retain(|id| !applied.contains(&id.to_string()));
+        let skipped = total - own.len();
 
-        match result {
-            Ok(skipped) => {
+        // The branch's head while replaying, as an oid: holding a `Commit`
+        // here would borrow `self.inner` for the rest of the function and
+        // block the mutable borrows the restore paths below need.
+        let mut head = upstream;
+        // Move the branch onto the upstream tip: HEAD is on the branch, so
+        // the ref follows it. The commit is scoped to this block so its
+        // borrow of `self.inner` ends before the restore paths below, which
+        // need it mutably.
+        {
+            let upstream_commit = self
+                .inner
+                .find_commit(upstream)
+                .map_err(|err| pull_error(Some(&branch), err))?;
+            self.inner
+                .reset(upstream_commit.as_object(), git2::ResetType::Hard, None)
+                .map_err(|err| pull_error(Some(&branch), err))?;
+        }
+
+        let mut dropped = 0;
+        let replayed = (|| -> Result<()> {
+            for id in &own {
+                if cancelled() {
+                    return Err(cancelled_error());
+                }
+                let commit = self.inner.find_commit(*id)?;
+                self.inner.cherrypick(&commit, None)?;
+
+                let mut index = self.inner.index()?;
+                if index.has_conflicts() {
+                    let conflict = pull_conflict(&self.inner, commit.id(), &index)?;
+                    let drop_it = match on_conflict.as_mut() {
+                        Some(handler) => handler(&conflict)?,
+                        None => false,
+                    };
+                    if !drop_it {
+                        return Err(pull_conflict_error(&conflict));
+                    }
+                    dropped += 1;
+                    // Discard the conflicted pick: a hard reset to the current
+                    // head clears the index conflicts.
+                    let head_commit = self.inner.find_commit(head)?;
+                    self.inner
+                        .reset(head_commit.as_object(), git2::ResetType::Hard, None)?;
+                    continue;
+                }
+                let tree_id = index.write_tree()?;
+                let head_commit = self.inner.find_commit(head)?;
+                if tree_id == head_commit.tree()?.id() {
+                    // Already applied content: skip rather than make an empty
+                    // commit.
+                    continue;
+                }
+
+                let tree = self.inner.find_tree(tree_id)?;
+                let oid = self.inner.commit(
+                    Some("HEAD"),
+                    &commit.author(),
+                    &self.inner.signature()?,
+                    commit.message()?,
+                    &tree,
+                    &[&head_commit],
+                )?;
+                head = oid;
+            }
+            Ok(())
+        })();
+
+        match replayed {
+            Ok(()) => {
                 if stashed && let Err(err) = self.inner.stash_pop(0, None) {
                     return Err(git2::Error::new(
                         git2::ErrorCode::GenericError,
@@ -1081,12 +1156,17 @@ impl GitKeeper {
                     branch,
                     remote: remote_name.to_string(),
                     skipped_commits: skipped,
+                    dropped_commits: dropped,
                 })
             }
             Err(err) => {
-                // The rebase was already aborted inside `run_rebase`, so the
-                // branch and worktree are back at the original head. Restore
-                // the stashed changes (best-effort).
+                // Restore the branch and worktree to the head the pull started
+                // from, then the stashed changes (best-effort).
+                if let Ok(orig) = self.inner.find_commit(head_id) {
+                    let _ = self
+                        .inner
+                        .reset(orig.as_object(), git2::ResetType::Hard, None);
+                }
                 if stashed {
                     let _ = self.inner.stash_pop(0, None);
                 }
@@ -1129,11 +1209,20 @@ impl GitKeeper {
     /// forced — a branch that cannot be removed (a dirty worktree, say) is
     /// recorded in [`UpdateOutcome::failed`] and its descendants are skipped.
     ///
+    /// The pull's conflict handler, if any, is passed through to
+    /// [`Self::pull`]: it decides whether a conflicting commit is dropped and
+    /// the update continues. Branch rebuilds do not consult it — a rebuild
+    /// that conflicts fails into [`UpdateOutcome::failed`].
+    ///
+    /// With [`cancel_update_on_ctrl_c`]'s handler installed, Ctrl+C cancels
+    /// the update at its next check point: the pull restores the branch it
+    /// was updating, and the cancellation is reported as an error.
+    ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
     /// # fn main() -> Result<(), git2::Error> {
     /// let mut gk = GitKeeper::discover(".")?;
-    /// gk.update(None, false, false)?;
+    /// gk.update(None, false, false, None)?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1142,6 +1231,7 @@ impl GitKeeper {
         remote: Option<&str>,
         force: bool,
         prune: bool,
+        on_conflict: Option<&mut dyn FnMut(&PullConflict) -> Result<bool>>,
     ) -> Result<UpdateOutcome> {
         let remote_name = match remote {
             Some(remote) => remote.to_string(),
@@ -1191,7 +1281,10 @@ impl GitKeeper {
             ));
         }
 
-        let pull = self.pull(&remote_name)?;
+        let pull = self.pull(&remote_name, on_conflict)?;
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let default_tip = self
             .inner
             .refname_to_id(&format!("refs/heads/{default_branch}"))
@@ -1213,6 +1306,9 @@ impl GitKeeper {
         let mut failed_names: HashSet<String> = HashSet::new();
 
         for branch in self.update_order()? {
+            if cancelled() {
+                return Err(cancelled_error());
+            }
             let result = (|| -> Result<Option<(git2::Oid, RebuildOutcome)>> {
                 if let Some(parent) = self.parent(&branch)?
                     && failed_names.contains(&parent)
@@ -1273,116 +1369,6 @@ impl GitKeeper {
         })
     }
 
-    /// Run a rebase moving `head_commit` onto `upstream_commit`, committing
-    /// each rebased operation in turn. On any failure the rebase is aborted
-    /// and the error is returned; a conflict is reported as the commit being
-    /// applied and its conflicting paths.
-    ///
-    /// A commit already applied upstream is skipped rather than rebased
-    /// again; the number skipped is returned.
-    ///
-    /// The annotated commits are passed by value: libgit2 copies what it needs
-    /// into the new rebase, so they (and their borrows of the repository)
-    /// drop when this function returns, releasing the repository before the
-    /// caller mutates it for the stash.
-    fn run_rebase<'repo>(
-        repo: &'repo Repository,
-        head_commit: git2::AnnotatedCommit<'repo>,
-        upstream_commit: git2::AnnotatedCommit<'repo>,
-    ) -> Result<usize> {
-        let mut rebase = repo.rebase(
-            Some(&head_commit),
-            Some(&upstream_commit),
-            Some(&upstream_commit),
-            Some(&mut git2::RebaseOptions::new()),
-        )?;
-
-        let committer = repo.signature()?;
-        let mut skipped = 0;
-        let finished = (|| -> Result<usize> {
-            while let Some(op) = rebase.next() {
-                // `RebaseOperation` borrows the rebase, so read what we need
-                // out of it before committing the patch.
-                let op = op?;
-                let is_exec = op.kind() == Some(git2::RebaseOperationType::Exec);
-                let op_id = op.id();
-                if is_exec {
-                    continue;
-                }
-                match rebase.commit(None, &committer, None) {
-                    Ok(_) => {}
-                    Err(err) if err.code() == git2::ErrorCode::Applied => {
-                        // Already applied upstream: skip it.
-                        skipped += 1;
-                    }
-                    Err(err) => return Err(Self::rebase_conflict(repo, op_id, err)),
-                }
-            }
-            rebase.finish(None)?;
-            Ok(skipped)
-        })();
-
-        if finished.is_err() {
-            // Explicitly abort: dropping the rebase does not clean up its
-            // state.
-            let _ = rebase.abort();
-        }
-        finished
-    }
-
-    /// Describe a failed `rebase.commit`: a conflict leaves the index
-    /// conflicted and libgit2 reports its boilerplate "unstaged changes exist
-    /// in workdir", naming neither the commit being applied nor the paths.
-    /// Name both instead; anything else passes through unchanged. The index
-    /// is read here because the caller aborts the rebase right after.
-    fn rebase_conflict(repo: &Repository, commit_id: git2::Oid, err: git2::Error) -> git2::Error {
-        let Ok(index) = repo.index() else {
-            return err;
-        };
-        if !index.has_conflicts() {
-            return err;
-        }
-        let mut paths: Vec<String> = Vec::new();
-        let Ok(conflicts) = index.conflicts() else {
-            return err;
-        };
-        for conflict in conflicts.flatten() {
-            let path = conflict
-                .their
-                .or(conflict.our)
-                .or(conflict.ancestor)
-                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
-            if let Some(path) = path.filter(|path| !paths.contains(path)) {
-                paths.push(path);
-            }
-        }
-        if paths.is_empty() {
-            return err;
-        }
-        let Ok(commit) = repo.find_commit(commit_id) else {
-            return err;
-        };
-        let detail = (|| {
-            let short = commit
-                .as_object()
-                .short_id()
-                .ok()?
-                .as_str()
-                .ok()?
-                .to_string();
-            let summary = commit.summary().ok()?.unwrap_or_default();
-            Some(git2::Error::new(
-                git2::ErrorCode::Unmerged,
-                git2::ErrorClass::Rebase,
-                format!(
-                    "rebasing {short} ({summary}) conflicts: {}",
-                    paths.join(", ")
-                ),
-            ))
-        })();
-        detail.unwrap_or(err)
-    }
-
     /// Resolve a branch name to a full refname, local branch first.
     ///
     /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
@@ -1414,6 +1400,113 @@ impl GitKeeper {
             format!("no branch `{name}`: looked for {local} and {remote_ref}"),
         ))
     }
+}
+
+/// Set when Ctrl+C asks the update to cancel: the check points abort at the
+/// next safe moment instead of the signal killing the process mid-operation.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Make Ctrl+C cancel a running update: the signal no longer kills the
+/// process — it raises [`CANCELLED`], and the update's check points abort at
+/// the next safe moment, restoring the repository and reporting the
+/// cancellation. The CLI installs this for `gk update`; if a handler is
+/// already installed, Ctrl+C keeps its current behaviour.
+pub fn cancel_update_on_ctrl_c() {
+    let _ = ctrlc::set_handler(|| CANCELLED.store(true, Ordering::SeqCst));
+}
+
+/// Whether Ctrl+C has asked to cancel: [`GitKeeper::update`]'s check points —
+/// and its conflict prompt — stop at the next one.
+pub fn cancelled() -> bool {
+    #[cfg(test)]
+    if CANCELLED_THIS_THREAD.with(|cancelled| cancelled.get()) {
+        return true;
+    }
+    CANCELLED.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only cancellation flag: a cancel test arms it for its own thread,
+    /// so it does not race with the pull/update calls of tests running in
+    /// parallel.
+    static CANCELLED_THIS_THREAD: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Test-only: make [`cancelled`] report `true` on this thread until the
+/// returned guard drops — even if the test panics.
+#[cfg(test)]
+fn arm_cancellation() -> CancelGuard {
+    CANCELLED_THIS_THREAD.with(|cancelled| cancelled.set(true));
+    CancelGuard
+}
+
+#[cfg(test)]
+struct CancelGuard;
+
+#[cfg(test)]
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        CANCELLED_THIS_THREAD.with(|cancelled| cancelled.set(false));
+    }
+}
+
+/// The error a cancelled update reports.
+fn cancelled_error() -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::User,
+        git2::ErrorClass::Callback,
+        "update cancelled",
+    )
+}
+
+/// Describe the conflicts in `index` as a [`PullConflict`]: the short id and
+/// summary of the commit being applied, and the paths that conflict.
+fn pull_conflict(
+    repo: &Repository,
+    commit_id: git2::Oid,
+    index: &git2::Index,
+) -> Result<PullConflict> {
+    let mut paths: Vec<String> = Vec::new();
+    for conflict in index.conflicts()? {
+        let conflict = conflict?;
+        let path = conflict
+            .their
+            .or(conflict.our)
+            .or(conflict.ancestor)
+            .map(|entry| String::from_utf8_lossy(&entry.path).into_owned());
+        if let Some(path) = path.filter(|path| !paths.contains(path)) {
+            paths.push(path);
+        }
+    }
+    let commit = repo.find_commit(commit_id)?;
+    let short = commit
+        .as_object()
+        .short_id()?
+        .as_str()?
+        .to_string();
+    let summary = commit.summary()?.unwrap_or_default().to_string();
+    Ok(PullConflict {
+        commit: short,
+        summary,
+        paths,
+    })
+}
+
+/// The error a pull reports when a commit conflicts and the handler declines
+/// to drop it: the commit and the conflicting paths. The pull's error
+/// wrapping names the branch.
+fn pull_conflict_error(conflict: &PullConflict) -> git2::Error {
+    git2::Error::new(
+        git2::ErrorCode::Unmerged,
+        git2::ErrorClass::Rebase,
+        format!(
+            "rebasing {} ({}) conflicts: {}",
+            conflict.commit,
+            conflict.summary,
+            conflict.paths.join(", ")
+        ),
+    )
 }
 
 /// Name the branch in a raw [`GitKeeper::pull`] error, keeping its code and
@@ -3170,7 +3263,7 @@ mod remove_reparent_tests {
 
 #[cfg(test)]
 mod pull_tests {
-    use crate::PullOutcome;
+    use crate::{PullConflict, PullOutcome};
     use crate::testutil::TestRepo;
 
     fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
@@ -3206,7 +3299,7 @@ mod pull_tests {
         advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
 
         let mut keeper = repo.keeper();
-        keeper.pull("origin").unwrap();
+        keeper.pull("origin", None).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "HEAD"]),
@@ -3247,7 +3340,7 @@ mod pull_tests {
         advance_remote(&repo, "main~1", "remote.txt", "remote commit");
 
         let mut keeper = repo.keeper();
-        keeper.pull("origin").unwrap();
+        keeper.pull("origin", None).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["log", "--format=%s"]),
@@ -3286,7 +3379,7 @@ mod pull_tests {
         advance_remote(&repo, "HEAD", "remote.txt", "remote commit");
 
         let mut keeper = repo.keeper();
-        keeper.pull("origin").unwrap();
+        keeper.pull("origin", None).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
@@ -3342,7 +3435,7 @@ mod pull_tests {
         repo.git_run(&["-C", "sub", "commit", "-q", "-m", "sub commit"]);
 
         let mut keeper = repo.keeper();
-        let err = keeper.pull("origin").unwrap_err();
+        let err = keeper.pull("origin", None).unwrap_err();
         assert!(
             err.message().contains("sub") && err.message().contains("main"),
             "the error names the branch and the leftover path: {}",
@@ -3376,7 +3469,7 @@ mod pull_tests {
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
         let mut keeper = repo.keeper();
-        let err = keeper.pull("origin").unwrap_err();
+        let err = keeper.pull("origin", None).unwrap_err();
         let msg = err.message();
         assert!(msg.contains("main"), "the error names the branch: {msg}");
         assert!(
@@ -3423,7 +3516,7 @@ mod pull_tests {
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
         let mut keeper = repo.keeper();
-        let err = keeper.pull("origin").unwrap_err();
+        let err = keeper.pull("origin", None).unwrap_err();
         let msg = err.message();
         assert!(
             msg.contains("main") && msg.contains("x.txt"),
@@ -3452,13 +3545,188 @@ mod pull_tests {
     }
 
     #[test]
+    fn pull_conflict_handler_drops_and_continues() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local one");
+        repo.commit_all("local one");
+        repo.write_file("x.txt", "local two");
+        repo.commit_all("local two");
+        repo.write_file("y.txt", "local three");
+        repo.commit_all("local three");
+
+        // A remote commit touching the same file: the first two local commits
+        // conflict with it, the third does not.
+        advance_remote(&repo, "main~3", "x.txt", "remote commit");
+
+        let mut seen: Vec<PullConflict> = Vec::new();
+        let mut handler = |conflict: &PullConflict| {
+            seen.push(conflict.clone());
+            Ok(true)
+        };
+
+        let mut keeper = repo.keeper();
+        let outcome = keeper.pull("origin", Some(&mut handler)).unwrap();
+
+        assert!(
+            matches!(
+                outcome,
+                PullOutcome::Updated {
+                    skipped_commits: 0,
+                    dropped_commits: 2,
+                    ..
+                }
+            ),
+            "both conflicting commits are dropped, got: {outcome:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|conflict| conflict.summary.as_str())
+                .collect::<Vec<_>>(),
+            ["local one", "local two"],
+            "the handler sees each conflicting commit, oldest first"
+        );
+        assert!(
+            seen.iter()
+                .all(|conflict| conflict.paths == ["x.txt".to_string()]),
+            "the handler sees the conflicting paths: {seen:?}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["log", "--format=%s"]),
+            "local three\nremote commit\ninitial",
+            "only the clean commit is replayed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "remote content",
+            "the dropped commits' changes do not survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("y.txt")).unwrap(),
+            "local three",
+            "the clean commit's change survives"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_handler_declining_restores_state() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut handler = |conflict: &PullConflict| {
+            assert_eq!(conflict.summary, "local commit");
+            Ok(false)
+        };
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin", Some(&mut handler)).unwrap_err();
+        let msg = err.message();
+        assert!(
+            msg.contains("main")
+                && msg.contains("x.txt")
+                && msg.contains("local commit"),
+            "the error names the branch, the commit, and the path: {msg}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("x.txt")).unwrap(),
+            "local content",
+            "the worktree is restored"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_cancels_when_cancelled() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let _cancel = super::arm_cancellation();
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin", None).unwrap_err();
+        let msg = err.message();
+        assert!(
+            msg.contains("update cancelled"),
+            "the pull reports the cancellation, got: {msg}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
+    fn pull_conflict_handler_error_stops_the_pull() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("x.txt", "local content");
+        repo.commit_all("local commit");
+        let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        advance_remote(&repo, "main~1", "x.txt", "remote commit");
+
+        let mut handler = |_: &PullConflict| Err(git2::Error::new(
+            git2::ErrorCode::GenericError,
+            git2::ErrorClass::Callback,
+            "handler said no",
+        ));
+
+        let mut keeper = repo.keeper();
+        let err = keeper.pull("origin", Some(&mut handler)).unwrap_err();
+        let msg = err.message();
+        assert!(
+            msg.contains("main") && msg.contains("handler said no"),
+            "the error names the branch and the handler's failure: {msg}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "HEAD"]),
+            head_before,
+            "the branch is back where it started"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
+        );
+    }
+
+    #[test]
     fn pull_errors_when_no_upstream_branch() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
         repo.git_run(&["switch", "-q", "-c", "feature"]);
 
         let mut keeper = repo.keeper();
-        let err = keeper.pull("origin").unwrap_err();
+        let err = keeper.pull("origin", None).unwrap_err();
         assert!(
             err.to_string().contains("no upstream branch"),
             "the error names the missing upstream, got: {err}"
@@ -3472,7 +3740,7 @@ mod pull_tests {
         repo.git_run(&["switch", "--detach"]);
 
         let mut keeper = repo.keeper();
-        let err = keeper.pull("origin").unwrap_err();
+        let err = keeper.pull("origin", None).unwrap_err();
         assert!(
             err.to_string().to_lowercase().contains("detached"),
             "the error explains the detached head, got: {err}"
@@ -3484,7 +3752,7 @@ mod pull_tests {
         let repo = TestRepo::new("main"); // no origin
         let mut keeper = repo.keeper();
         assert!(
-            keeper.pull("origin").is_err(),
+            keeper.pull("origin", None).is_err(),
             "with no origin there is nothing to pull from"
         );
     }
@@ -3496,7 +3764,7 @@ mod pull_tests {
         let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
 
         let mut keeper = repo.keeper();
-        keeper.pull("origin").unwrap();
+        keeper.pull("origin", None).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "HEAD"]),
@@ -3519,7 +3787,7 @@ mod pull_tests {
         let head_before = repo.git_stdout(&["rev-parse", "HEAD"]);
 
         let mut keeper = repo.keeper();
-        keeper.pull("origin").unwrap();
+        keeper.pull("origin", None).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["rev-parse", "HEAD"]),
@@ -3556,7 +3824,7 @@ mod pull_tests {
         );
 
         let mut keeper = repo.keeper();
-        let outcome = keeper.pull("origin").unwrap();
+        let outcome = keeper.pull("origin", None).unwrap();
 
         assert!(
             matches!(
@@ -3614,7 +3882,7 @@ mod pull_tests {
         );
 
         let mut keeper = repo.keeper();
-        let outcome = keeper.pull("origin").unwrap();
+        let outcome = keeper.pull("origin", None).unwrap();
 
         assert!(
             matches!(
@@ -4191,7 +4459,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(
             matches!(outcome.pull, PullOutcome::UpToDate),
@@ -4222,7 +4490,7 @@ mod update_tests {
         commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
         let tip_before = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.up_to_date, ["A"]);
@@ -4232,6 +4500,38 @@ mod update_tests {
             repo.git_stdout(&["rev-parse", "refs/heads/A"]),
             tip_before,
             "the branch is not touched"
+        );
+    }
+
+    #[test]
+    fn update_stops_when_cancelled() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+        let main_tip = repo.git_stdout(&["rev-parse", "main"]);
+        let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
+
+        let _cancel = super::arm_cancellation();
+        let err = repo.keeper().update(None, false, false, None).unwrap_err();
+        let msg = err.message();
+        assert!(
+            msg.contains("update cancelled"),
+            "the update reports the cancellation, got: {msg}"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "main"]),
+            main_tip,
+            "main is untouched"
+        );
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            a_tip,
+            "no branch is rebuilt"
+        );
+        assert!(
+            repo.git_stdout(&["status", "--porcelain"]).is_empty(),
+            "the worktree is left clean"
         );
     }
 
@@ -4251,7 +4551,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
         assert!(outcome.failed.is_empty());
@@ -4267,7 +4567,7 @@ mod update_tests {
         repo.add_origin("main");
         repo.git_run(&["switch", "-q", "-c", "elsewhere"]);
 
-        let err = repo.keeper().update(None, false, false).unwrap_err();
+        let err = repo.keeper().update(None, false, false, None).unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         let msg = err.message();
         assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
@@ -4292,7 +4592,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
         assert_eq!(outcome.updated, ["A"]);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/loose"]),
@@ -4320,7 +4620,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-a", "-m", "amended base"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4349,7 +4649,7 @@ mod update_tests {
         repo.git_run(&["config", "branch.B.gk-parent", "ghost"]);
         repo.git_run(&["config", "branch.B.gk-base-commit", &head]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(outcome.updated.is_empty());
         assert!(outcome.up_to_date.is_empty());
@@ -4375,7 +4675,7 @@ mod update_tests {
         repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
         repo.git_run(&["push", "-q", "-f", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert_eq!(outcome.updated, ["A"], "the healthy branch still updates");
         assert!(outcome.up_to_date.is_empty());
@@ -4397,7 +4697,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(matches!(outcome.pull, PullOutcome::UpToDate));
         assert_eq!(outcome.updated, ["A"]);
@@ -4434,7 +4734,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4470,7 +4770,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, false).unwrap();
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4495,7 +4795,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true, false).unwrap();
+        let outcome = repo.keeper().update(None, true, false, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.updated, ["A"]);
@@ -4523,7 +4823,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true).unwrap();
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -4551,7 +4851,7 @@ mod update_tests {
         repo.commit_all("main extends the region");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true).unwrap();
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert!(outcome.pruned.is_empty(), "A still holds a commit");
@@ -4581,7 +4881,7 @@ mod update_tests {
         repo.commit_all("squashed a commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true).unwrap();
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -4618,7 +4918,7 @@ mod update_tests {
         repo.commit_all("squashed both commits");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, false, true).unwrap();
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
@@ -4638,7 +4938,7 @@ mod update_tests {
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);
 
-        let outcome = repo.keeper().update(None, true, true).unwrap();
+        let outcome = repo.keeper().update(None, true, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert!(

@@ -672,7 +672,7 @@ fn parse_helper_output(output: &[u8]) -> (Option<String>, Option<String>) {
 /// enabled; empty, `false`, `no` or `off` disables it; `true`, `yes` or `on`
 /// keeps it enabled; any other integer is truthy when nonzero; anything
 /// else is a hard error, as in git.
-fn prompt_disabled() -> Result<bool, Error> {
+pub fn prompt_disabled() -> Result<bool, Error> {
     let Some(value) = std::env::var("GIT_TERMINAL_PROMPT").ok() else {
         return Ok(false);
     };
@@ -713,7 +713,7 @@ fn prompt_password(url: &str) -> Result<String, Error> {
 }
 
 /// Map a failed interactive prompt to a git2 error.
-fn prompt_failed(err: dialoguer::Error) -> Error {
+pub fn prompt_failed(err: dialoguer::Error) -> Error {
     Error::new(
         ErrorCode::User,
         ErrorClass::Callback,
