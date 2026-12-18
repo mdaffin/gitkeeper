@@ -1204,15 +1204,18 @@ impl GitKeeper {
     /// instead of re-picked. With `force`, every one of the branch's own
     /// commits is dropped and the branch collapses onto the parent's tip.
     ///
-    /// With `prune`, a branch the rebuild leaves with no commits of its own —
-    /// its tip equals its parent's tip, so everything it held is in the
-    /// parent's history — is removed with [`Self::remove_and_reparent`], and
-    /// its children are reparented onto its parent. A forced rebuild collapses
-    /// the branch by dropping its own commits, so a forced branch is never
-    /// pruned: only a rebuild that kept every unmerged commit can have landed
-    /// the tip on the parent because the work is merged. The removal is never
-    /// forced — a branch that cannot be removed (a dirty worktree, say) is
-    /// recorded in [`UpdateOutcome::failed`] and its descendants are skipped.
+    /// With `prune`, a branch that holds no commits of its own is removed
+    /// with [`Self::remove_and_reparent`] and its children are reparented
+    /// onto its parent. Two ways a branch qualifies: it is already empty —
+    /// its tip equals its `gk-base-commit` bookmark — or the rebuild leaves
+    /// its tip on the parent's, every commit it held being in the parent's
+    /// history. An already empty branch is pruned even with `force`, since
+    /// removing it drops no commits; a branch a forced rebuild collapsed
+    /// onto the parent is not, since a forced collapse drops commits without
+    /// proving the work merged upstream. The default branch is never
+    /// pruned. The removal is never forced — a branch that cannot be removed
+    /// (a dirty worktree, say) is recorded in [`UpdateOutcome::failed`] and
+    /// its descendants are skipped.
     ///
     /// The pull's conflict handler, if any, is passed through to
     /// [`Self::pull`]: it decides whether a conflicting commit is dropped and
@@ -1314,7 +1317,7 @@ impl GitKeeper {
             if cancelled() {
                 return Err(cancelled_error());
             }
-            let result = (|| -> Result<Option<(git2::Oid, RebuildOutcome)>> {
+            let result = (|| -> Result<UpdateStep> {
                 if let Some(parent) = self.parent(&branch)?
                     && failed_names.contains(&parent)
                 {
@@ -1337,16 +1340,34 @@ impl GitKeeper {
                         format!("{branch} has no gk-base-commit recorded"),
                     ));
                 };
+                if prune && branch != default_branch {
+                    let tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
+                    if tip == bookmark {
+                        return Ok(UpdateStep::Empty);
+                    }
+                }
                 if base == bookmark {
-                    return Ok(None);
+                    return Ok(UpdateStep::UpToDate);
                 }
                 self.rebuild_branch_onto(&branch, bookmark, base, force)
-                    .map(|outcome| Some((base, outcome)))
+                    .map(|outcome| UpdateStep::Rebuilt(base, outcome))
             })();
 
             match result {
-                Ok(None) => up_to_date.push(branch),
-                Ok(Some((base, RebuildOutcome::Done(tip)))) if prune && !force && tip == base => {
+                Ok(UpdateStep::UpToDate) => up_to_date.push(branch),
+                Ok(UpdateStep::Empty) => {
+                    // The branch holds no commits of its own: nothing to keep.
+                    match self.remove_and_reparent(&branch, false) {
+                        Ok(()) => pruned.push(branch),
+                        Err(err) => {
+                            failed.push((branch.clone(), err));
+                            failed_names.insert(branch);
+                        }
+                    }
+                }
+                Ok(UpdateStep::Rebuilt(base, RebuildOutcome::Done(tip)))
+                    if prune && !force && branch != default_branch && tip == base =>
+                {
                     // The rebuild kept every unmerged commit and still landed
                     // on the parent: the branch's work is all merged upstream.
                     match self.remove_and_reparent(&branch, false) {
@@ -1357,8 +1378,8 @@ impl GitKeeper {
                         }
                     }
                 }
-                Ok(Some((_, RebuildOutcome::Done(_)))) => updated.push(branch),
-                Ok(Some((_, RebuildOutcome::StashConflict(err)))) | Err(err) => {
+                Ok(UpdateStep::Rebuilt(_, RebuildOutcome::Done(_))) => updated.push(branch),
+                Ok(UpdateStep::Rebuilt(_, RebuildOutcome::StashConflict(err))) | Err(err) => {
                     failed.push((branch.clone(), err));
                     failed_names.insert(branch);
                 }
@@ -1538,6 +1559,18 @@ enum RebuildOutcome {
     /// rebuilt history and remain in the stash list; the error is what the
     /// whole reparent reports.
     StashConflict(git2::Error),
+}
+
+/// What one branch's turn in the update loop came to.
+enum UpdateStep {
+    /// The parent has not moved; rebuilding would only rewrite shas.
+    UpToDate,
+    /// The branch holds no commits of its own — a `--prune` candidate,
+    /// never the default branch.
+    Empty,
+    /// The branch was rebuilt onto its parent's new tip: the tip it was
+    /// rebuilt onto, and the rebuild's outcome.
+    Rebuilt(git2::Oid, RebuildOutcome),
 }
 
 /// The config key holding the parent branch name of `branch`. The branch
@@ -5006,6 +5039,79 @@ mod update_tests {
              which is not the same as the work being merged"
         );
         assert!(repo.has_branch("A"));
+    }
+
+    #[test]
+    fn update_prune_removes_an_already_empty_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // A is created but never committed on, and its parent has not moved.
+        repo.keeper().create("A", None, None, false).unwrap();
+
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert!(outcome.up_to_date.is_empty());
+        assert!(!repo.has_branch("A"), "the empty branch is removed");
+    }
+
+    #[test]
+    fn update_prune_removes_an_already_empty_branch_when_the_parent_moves() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("A", None, None, false).unwrap();
+
+        // main moves, so A is rebuilt; with no commits of its own it lands
+        // on the parent and is pruned.
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert!(!repo.has_branch("A"), "the empty branch is removed");
+    }
+
+    #[test]
+    fn update_prune_removes_an_already_empty_branch_even_when_forced() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("A", None, None, false).unwrap();
+
+        // main moves, so A would be rebuilt; force drops its — zero — own
+        // commits, and pruning an empty branch loses nothing.
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, true, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
+        assert!(!repo.has_branch("A"), "the empty branch is removed");
+    }
+
+    #[test]
+    fn update_prune_never_removes_the_default_branch() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // The default branch is normally not managed; mark it managed and
+        // empty anyway — --prune must not remove it.
+        let tip = repo.git_stdout(&["rev-parse", "refs/heads/main"]);
+        repo.git_run(&["config", "branch.main.gk-base-commit", &tip]);
+
+        let outcome = repo.keeper().update(None, false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.pruned.is_empty());
+        assert!(repo.has_branch("main"), "the default branch stays");
     }
 }
 

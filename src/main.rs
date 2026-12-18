@@ -428,7 +428,7 @@ fn update(
     /// Push each updated branch to the remote with --force-with-lease
     #[flag(-p)]
     push: bool,
-    /// Remove branches that end up empty after the update — all their work is merged upstream
+    /// Remove branches that hold no commits of their own — already empty, or emptied by the update with their work merged upstream. The default branch is never removed
     #[flag]
     prune: bool,
 ) -> Result<(), Error> {
