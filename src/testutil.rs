@@ -76,6 +76,23 @@ impl TestRepo {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    /// Run a git command inside the most recently added remote, simulating a
+    /// server-side change — a branch deleted on the host, say.
+    pub fn origin_git_run(&self, args: &[&str]) {
+        let remote = self.origins.last().expect("no remote added");
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(remote.path())
+            .output()
+            .expect("failed to spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     pub fn has_branch(&self, name: &str) -> bool {
         Command::new("git")
             .args([

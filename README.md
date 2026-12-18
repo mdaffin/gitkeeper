@@ -157,16 +157,18 @@ Push a gitkeeper-managed branch to the remote.
 
 Pull your default branch, then rebuild every gitkeeper branch by re-picking its
 own commits onto its parent's new tip, so they track changes, amendments, and
-merges on the default branch. Run it on your default branch. Commits whose
-changes are already on the parent — a pull request merged, squash-merged, or
-rebase-merged there — are skipped instead of being re-applied, so a branch
-whose work is all merged collapses onto its parent's tip. With `--prune`, a
-branch that holds no commits of its own — already empty, or emptied by the
-update with its work merged upstream — is removed along with its worktree, and
-whatever is stacked on it falls back to its parent; a branch that still holds
-commits is never removed, and the default branch is never pruned. A branch
-whose rebuild fails — a conflict, say — is reported and skipped along with
-anything stacked on it; the rest still update.
+merges on the default branch. Run it on your default branch. The pull fetches
+with pruning, like `git fetch --prune`, so a branch deleted on the remote does
+not leave a stale tracking ref behind. Commits whose changes are already on
+the parent — a pull request merged, squash-merged, or rebase-merged there —
+are skipped instead of being re-applied, so a branch whose work is all merged
+collapses onto its parent's tip. With `--prune`, a branch that holds no
+commits of its own — already empty, or emptied by the update with its work
+merged upstream — is removed along with its worktree, and whatever is stacked
+on it falls back to its parent; a branch that still holds commits is never
+removed, and the default branch is never pruned. A branch whose rebuild fails
+— a conflict, say — is reported and skipped along with anything stacked on it;
+the rest still update.
 
 | Flag            | Short | Description                                                                                                                                    |
 | --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
