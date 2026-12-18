@@ -383,10 +383,12 @@ impl Worktree {
 /// config file.
 ///
 /// [`git2::Branch::delete`] removes the section's keys, but libgit2's config
-/// writer keeps the section header line when its last key goes; git's writer
-/// drops empty sections, so `git branch -D` leaves nothing behind. Only the
-/// header line exactly as git and libgit2 write it is removed — a hand-edited
-/// header in another spelling is left alone.
+/// writer keeps the section header line when its last key goes, and libgit2
+/// has no API to remove a section header
+/// (<https://github.com/libgit2/libgit2/issues/5901>); git's writer drops
+/// empty sections, so `git branch -D` leaves nothing behind. Only the header
+/// line exactly as git and libgit2 write it is removed — a hand-edited header
+/// in another spelling is left alone.
 fn remove_config_section_header(repo: &Repository, branch: &str) -> Result<()> {
     let path = repo.commondir().join("config");
     let Ok(contents) = std::fs::read(&path) else {
