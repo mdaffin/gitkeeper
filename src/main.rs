@@ -1119,7 +1119,7 @@ fn prompt_drop_conflict(
                 }
             }
             Key::Enter | Key::Char('n') | Key::Char('N') | Key::CtrlC | Key::Escape => {
-                return Ok(false)
+                return Ok(false);
             }
             // Unknown: the terminal cannot deliver keys — stop rather than
             // ask forever.
@@ -1132,9 +1132,7 @@ fn prompt_drop_conflict(
 /// Print what the conflicting commit changes — its diff against its parent —
 /// and where it conflicts: the marked-up hunks in the working tree.
 fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(), git2::Error> {
-    let commit = repo
-        .revparse_single(&conflict.commit)?
-        .peel_to_commit()?;
+    let commit = repo.revparse_single(&conflict.commit)?.peel_to_commit()?;
     let new_tree = commit.tree()?;
     let diff = if commit.parent_count() == 0 {
         repo.diff_tree_to_tree(None, Some(&new_tree), None)?

@@ -34,7 +34,10 @@ pub fn dim(text: impl AsRef<str>) -> console::StyledObject<String> {
 /// Bold — the branch name at the start of a per-branch error line written to
 /// stderr, so the branch that failed stands out in the message.
 pub fn bold_stderr(text: impl AsRef<str>) -> console::StyledObject<String> {
-    Style::new().bold().for_stderr().apply_to(text.as_ref().to_string())
+    Style::new()
+        .bold()
+        .for_stderr()
+        .apply_to(text.as_ref().to_string())
 }
 
 /// Red — dirty branches.
