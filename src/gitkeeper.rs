@@ -902,6 +902,10 @@ impl GitKeeper {
     /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
     /// `git pull --rebase --autostash`.
     ///
+    /// The fetch prunes like `git fetch --prune`: a branch deleted on
+    /// `remote` loses its `refs/remotes/{remote}/…` ref, so a stale ref never
+    /// outlives the branch it tracks.
+    ///
     /// Uncommitted changes to tracked files are stashed before the rebase and
     /// popped back afterwards; untracked and ignored files are left in place.
     /// Changes the stash cannot clear — a submodule whose HEAD moved, for
@@ -970,6 +974,9 @@ impl GitKeeper {
         );
         let mut fetch = git2::FetchOptions::new();
         fetch.remote_callbacks(auth.callbacks);
+        // Like the script's `git fetch --prune`: a branch deleted on the
+        // remote must not leave a stale tracking ref behind.
+        fetch.prune(git2::FetchPrune::On);
         remote
             .fetch::<&str>(&[], Some(&mut fetch), None)
             .map_err(|err| pull_error(Some(&branch), err))?;
@@ -3899,6 +3906,39 @@ mod pull_tests {
         assert!(
             repo.git_stdout(&["status", "--porcelain"]).is_empty(),
             "the worktree is untouched"
+        );
+    }
+
+    #[test]
+    fn pull_prunes_tracking_refs_of_branches_deleted_on_the_remote() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        // Two extra branches on origin; `gone` is then deleted server-side,
+        // the way a branch disappears once merged upstream. A push --delete
+        // would also drop the local tracking ref, hiding the staleness.
+        repo.git_run(&["branch", "topic"]);
+        repo.git_run(&["branch", "gone"]);
+        repo.git_run(&["push", "-q", "origin", "topic", "gone"]);
+        repo.origin_git_run(&["branch", "-D", "gone"]);
+
+        let refs_before = repo.git_stdout(&["for-each-ref", "--format=%(refname:short)"]);
+        assert!(
+            refs_before.lines().any(|line| line == "origin/gone"),
+            "origin/gone exists before the pull"
+        );
+
+        let mut keeper = repo.keeper();
+        keeper.pull("origin", None).unwrap();
+
+        let refs = repo.git_stdout(&["for-each-ref", "--format=%(refname:short)"]);
+        assert!(
+            !refs.lines().any(|line| line == "origin/gone"),
+            "the tracking ref of the branch deleted upstream is pruned, got: {refs}"
+        );
+        assert!(
+            refs.lines().any(|line| line == "origin/topic"),
+            "the tracking ref of the branch still on the remote stays"
         );
     }
 
