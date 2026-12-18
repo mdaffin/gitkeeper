@@ -65,8 +65,7 @@ impl Worktree {
             .iter()
             .any(|entry| !entry.status().difference(keep).is_empty());
         if dirty {
-            self.repo
-                .stash_save2(&self.repo.signature()?, None, None)?;
+            self.repo.stash_save2(&self.repo.signature()?, None, None)?;
         }
         Ok(dirty)
     }
@@ -542,7 +541,10 @@ mod worktree_tests {
             .keeper()
             .create("feature", Some("main"), None, false)
             .unwrap();
-        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        let config = git2::Repository::open(repo.path())
+            .unwrap()
+            .config()
+            .unwrap();
         assert!(
             config.get_string("branch.feature.gk-parent").is_ok()
                 && config.get_string("branch.feature.gk-base-commit").is_ok(),
@@ -551,7 +553,10 @@ mod worktree_tests {
 
         wt.remove(false).unwrap();
 
-        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        let config = git2::Repository::open(repo.path())
+            .unwrap()
+            .config()
+            .unwrap();
         for key in ["branch.feature.gk-parent", "branch.feature.gk-base-commit"] {
             assert_eq!(
                 config.get_string(key).unwrap_err().code(),
@@ -586,7 +591,10 @@ mod worktree_tests {
 
         branch.delete().unwrap();
 
-        let config = git2::Repository::open(repo.path()).unwrap().config().unwrap();
+        let config = git2::Repository::open(repo.path())
+            .unwrap()
+            .config()
+            .unwrap();
         for key in ["branch.topic.gk-parent", "branch.topic.gk-base-commit"] {
             assert_eq!(
                 config.get_string(key).unwrap_err().code(),

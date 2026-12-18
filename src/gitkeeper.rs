@@ -4,8 +4,7 @@
 use crate::auth::{approve, remote_callbacks};
 use crate::worktree::{ManagedWorktrees, Worktree};
 use crate::{
-    BranchState, PullConflict, PullOutcome, ReparentOutcome, UpdateOutcome, Result,
-    branch_state,
+    BranchState, PullConflict, PullOutcome, ReparentOutcome, Result, UpdateOutcome, branch_state,
     default_remote, porcelain_status_options,
 };
 use git2::Repository;
@@ -113,19 +112,18 @@ impl GitKeeper {
 
         let result = (|| {
             // The worktree path may be nested; ensure its parent exists.
-            std::fs::create_dir_all(
-                path.parent()
-                    .ok_or_else(|| io_err_to_git2(std::io::Error::other(
-                        "worktree path has no parent directory",
-                    )))?,
-            )
+            std::fs::create_dir_all(path.parent().ok_or_else(|| {
+                io_err_to_git2(std::io::Error::other(
+                    "worktree path has no parent directory",
+                ))
+            })?)
             .map_err(io_err_to_git2)?;
 
             let mut options = git2::WorktreeAddOptions::new();
             options.reference(Some(&branch_ref));
-            let worktree = self
-                .inner
-                .worktree(&worktree_admin_name(name), &path, Some(&options))?;
+            let worktree =
+                self.inner
+                    .worktree(&worktree_admin_name(name), &path, Some(&options))?;
             Worktree::open(worktree)
         })();
 
@@ -1535,11 +1533,7 @@ fn pull_conflict(
         }
     }
     let commit = repo.find_commit(commit_id)?;
-    let short = commit
-        .as_object()
-        .short_id()?
-        .as_str()?
-        .to_string();
+    let short = commit.as_object().short_id()?.as_str()?.to_string();
     let summary = commit.summary()?.unwrap_or_default().to_string();
     Ok(PullConflict {
         commit: short,
@@ -2153,8 +2147,14 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
 
-        let slashed = repo.keeper().create("feature/foo", None, None, false).unwrap();
-        let flattened = repo.keeper().create("feature-foo", None, None, false).unwrap();
+        let slashed = repo
+            .keeper()
+            .create("feature/foo", None, None, false)
+            .unwrap();
+        let flattened = repo
+            .keeper()
+            .create("feature-foo", None, None, false)
+            .unwrap();
 
         assert_ne!(
             slashed.path(),
@@ -2204,7 +2204,10 @@ mod create_branch_tests {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
         // The old flattening collided these two branches on one worktree name.
-        let flattened = repo.keeper().create("feature-foo", None, None, false).unwrap();
+        let flattened = repo
+            .keeper()
+            .create("feature-foo", None, None, false)
+            .unwrap();
         let flattened_path = flattened.path().to_path_buf();
         repo.git_run(&[
             "-C",
@@ -3330,8 +3333,8 @@ mod remove_reparent_tests {
 
 #[cfg(test)]
 mod pull_tests {
-    use crate::{PullConflict, PullOutcome};
     use crate::testutil::TestRepo;
+    use crate::{PullConflict, PullOutcome};
 
     fn advance_remote(repo: &TestRepo, base: &str, file: &str, msg: &str) {
         repo.git_run(&["switch", "-q", "-c", "advance", base]);
@@ -3727,9 +3730,7 @@ mod pull_tests {
         let err = keeper.pull("origin", Some(&mut handler)).unwrap_err();
         let msg = err.message();
         assert!(
-            msg.contains("main")
-                && msg.contains("x.txt")
-                && msg.contains("local commit"),
+            msg.contains("main") && msg.contains("x.txt") && msg.contains("local commit"),
             "the error names the branch, the commit, and the path: {msg}"
         );
         assert_eq!(
@@ -3789,11 +3790,13 @@ mod pull_tests {
 
         advance_remote(&repo, "main~1", "x.txt", "remote commit");
 
-        let mut handler = |_: &PullConflict| Err(git2::Error::new(
-            git2::ErrorCode::GenericError,
-            git2::ErrorClass::Callback,
-            "handler said no",
-        ));
+        let mut handler = |_: &PullConflict| {
+            Err(git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Callback,
+                "handler said no",
+            ))
+        };
 
         let mut keeper = repo.keeper();
         let err = keeper.pull("origin", Some(&mut handler)).unwrap_err();
@@ -4012,8 +4015,8 @@ mod pull_tests {
 
 #[cfg(test)]
 mod reparent_tests {
-    use crate::testutil::TestRepo;
     use crate::ReparentOutcome;
+    use crate::testutil::TestRepo;
 
     /// Write `file` in `branch`'s managed worktree and commit it there.
     fn commit_in_worktree(repo: &TestRepo, branch: &str, file: &str, contents: &str, msg: &str) {
@@ -4126,7 +4129,10 @@ mod reparent_tests {
             .unwrap();
         let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
 
-        let err = repo.keeper().reparent("A", Some("nope"), false).unwrap_err();
+        let err = repo
+            .keeper()
+            .reparent("A", Some("nope"), false)
+            .unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::NotFound);
         assert!(
             err.message().contains("no branch"),
@@ -4186,7 +4192,10 @@ mod reparent_tests {
         let a_tip = repo.git_stdout(&["rev-parse", "refs/heads/A"]);
         repo.git_run(&["config", "--unset", "branch.B.gk-base-commit"]);
 
-        let err = repo.keeper().reparent("A", Some("main"), false).unwrap_err();
+        let err = repo
+            .keeper()
+            .reparent("A", Some("main"), false)
+            .unwrap_err();
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         assert!(
             err.message().contains("no gk-base-commit"),
@@ -4257,17 +4266,26 @@ mod reparent_tests {
             "c commit\nb commit\na commit\nn commit\ninitial"
         );
         assert_eq!(
-            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            repo.keeper()
+                .base_commit("A")
+                .unwrap()
+                .map(|base| base.to_string()),
             Some(newbase_tip),
             "the bookmark moves with the rebuilt commits"
         );
         assert_eq!(
-            repo.keeper().base_commit("B").unwrap().map(|base| base.to_string()),
+            repo.keeper()
+                .base_commit("B")
+                .unwrap()
+                .map(|base| base.to_string()),
             Some(repo.git_stdout(&["rev-parse", "refs/heads/A"])),
             "the child's bookmark is the parent's new tip"
         );
         assert_eq!(
-            repo.keeper().base_commit("C").unwrap().map(|base| base.to_string()),
+            repo.keeper()
+                .base_commit("C")
+                .unwrap()
+                .map(|base| base.to_string()),
             Some(repo.git_stdout(&["rev-parse", "refs/heads/B"]))
         );
         assert!(
@@ -4287,7 +4305,13 @@ mod reparent_tests {
         repo.keeper()
             .create("newbase", Some("main"), None, false)
             .unwrap();
-        commit_in_worktree(&repo, "newbase", "same.txt", "same content", "newbase commit");
+        commit_in_worktree(
+            &repo,
+            "newbase",
+            "same.txt",
+            "same content",
+            "newbase commit",
+        );
         let newbase_tip = repo.git_stdout(&["rev-parse", "refs/heads/newbase"]);
 
         let outcome = repo.keeper().reparent("A", Some("newbase"), false).unwrap();
@@ -4303,7 +4327,10 @@ mod reparent_tests {
             "newbase commit\ninitial"
         );
         assert_eq!(
-            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            repo.keeper()
+                .base_commit("A")
+                .unwrap()
+                .map(|base| base.to_string()),
             Some(newbase_tip)
         );
     }
@@ -4330,7 +4357,10 @@ mod reparent_tests {
             "a branch with no own commits just moves onto the new base"
         );
         assert_eq!(
-            repo.keeper().base_commit("A").unwrap().map(|base| base.to_string()),
+            repo.keeper()
+                .base_commit("A")
+                .unwrap()
+                .map(|base| base.to_string()),
             Some(newbase_tip)
         );
     }
@@ -4386,12 +4416,21 @@ mod reparent_tests {
         repo.keeper()
             .create("newbase", Some("main"), None, false)
             .unwrap();
-        commit_in_worktree(&repo, "newbase", "README.md", "newbase readme", "newbase commit");
+        commit_in_worktree(
+            &repo,
+            "newbase",
+            "README.md",
+            "newbase readme",
+            "newbase commit",
+        );
 
         // A dirty change to README.md, the file the new base also changes.
         repo.write_file(".git/gitkeeper/A/README.md", "dirty readme");
 
-        let err = repo.keeper().reparent("A", Some("newbase"), false).unwrap_err();
+        let err = repo
+            .keeper()
+            .reparent("A", Some("newbase"), false)
+            .unwrap_err();
 
         assert_eq!(err.code(), git2::ErrorCode::GenericError);
         assert!(
@@ -4439,9 +4478,18 @@ mod reparent_tests {
         repo.keeper()
             .create("newbase", Some("main"), None, false)
             .unwrap();
-        commit_in_worktree(&repo, "newbase", "c.txt", "newbase content", "newbase commit");
+        commit_in_worktree(
+            &repo,
+            "newbase",
+            "c.txt",
+            "newbase content",
+            "newbase commit",
+        );
 
-        let err = repo.keeper().reparent("A", Some("newbase"), false).unwrap_err();
+        let err = repo
+            .keeper()
+            .reparent("A", Some("newbase"), false)
+            .unwrap_err();
 
         // libgit2's cherrypick leaves the index conflicted and reports success;
         // the wrapper reports the conflict as Unmerged, naming the commit and
@@ -4529,8 +4577,8 @@ mod reparent_tests {
 
 #[cfg(test)]
 mod update_tests {
-    use crate::testutil::TestRepo;
     use crate::PullOutcome;
+    use crate::testutil::TestRepo;
 
     fn commit_in_worktree(repo: &TestRepo, branch: &str, file: &str, contents: &str, msg: &str) {
         let dir = format!(".git/gitkeeper/{branch}");
@@ -4567,8 +4615,7 @@ mod update_tests {
             "a commit\namended main commit\ninitial",
             "A's own commit is re-picked onto the amended base"
         );
-        let main_tip =
-            git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "main"])).unwrap();
+        let main_tip = git2::Oid::from_str(&repo.git_stdout(&["rev-parse", "main"])).unwrap();
         assert_eq!(
             repo.keeper().base_commit("A").unwrap(),
             Some(main_tip),
@@ -4677,7 +4724,11 @@ mod update_tests {
 
         let outcome = repo.keeper().update(None, &[], false, false, None).unwrap();
 
-        assert_eq!(outcome.updated, ["A", "B"], "parents rebuild before children");
+        assert_eq!(
+            outcome.updated,
+            ["A", "B"],
+            "parents rebuild before children"
+        );
         assert!(outcome.failed.is_empty());
         assert_eq!(
             repo.git_stdout(&["log", "--format=%s", "refs/heads/B"]),
@@ -4698,7 +4749,10 @@ mod update_tests {
         assert_eq!(err.code(), git2::ErrorCode::Invalid);
         let msg = err.message();
         assert!(msg.contains("cannot update on `elsewhere`"), "{msg}");
-        assert!(msg.contains("the default branch of `origin` is `main`"), "{msg}");
+        assert!(
+            msg.contains("the default branch of `origin` is `main`"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -5302,7 +5356,10 @@ mod worktree_for_branch_tests {
         // admin name, checking out `feature/foo`.
         let path = repo.add_unmanaged_worktree(".git/gitkeeper/feature-foo", "feature/foo");
 
-        let err = repo.keeper().worktree_for_branch("feature-foo").unwrap_err();
+        let err = repo
+            .keeper()
+            .worktree_for_branch("feature-foo")
+            .unwrap_err();
         assert_eq!(
             err.code(),
             git2::ErrorCode::NotFound,

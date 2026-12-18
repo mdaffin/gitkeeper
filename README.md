@@ -168,14 +168,14 @@ commits is never removed, and the default branch is never pruned. A branch
 whose rebuild fails — a conflict, say — is reported and skipped along with
 anything stacked on it; the rest still update.
 
-| Flag            | Short | Description                                                                                                                                    |
-| --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--remote`      | `-r`  | The remote whose default branch is updated. Defaults to the repo's default remote.                                                             |
-| `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                                                                            |
-| `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                    |
-| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits.                                                                               |
+| Flag            | Short | Description                                                                                                                                                                                                            |
+| --------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--remote`      | `-r`  | The remote whose default branch is updated. Defaults to the repo's default remote.                                                                                                                                     |
+| `--push`        | `-p`  | Push each updated branch with `--force-with-lease`.                                                                                                                                                                    |
+| `--interactive` | `-i`  | Show a list of commits to edit before rebasing main. (Not implemented yet.)                                                                                                                                            |
+| `--force`       | `-f`  | Rebuild branches even if they contain commits not on main, dropping those commits.                                                                                                                                     |
 | `--prune`       |       | Remove branches that hold no commits of their own — already empty, or emptied by the update with their work merged upstream. Branches still holding commits are never removed, and the default branch is never pruned. |
-| `branches`      |       | Limit the update to main and these branches. Defaults to all branches.                                                                         |
+| `branches`      |       | Limit the update to main and these branches. Defaults to all branches.                                                                                                                                                 |
 
 ### `gk status`
 

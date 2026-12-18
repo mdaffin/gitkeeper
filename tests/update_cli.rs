@@ -194,7 +194,11 @@ fn update_fails_when_a_branch_cannot_rebuild() {
         "healthy branch still reports",
     );
     assert_contains(&stderr, "failed to update", "aggregate");
-    assert_contains(&stderr, "B: ", "per-branch failure is `<branch>: <message>`");
+    assert_contains(
+        &stderr,
+        "B: ",
+        "per-branch failure is `<branch>: <message>`",
+    );
     assert!(
         !stderr.contains("class=") && !stderr.contains("code="),
         "libgit2 error-class trivia is not shown: {stderr:?}"
