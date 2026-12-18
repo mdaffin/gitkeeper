@@ -1138,6 +1138,11 @@ impl GitKeeper {
             Ok(())
         })();
 
+        // libgit2's cherrypick leaves CHERRY_PICK_HEAD and MERGE_MSG behind
+        // after a successful pick; clear them so the repo does not look like
+        // a cherry-pick is in progress.
+        let _ = self.inner.cleanup_state();
+
         match replayed {
             Ok(()) => {
                 if stashed && let Err(err) = self.inner.stash_pop(0, None) {
@@ -3369,6 +3374,33 @@ mod pull_tests {
     }
 
     #[test]
+    fn pull_success_leaves_no_cherry_pick_state_behind() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.write_file("local.txt", "local content");
+        repo.commit_all("local commit");
+
+        // A remote commit on top of the base commit, not the local one, so
+        // the pull replays the local commit onto it.
+        advance_remote(&repo, "main~1", "remote.txt", "remote commit");
+
+        let outcome = repo.keeper().pull("origin", None).unwrap();
+        assert!(
+            matches!(outcome, PullOutcome::Updated { .. }),
+            "the pull replayed the local commit"
+        );
+
+        let gitdir = repo.git_stdout(&["rev-parse", "--absolute-git-dir"]);
+        for state in ["CHERRY_PICK_HEAD", "MERGE_MSG"] {
+            assert!(
+                !std::path::Path::new(&gitdir).join(state).exists(),
+                "{state} is left behind after a successful pull"
+            );
+        }
+    }
+
+    #[test]
     fn pull_autostash_restores_uncommitted_changes() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
@@ -4480,6 +4512,33 @@ mod update_tests {
             Some(main_tip),
             "the bookmark moves to the new base"
         );
+    }
+
+    #[test]
+    fn rebuild_leaves_no_cherry_pick_state_behind() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+        repo.git_run(&["push", "-q", "origin", "main"]);
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        repo.git_run(&["commit", "-q", "--amend", "-m", "amended main commit"]);
+        repo.git_run(&["push", "-q", "-f", "origin", "main"]);
+
+        let outcome = repo.keeper().update(None, false, false, None).unwrap();
+        assert_eq!(outcome.updated, ["A"], "A is rebuilt onto the amended base");
+
+        let gitdir =
+            repo.git_stdout(&["-C", ".git/gitkeeper/A", "rev-parse", "--absolute-git-dir"]);
+        for state in ["CHERRY_PICK_HEAD", "MERGE_MSG"] {
+            assert!(
+                !std::path::Path::new(&gitdir).join(state).exists(),
+                "{state} is left in the worktree's gitdir after a successful rebuild"
+            );
+        }
     }
 
     #[test]

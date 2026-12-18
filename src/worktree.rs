@@ -316,6 +316,11 @@ impl Worktree {
             Ok(picked)
         })();
 
+        // libgit2's cherrypick leaves CHERRY_PICK_HEAD and MERGE_MSG behind
+        // after a successful pick; clear them so the worktree does not look
+        // like a cherry-pick is in progress.
+        let _ = self.repo.cleanup_state();
+
         match result {
             Ok(picked) => Ok(picked),
             Err(err) => {
@@ -1221,6 +1226,27 @@ mod cherry_pick_tests {
                 .is_empty(),
             "the worktree is left clean"
         );
+    }
+
+    #[test]
+    fn cherry_pick_leaves_no_cherry_pick_state_behind() {
+        let mut repo = TestRepo::new("main");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        repo.write_file("x.txt", "1");
+        repo.commit_all("first");
+        let first = repo.git_stdout(&["rev-parse", "HEAD"]);
+
+        worktree.cherry_pick([&first]).unwrap();
+
+        let gitdir = repo.git_stdout(&["-C", wt, "rev-parse", "--absolute-git-dir"]);
+        for state in ["CHERRY_PICK_HEAD", "MERGE_MSG"] {
+            assert!(
+                !std::path::Path::new(&gitdir).join(state).exists(),
+                "{state} is left in the worktree's gitdir after a successful pick"
+            );
+        }
     }
 
     #[test]
