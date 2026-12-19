@@ -690,19 +690,22 @@ impl GitKeeper {
         Ok(Some(files))
     }
 
-    /// The ids of the branch's own commits (`base..tip`) that are already in
-    /// the parent's new history: change-equivalent to a commit in
+    /// The ids of the commits in `base..tip` whose changes are already in
+    /// `new_base`'s history: change-equivalent to one in
     /// `merge_base(tip, new_base)..new_base`. Rebasing upstream gives commits
     /// new shas, so only the change they make identifies them; re-picking one
-    /// would conflict once the parent has touched the same region.
-    fn already_applied(
+    /// would conflict once the new history has touched the same region. Used
+    /// to drop re-picks when a branch is rebuilt onto its parent's new tip,
+    /// and to leave commits a branch already holds out of the cherry-pick
+    /// list.
+    pub fn already_applied(
         &self,
-        base: git2::Oid,
-        tip: git2::Oid,
-        new_base: git2::Oid,
+        base: &str,
+        tip: &str,
+        new_base: &str,
     ) -> Result<HashSet<String>> {
         let mut wanted: HashMap<Vec<u8>, String> = HashMap::new();
-        for commit in self.commits_in_range(&base.to_string(), &tip.to_string())? {
+        for commit in self.commits_in_range(base, tip)? {
             let commit = commit?;
             if let Some(sig) = self.change_signature(&commit)? {
                 wanted.entry(sig).or_insert_with(|| commit.id().to_string());
@@ -713,7 +716,10 @@ impl GitKeeper {
         }
 
         // Unrelated histories have no new range to compare against.
-        let from = match self.inner.merge_base(tip, new_base) {
+        let from = match self
+            .inner
+            .merge_base(self.rev_to_id(tip)?, self.rev_to_id(new_base)?)
+        {
             Ok(from) => from,
             Err(err) if err.code() == git2::ErrorCode::NotFound => {
                 return Ok(HashSet::new());
@@ -721,7 +727,7 @@ impl GitKeeper {
             Err(err) => return Err(err),
         };
         let mut dropped = HashSet::new();
-        for commit in self.commits_in_range(&from.to_string(), &new_base.to_string())? {
+        for commit in self.commits_in_range(&from.to_string(), new_base)? {
             let commit = commit?;
             let Some(sig) = self.change_signature(&commit)? else {
                 continue;
@@ -769,7 +775,11 @@ impl GitKeeper {
         if force {
             own.clear();
         } else {
-            let dropped = self.already_applied(base, original_tip, new_base)?;
+            let dropped = self.already_applied(
+                &base.to_string(),
+                &original_tip.to_string(),
+                &new_base.to_string(),
+            )?;
             own.retain(|id| !dropped.contains(id));
         }
 
@@ -1036,7 +1046,11 @@ impl GitKeeper {
             .map(|commit| commit.map(|commit| commit.id()))
             .collect::<Result<Vec<_>>>()?;
         own.reverse();
-        let applied = self.already_applied(upstream, head_id, upstream)?;
+        let applied = self.already_applied(
+            &upstream.to_string(),
+            &head_id.to_string(),
+            &upstream.to_string(),
+        )?;
         let total = own.len();
         own.retain(|id| !applied.contains(&id.to_string()));
         let skipped = total - own.len();

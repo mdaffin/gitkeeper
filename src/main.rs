@@ -177,25 +177,22 @@ fn cherry_pick(
 
     let repo = GitKeeper::discover(".")?;
 
-    let branch = match branch {
-        Some(branch) => branch,
-        None => {
-            let prompt = if create_branch {
-                prompt_new_branch_name()?
-            } else {
-                prompt_branch(&repo, "cherry-pick onto")?
-            };
-            match prompt {
-                Some(branch) => branch,
-                None => return Ok(()),
-            }
+    // The target branch comes first when it exists: it decides which commits
+    // are worth offering. A branch to create has no history to filter
+    // against, so its name is asked for after the picks.
+    let mut branch = branch;
+    if branch.is_none() && !create_branch {
+        match prompt_branch(&repo, "cherry-pick onto")? {
+            Some(prompted) => branch = Some(prompted),
+            None => return Ok(()),
         }
-    };
+    }
 
-    let worktree = if create_branch {
-        repo.create(&branch, from.as_deref(), remote.as_deref(), force)?
-    } else {
-        repo.worktree_for_branch(&branch)?
+    // Resolved before the picker so a target without a worktree fails before
+    // any picks are made; a created branch's worktree waits until after them.
+    let worktree = match &branch {
+        Some(branch) if !create_branch => Some(repo.worktree_for_branch(branch)?),
+        _ => None,
     };
 
     let commits = if commits.is_empty() {
@@ -204,11 +201,25 @@ fn cherry_pick(
             None => repo.default_remote()?,
         };
         let default_branch = format!("refs/remotes/{list_remote}/HEAD");
-        let commits: Vec<git2::Commit> = repo
+        let mut commits: Vec<git2::Commit> = repo
             .commits_in_range(&default_branch, "HEAD")?
             .collect::<Result<Vec<_>, _>>()?;
+
+        // A branch's own cherry-picks carry new shas, so only a
+        // change-equivalent match identifies a commit it already holds.
+        if let (Some(branch), false) = (&branch, create_branch) {
+            let applied =
+                repo.already_applied(&default_branch, "HEAD", &format!("refs/heads/{branch}"))?;
+            commits.retain(|commit| !applied.contains(&commit.id().to_string()));
+            if commits.is_empty() {
+                println!("No commits to select. They are all already on the branch '{branch}'.");
+                return Ok(());
+            }
+        }
         if commits.is_empty() {
-            println!("No commits to select. They might already be on the branch '{branch}'.");
+            println!(
+                "No commits to select. The current checkout holds none beyond {list_remote}'s default branch."
+            );
             return Ok(());
         }
 
@@ -241,6 +252,18 @@ fn cherry_pick(
         reorder_selected(&ids, &selected)
     } else {
         commits
+    };
+
+    let branch = match branch {
+        Some(branch) => branch,
+        None => match prompt_new_branch_name()? {
+            Some(branch) => branch,
+            None => return Ok(()),
+        },
+    };
+    let worktree = match worktree {
+        Some(worktree) => worktree,
+        None => repo.create(&branch, from.as_deref(), remote.as_deref(), force)?,
     };
 
     worktree.cherry_pick(&commits)?;

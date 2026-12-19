@@ -115,7 +115,10 @@ branch. No checking out branches, no switching away.
 Select commits from your main branch and apply them onto a branch.
 
 This is the heart of gitkeeper. If you don't pass commits explicitly, it shows an
-interactive list so you can pick which ones to include.
+interactive list so you can pick which ones to include. Picking onto an existing
+branch asks for the branch first and leaves out commits it already holds;
+`--create-branch` asks for the new branch's name after the picks, so you see
+what's available before naming it.
 
 | Flag              | Short | Description                                                                                                                                                                              |
 | ----------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
