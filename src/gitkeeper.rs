@@ -144,12 +144,25 @@ impl GitKeeper {
     }
 
     /// The worktree with `branch` checked out, failing with
-    /// [`git2::ErrorCode::NotFound`] when no worktree has it.
+    /// [`git2::ErrorCode::NotFound`] when the branch does not exist or no
+    /// worktree has it checked out.
     ///
     /// Every worktree of the repository is searched, not only the ones under
     /// [`Self::data_dir`], so a single-branch operation also reaches an
     /// externally placed worktree.
     pub fn worktree_for_branch(&self, branch: &str) -> Result<Worktree> {
+        // Existence first, so a nonexistent branch is named as such instead of
+        // reported as having no worktree.
+        if let Err(err) = self.inner.find_branch(branch, git2::BranchType::Local) {
+            if err.code() != git2::ErrorCode::NotFound {
+                return Err(err);
+            }
+            return Err(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Reference,
+                format!("branch `{branch}` does not exist"),
+            ));
+        }
         let names = self.inner.worktrees()?;
         for entry in names.iter() {
             // `iter()` yields `Ok(None)` only for out-of-range indices, which
@@ -3216,7 +3229,7 @@ mod remove_reparent_tests {
         assert_eq!(err.code(), git2::ErrorCode::NotFound);
         assert_eq!(
             err.message(),
-            "branch `ghost` has no worktree",
+            "branch `ghost` does not exist",
             "the message names the branch, not a stale libgit2 error"
         );
         assert_eq!(
@@ -5370,16 +5383,14 @@ mod worktree_for_branch_tests {
         repo.git_run(&["branch", "lonely"]);
 
         let err = repo.keeper().worktree_for_branch("lonely").unwrap_err();
-        assert_eq!(
-            err.code(),
-            git2::ErrorCode::NotFound,
-            "a branch no worktree checks out has no worktree"
-        );
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
+        assert_eq!(err.message(), "branch `lonely` has no worktree");
         let err = repo.keeper().worktree_for_branch("ghost").unwrap_err();
+        assert_eq!(err.code(), git2::ErrorCode::NotFound);
         assert_eq!(
-            err.code(),
-            git2::ErrorCode::NotFound,
-            "a branch that does not exist has no worktree"
+            err.message(),
+            "branch `ghost` does not exist",
+            "a nonexistent branch is named as nonexistent"
         );
     }
 
