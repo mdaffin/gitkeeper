@@ -17,6 +17,7 @@ use gitkeeper::{
 };
 
 mod color;
+mod github;
 
 /// The default entry point: with no subcommand, runs `status`.
 #[command]
@@ -704,6 +705,16 @@ fn pr(
         "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, --remote, and --force-with-lease"
     );
     Ok(())
+}
+
+// Deferred commands (not yet implemented).
+#[allow(unused)]
+/// Log in to GitHub for the PR features
+#[command("auth login")]
+fn auth_login() -> Result<(), Error> {
+    unimplemented!(
+        "gk auth login: GitHub authentication is not yet implemented; the login flow — device flow plus token storage — is deferred"
+    )
 }
 
 /// A short status note for a branch header: uncommitted changes, and how the

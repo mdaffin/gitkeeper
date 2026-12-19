@@ -13,6 +13,7 @@ ctrlc = "3"
 defcmd = "0.2.1"
 dialoguer = "0.12"
 git2 = { version = "0.21.0", features = ["https", "ssh"] }
+octocrab = { version = "0.55", default-features = false, features = ["default-client", "rustls", "rustls-ring"] }
 
 [dev-dependencies]
 quickcheck = { version = "1.1.0", default-features = false }
