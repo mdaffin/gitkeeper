@@ -1,87 +1,13 @@
-//! Git-style credential and certificate handling for fetch and push.
-//!
-//! When a remote asks for credentials, gitkeeper resolves them in this order:
-//!
-//! 1. `credential.helper`: the configured helpers — at the URL level, the
-//!    `protocol://host` level, and the global key, in that order, up to an
-//!    empty value that clears the list from that point on — are run in
-//!    turn, each fed the credential accumulated so far on stdin; a helper
-//!    overwrites each field it emits, and resolution succeeds once both a
-//!    username and a password are known. Credential configuration and
-//!    helpers apply to `http` and `https` URLs only, as in git.
-//! 2. `ssh://` and scp-like (`user@host:path`) URLs: the ssh-agent, with
-//!    the username taken from the URL. Git never credential-prompts for
-//!    ssh, so a URL without a username fails instead of prompting.
-//! 3. An interactive prompt for the username and password — unless
-//!    `GIT_TERMINAL_PROMPT` is set to a falsy value (`0`, `false`, `no`,
-//!    `off`, or empty), in which case resolution fails with an
-//!    authentication error instead of prompting; a value that parses as
-//!    neither a boolean nor an integer is an error, as in git.
-//!
-//! The username a helper or prompt uses is, in order: the username embedded
-//! in the URL, `credential.<url>.username`,
-//! `credential.<protocol>://<host>.username`, or `credential.username`.
-//!
-//! ## The credential scope
-//!
-//! The URL a credential is addressed by — in the configuration, on a
-//! helper's stdin, and in the prompts — is, by default (as in git), only
-//! the scheme and authority of an `http` or `https` URL: the path is part
-//! of the scope only when `credential.useHttpPath` (at the URL level, the
-//! `protocol://host` level, or globally) is `true`. Other URL forms keep
-//! their path, as in git: scp-like (`user@host:path`) URLs and non-http(s)
-//! schemes such as `git://`.
-//!
-//! ## TLS verification
-//!
-//! For https remotes, certificate verification is skipped when
-//! `GIT_SSL_NO_VERIFY` is set — to any value, even empty or `0` (as in git,
-//! where the variable's mere presence decides); when it is unset,
-//! `http.sslVerify` decides, with `false` at the exact-URL level, the
-//! `protocol://host` level, or globally disabling verification (the
-//! default — key absent — is to verify).
-//!
-//! ## SSH host keys
-//!
-//! An ssh remote's host key is checked against `~/.ssh/known_hosts` and
-//! `/etc/ssh/ssh_known_hosts`, as git does: hashed entries, wildcard and
-//! negated patterns, and `[host]:port` entries (matched hostname-blind,
-//! the transport reporting no port) are understood. A recorded key that
-//! matches passes; one that differs fails the transfer without prompting;
-//! an unknown host prompts to accept it — unless `GIT_TERMINAL_PROMPT`
-//! disables prompting — and acceptance appends a plain entry to
-//! `~/.ssh/known_hosts`.
-//!
-//! ## Approving a credential
-//!
-//! After a successful fetch or push, each configured helper is run with the
-//! `store` verb — git's client-side `approve` maps to the helper's `store`
-//! operation — and the credential the transfer used, so that, e.g.,
-//! `git credential-store` remembers it. When a transport replays a
-//! challenge whose credential was rejected, the rejected credential is run
-//! through the helpers with the `erase` verb and a new one resolved, as
-//! git does when a credential is rejected; if the same credential comes
-//! back, the transfer fails.
-//!
-//! ## Notes on helper execution
-//!
-//! * Every helper is run through `sh -c "<command> <verb>"`, as git runs
-//!   all credential helpers through the shell; a helper value is expanded
-//!   to `git credential-<name>` unless it is an absolute path or carries
-//!   the `!` prefix (which is stripped), as in git's `credential_do`.
-//! * A helper one-liner that contains `;` or `#` must be quoted in the
-//!   configuration: the configuration parser (libgit2's, as git's own)
-//!   truncates an unquoted value at the first `;` (and at `#`), so an
-//!   unquoted `helper = !f() { …; … }; f` would be read as `!f() { …`.
-//! * The helper's stdin is terminated by a blank line, as git's is
-//!   (libgit2's built-in helper omits it).
-//! * For an X.509 certificate the transport passes only the hostname, so
-//!   the per-host `http.<protocol>://<host>.sslVerify` lookup assumes the
-//!   `https` scheme — the one gitkeeper's https remotes use.
+//! Git-style credential and certificate handling for fetch and push:
+//! credential helpers, the ssh-agent, prompting, TLS verification, and ssh
+//! host keys, resolved and checked the way git does.
 //!
 //! [`remote_callbacks`] builds the credentials and certificate-check
 //! callbacks for a fetch or push, remembering the credential a transfer
 //! used so that [`approve`] can hand it to the helpers.
+//!
+//! For an X.509 certificate the transport passes only the hostname, so the
+//! per-host `http.sslVerify` lookup assumes the `https` scheme.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -95,16 +21,10 @@ use git2::cert::CertHostkey;
 use git2::{CertificateCheckStatus, Config, Cred, Error, ErrorClass, ErrorCode, RemoteCallbacks};
 
 /// Credentials and certificate-check callbacks that authenticate the way git
-/// does, using `config` for the configured credentials, helpers, and TLS
-/// settings.
-///
-/// Install `auth.callbacks` on `FetchOptions` or `PushOptions` with
-/// `remote_callbacks`; the callbacks own `config`, so they outlive the
-/// options they are installed on.
+/// does.
 pub(crate) fn remote_callbacks(config: Config) -> Auth {
-    // `Rc` (not `Arc`): the callbacks only require a `'static` capture, never
-    // `Send`, and `git2::Config` is neither `Send` nor `Sync`, so an `Arc`
-    // would just trip `clippy::arc_with_non_send_sync`.
+    // `Rc`, not `Arc`: the callbacks need only `'static`, never `Send`, and
+    // `git2::Config` is neither — `clippy::arc_with_non_send_sync`.
     let config = Rc::new(config);
     let slot: Arc<Mutex<Option<Captured>>> = Arc::default();
     let mut callbacks = RemoteCallbacks::new();
@@ -144,21 +64,16 @@ pub(crate) fn remote_callbacks(config: Config) -> Auth {
     }
 }
 
-/// Remember a credential the way git does after a successful transfer: run
-/// every configured helper for `url` with the `store` verb — git's
-/// client-side `approve` maps to the helper's `store` operation — feeding
-/// it the username and password. A helper that fails, or that is missing,
-/// is ignored (as in git). When a transport replays a challenge whose
-/// credential was rejected, the credential callback runs the helpers with
-/// the `erase` verb itself before resolving a new credential.
+/// Run every configured helper for `url` with the `store` verb — git's
+/// client-side `approve` maps to the helper's `store` operation. A helper
+/// that fails, or that is missing, is ignored (as in git).
 pub(crate) fn approve(config: &Config, url: &str, username: &str, password: &str) {
     store_or_erase(config, url, username, password, "store");
 }
 
-/// Run every configured helper for `url` with `verb` — `store` after a
-/// successful transfer, `erase` when a credential is rejected — feeding it
-/// the username and password. A helper that fails, or that is missing, is
-/// ignored (as in git); with no helper configured this does nothing.
+/// Run every configured helper for `url` with `verb` (`store` after a
+/// successful transfer, `erase` when a credential is rejected); helpers that
+/// fail or are missing are ignored (as in git).
 fn store_or_erase(config: &Config, url: &str, username: &str, password: &str, verb: &str) {
     let scope = scope_url(config, url);
     let parts = url_parts(&scope);
@@ -167,40 +82,28 @@ fn store_or_erase(config: &Config, url: &str, username: &str, password: &str, ve
     }
 }
 
-/// A configured authentication setup for one fetch or push: git-style
-/// credential resolution as the credentials callback, a certificate check
-/// honoring `GIT_SSL_NO_VERIFY` and `http.sslVerify` for https and
-/// `~/.ssh/known_hosts` for ssh, and a record of the credential the
-/// transfer used.
+/// The callbacks for one fetch or push, and the credential the transfer used.
 ///
-/// Install `callbacks` on `FetchOptions` or `PushOptions` with
-/// `remote_callbacks`; once the transfer succeeds, read
-/// [`Capture::resolved`] and pass the credential to [`approve`] so the
-/// configured helpers remember it.
+/// Once the transfer succeeds, read [`Capture::resolved`] and pass the
+/// credential to [`approve`] so the configured helpers remember it.
 pub(crate) struct Auth {
-    /// The callbacks; move them onto the fetch or push options.
+    /// Move onto the fetch or push options.
     pub(crate) callbacks: RemoteCallbacks<'static>,
-    /// The credential the transfer used; clone it before moving `callbacks`
-    /// if the handle must outlive the move.
+    /// The credential the transfer used.
     pub(crate) capture: Capture,
 }
 
-/// The credential a transfer used: the transport `url` the credentials
-/// callback was asked for, and the username/password pair it was resolved
-/// with.
+/// The credential a transfer used.
 #[derive(Clone, Debug)]
 pub(crate) struct Captured {
     /// The transport URL the credentials callback was asked for.
     pub(crate) url: String,
-    /// The username the transfer used.
     pub(crate) username: String,
-    /// The password the transfer used.
     pub(crate) password: String,
 }
 
-/// A shared handle to the credential a transfer used. It is `Clone`, so it
-/// can be kept when `Auth::callbacks` is moved onto the fetch or push
-/// options, and read afterwards.
+/// A shared handle to the credential a transfer used; `Clone`, so it can be
+/// kept when `Auth::callbacks` is moved onto the fetch or push options.
 #[derive(Clone, Debug)]
 pub(crate) struct Capture {
     slot: Arc<Mutex<Option<Captured>>>,
@@ -209,15 +112,14 @@ pub(crate) struct Capture {
 impl Capture {
     /// The credential the transfer used — the last one the credentials
     /// callback resolved — or `None` when no username/password credential
-    /// was resolved (an ssh-agent transfer, or a transfer that never asked
-    /// for one).
+    /// was resolved (an ssh-agent transfer, or one that never asked).
     pub(crate) fn resolved(&self) -> Option<Captured> {
         self.slot.lock().ok()?.clone()
     }
 }
 
-/// Resolve the credential for `url` as the credentials callback does, and
-/// record the username/password pair it carries (if any) for [`approve`].
+/// Resolve the credential for `url` and record the username/password pair
+/// it carries (if any) for [`approve`].
 ///
 /// `last_attempt` is the credential handed out for the challenge the
 /// transport is replaying, if any. Both libgit2 transports re-invoke the
@@ -275,9 +177,6 @@ fn resolve_and_capture(
     Ok(resolved.cred)
 }
 
-/// The credential for `url`, resolved in git's order of precedence, plus —
-/// when it is a username/password pair — that pair, remembered so
-/// [`approve`] can hand it to the helpers after a successful transfer.
 fn resolve(
     config: &Config,
     url: &str,
@@ -308,14 +207,10 @@ fn resolve(
         ));
     }
 
-    // The username to seed the helper and prompt with, if no helper
-    // supplies one: from the URL, or the configuration.
     let username = username_from_url
         .map(str::to_string)
         .or_else(|| config_username(config, &scope));
 
-    // The configured helpers, in order; a helper supplies the missing
-    // parts, and resolution succeeds when both parts are known.
     if let Some((username, password)) = helper_get(config, &scope, username.as_deref()) {
         return Ok(Resolved {
             cred: Cred::userpass_plaintext(&username, &password)?,
@@ -335,27 +230,21 @@ fn resolve(
     Err(no_credentials(&scope))
 }
 
-/// The outcome of [`resolve`]: the credential itself plus, when it is a
-/// username/password pair, that pair.
 struct Resolved {
     cred: Cred,
     userpass: Option<(String, String)>,
 }
 
-/// The credential handed out for one transport challenge: the challenge
-/// itself — the URL and the username from it — and the username/password
-/// pair handed out, if any.
 struct LastAttempt {
     url: String,
     username_from_url: Option<String>,
     userpass: Option<(String, String)>,
 }
 
-/// The credential scope for `url`: the URL itself, or — when
-/// `credential.useHttpPath` is false and the URL is `http` or `https` (as
-/// in git, where the strip is gated to those protocols) — only its scheme
-/// and authority. Scp-like URLs, and non-http(s) URLs such as `git://`,
-/// always keep their path.
+/// The credential scope for `url`: only the scheme and authority of an
+/// http(s) URL unless `credential.useHttpPath` is true (as in git, where the
+/// strip is gated to those protocols); scp-like and non-http(s) URLs keep
+/// their path.
 fn scope_url(config: &Config, url: &str) -> String {
     if use_http_path(config, url) {
         return url.to_string();
@@ -369,12 +258,6 @@ fn scope_url(config: &Config, url: &str) -> String {
     url.to_string()
 }
 
-/// Whether the URL path is part of the credential scope for `url`:
-/// `credential.<url>.useHttpPath`, then
-/// `credential.<protocol>://<host>.useHttpPath`, then
-/// `credential.useHttpPath`; git's default is `false` — the path is dropped
-/// from the scope unless the user opts in with `credential.useHttpPath =
-/// true`.
 fn use_http_path(config: &Config, url: &str) -> bool {
     for base in credential_bases(url) {
         if let Ok(flag) = config.get_bool(&format!("credential.{base}.useHttpPath")) {
@@ -387,8 +270,7 @@ fn use_http_path(config: &Config, url: &str) -> bool {
     false
 }
 
-/// The configuration levels to look for credentials at, most specific first:
-/// the exact URL, then `protocol://host` (scp-like URLs as `ssh://host`).
+/// The configuration levels to look for credentials at, most specific first.
 ///
 /// TODO: git matches credential config with urlmatch — wildcards, partial
 /// hosts, and every matching level applied in config order, last one wins —
@@ -402,15 +284,13 @@ fn credential_bases(url: &str) -> Vec<String> {
     bases
 }
 
-/// The protocol and host of `url`, if it has one, with the username and
-/// port stripped: `https://user@example.com:8443/repo` gives
-/// `("https", "example.com")`. Scp-like URLs count as `("ssh", "host")`.
+/// The protocol and host of `url`, with the username and port stripped:
+/// `https://user@example.com:8443/repo` gives `("https", "example.com")`.
+/// Scp-like URLs count as `("ssh", "host")`.
 fn proto_host(url: &str) -> Option<(String, String)> {
     if let Some((proto, authority)) = url.split_once("://") {
         return Some((proto.to_lowercase(), host_of(authority)?));
     }
-    // Scp-like (`user@host:path` or `host:path`): the host is everything
-    // before the first `:`, after any `user@`.
     if is_scp_like(url) {
         let host = url.split(':').next()?.split('@').next_back()?;
         return (!host.is_empty()).then(|| ("ssh".to_string(), host.to_string()));
@@ -423,7 +303,6 @@ fn proto_host(url: &str) -> Option<(String, String)> {
 fn host_of(authority: &str) -> Option<String> {
     let authority = authority.split('/').next()?;
     let authority = authority.split('@').next_back()?;
-    // IPv6 literal: keep the `[...]` and drop any `:port` after it.
     if let Some(rest) = authority.strip_prefix('[') {
         if let Some((inner, _)) = rest.split_once(']') {
             return (!inner.is_empty()).then(|| format!("[{inner}]"));
@@ -434,7 +313,6 @@ fn host_of(authority: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-/// Whether `url` uses ssh: the `ssh` scheme or scp-like syntax.
 fn is_ssh(url: &str) -> bool {
     url.split_once("://")
         .is_some_and(|(proto, _)| proto.eq_ignore_ascii_case("ssh"))
@@ -442,32 +320,25 @@ fn is_ssh(url: &str) -> bool {
 }
 
 /// Whether `url` is in scp-like syntax (`user@host:path` or the userless
-/// `host:path`), as in `git@github.com:rust-lang/git2-rs.git`.
+/// `host:path`).
 ///
-/// libgit2 only parses scp-like when the string is not a scheme URL, so a
-/// `://` anywhere disqualifies it — otherwise things like
-/// `https://user@host:443/repo` would be misrouted to the ssh-agent.
+/// A `://` anywhere disqualifies it: libgit2 only parses scp-like when the
+/// string is not a scheme URL, so otherwise `https://user@host:443/repo`
+/// would be misrouted to the ssh-agent.
 fn is_scp_like(url: &str) -> bool {
     if url.contains("://") {
         return false;
     }
-    // The first colon after the host separates it from the path; the path
-    // must be non-empty.
     url.split_once(':')
         .is_some_and(|(_, path)| !path.is_empty())
 }
 
-/// Whether `url` uses http: the `http` or `https` scheme — the only
-/// protocols git resolves credentials for, so the only ones that consult
-/// credential configuration and helpers.
 fn is_http(url: &str) -> bool {
     url.split_once("://").is_some_and(|(proto, _)| {
         proto.eq_ignore_ascii_case("http") || proto.eq_ignore_ascii_case("https")
     })
 }
 
-/// A configured username for `url`: the exact-URL level, then
-/// `protocol://host`, then the global `credential.username`.
 fn config_username(config: &Config, url: &str) -> Option<String> {
     for base in credential_bases(url) {
         if let Ok(username) = config.get_string(&format!("credential.{base}.username")) {
@@ -477,12 +348,10 @@ fn config_username(config: &Config, url: &str) -> Option<String> {
     config.get_string("credential.username").ok()
 }
 
-/// Run the configured helpers for `scope` with the `get` verb, seeded with
-/// `username`: each helper receives the credential accumulated so far (as
-/// in git's `credential_read`/`credential_write`), and each field it emits
-/// overwrites the accumulated one; `Some` is returned once both a username
-/// and a password are known. A failing helper contributes nothing (as in
-/// git).
+/// Run the helpers for `scope` with the `get` verb, seeded with `username`:
+/// each emitted field overwrites the accumulated credential, and resolution
+/// succeeds once both parts are known. A failing helper contributes nothing
+/// (as in git).
 fn helper_get(config: &Config, scope: &str, username: Option<&str>) -> Option<(String, String)> {
     let mut username = username.map(str::to_string);
     let mut password = None;
@@ -511,9 +380,9 @@ fn helper_get(config: &Config, scope: &str, username: Option<&str>) -> Option<(S
     }
 }
 
-/// The `protocol`, `host` (with any port), and `path` of `url`, as a
-/// credential helper receives them on stdin. Scp-like URLs count as `ssh`
-/// with the path after the first `:`; an IPv6 literal keeps its brackets.
+/// The `protocol`, `host`, and `path` of `url` as a credential helper
+/// receives them; scp-like URLs count as `ssh` with the path after the first
+/// `:`.
 fn url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
     if let Some((proto, rest)) = url.split_once("://") {
         let (authority, path) = match rest.split_once('/') {
@@ -540,11 +409,9 @@ fn url_parts(url: &str) -> (Option<String>, Option<String>, Option<String>) {
     (None, None, None)
 }
 
-/// All configured credential helpers for `scope` — the URL level, the
-/// `protocol://host` level, and the global key, in that order — with each
-/// value transformed, up to an empty value: an empty `credential.helper`
-/// clears the helper list from that point on (as in git). Multiple values
-/// at one level (a multivar) are all kept.
+/// All configured credential helpers for `scope`, in level order (URL,
+/// `protocol://host`, global); an empty value clears the list from that
+/// point on (as in git).
 fn helper_commands(config: &Config, scope: &str) -> Vec<String> {
     let mut keys: Vec<String> = Vec::with_capacity(3);
     for base in credential_bases(scope) {
@@ -571,9 +438,8 @@ fn helper_commands(config: &Config, scope: &str) -> Vec<String> {
     commands
 }
 
-/// All the values of `key` in `config` (a multivar), in configuration
-/// order; a valueless entry (a bare `key` line) counts as an empty string,
-/// as in git.
+/// All the values of `key` in configuration order; a valueless entry counts
+/// as an empty string (as in git).
 fn entry_values(config: &Config, key: &str) -> Vec<String> {
     let Ok(mut entries) = config.entries(None) else {
         return Vec::new();
@@ -594,11 +460,9 @@ fn entry_values(config: &Config, key: &str) -> Vec<String> {
     values
 }
 
-/// Run `cmd` as `sh -c "<cmd> <verb>"`, feeding `protocol=`, `host=`,
-/// `path=` (if any), `username=` (if known), and `password=` (if given) on
-/// stdin, blank-line terminated, and parse the `username=`/`password=`
-/// lines of its stdout. Every I/O error is ignored (as in git): a failing
-/// or missing helper simply contributes nothing.
+/// Run `cmd` as `sh -c "<cmd> <verb>"`, feeding the credential fields on
+/// stdin (blank-line terminated) and parsing the `username=`/`password=`
+/// lines of its stdout; I/O errors are ignored (as in git).
 fn run_helper_cmd(
     cmd: &str,
     url_parts: &(Option<String>, Option<String>, Option<String>),
@@ -667,11 +531,9 @@ fn parse_helper_output(output: &[u8]) -> (Option<String>, Option<String>) {
     (username, password)
 }
 
-/// Whether the `GIT_TERMINAL_PROMPT` environment variable disables terminal
-/// prompting, parsed as git's `git_env_bool` does: unset keeps prompting
-/// enabled; empty, `false`, `no` or `off` disables it; `true`, `yes` or `on`
-/// keeps it enabled; any other integer is truthy when nonzero; anything
-/// else is a hard error, as in git.
+/// Whether `GIT_TERMINAL_PROMPT` disables terminal prompting, parsed as
+/// git's `git_env_bool` does; anything that is neither a boolean nor an
+/// integer is an error.
 pub fn prompt_disabled() -> Result<bool, Error> {
     let Some(value) = std::env::var("GIT_TERMINAL_PROMPT").ok() else {
         return Ok(false);
@@ -679,8 +541,7 @@ pub fn prompt_disabled() -> Result<bool, Error> {
     let disabled = match value.to_ascii_lowercase().as_str() {
         "" | "false" | "no" | "off" => true,
         "true" | "yes" | "on" => false,
-        // git falls back to an integer parse: C `strtol` semantics —
-        // leading whitespace allowed, trailing garbage rejected.
+        // C `strtol` semantics: leading whitespace allowed, trailing garbage rejected.
         _ => match value.trim_start().parse::<i64>() {
             Ok(number) => number == 0,
             Err(_) => {
@@ -695,7 +556,6 @@ pub fn prompt_disabled() -> Result<bool, Error> {
     Ok(disabled)
 }
 
-/// Prompt for the username, pre-filled with `default` when there is one.
 fn prompt_username(default: Option<&str>, url: &str) -> Result<String, Error> {
     let mut prompt = dialoguer::Input::<String>::new().with_prompt(format!("Username for '{url}'"));
     if let Some(default) = default {
@@ -704,7 +564,6 @@ fn prompt_username(default: Option<&str>, url: &str) -> Result<String, Error> {
     prompt.interact_text().map_err(prompt_failed)
 }
 
-/// Prompt for the password; it is never echoed.
 fn prompt_password(url: &str) -> Result<String, Error> {
     dialoguer::Password::new()
         .with_prompt(format!("Password for '{url}'"))
@@ -712,7 +571,6 @@ fn prompt_password(url: &str) -> Result<String, Error> {
         .map_err(prompt_failed)
 }
 
-/// Map a failed interactive prompt to a git2 error.
 pub fn prompt_failed(err: dialoguer::Error) -> Error {
     Error::new(
         ErrorCode::User,
@@ -721,8 +579,6 @@ pub fn prompt_failed(err: dialoguer::Error) -> Error {
     )
 }
 
-/// The error returned when no credential source applies and prompting is
-/// disabled.
 fn no_credentials(url: &str) -> Error {
     Error::new(
         ErrorCode::Auth,
@@ -734,9 +590,6 @@ fn no_credentials(url: &str) -> Error {
     )
 }
 
-/// The error returned for an ssh URL with no username in it: git never
-/// credential-prompts for ssh, and the ssh-agent key is addressed by
-/// username.
 fn no_ssh_username(url: &str) -> Error {
     Error::new(
         ErrorCode::Auth,
@@ -748,10 +601,8 @@ fn no_ssh_username(url: &str) -> Error {
     )
 }
 
-/// Whether TLS certificate verification should be skipped for `url`, given
-/// `GIT_SSL_NO_VERIFY` (`Some` when set, `None` when unset): a defined
-/// variable decides on its own — set to any value, even empty (as in git,
-/// where the variable's mere presence is what counts); when it is unset,
+/// Whether TLS verification should be skipped for `url`: `GIT_SSL_NO_VERIFY`
+/// decides on its mere presence (any value, even empty, as in git), else
 /// `http.sslVerify` decides.
 fn ssl_no_verify(env_value: Option<&str>, config: &Config, url: &str) -> bool {
     if env_value.is_some()
@@ -766,11 +617,7 @@ fn ssl_no_verify(env_value: Option<&str>, config: &Config, url: &str) -> bool {
     config.get_bool("http.sslVerify").is_ok_and(|flag| !flag)
 }
 
-/// Check an ssh remote's host key against the known_hosts files, as git
-/// does: a recorded key that matches passes, one that differs fails the
-/// transfer without prompting, and an unknown host prompts to accept it —
-/// unless prompting is disabled — and acceptance is recorded in
-/// `~/.ssh/known_hosts`.
+/// Check an ssh remote's host key against the known_hosts files, as git does.
 fn check_ssh_hostkey(
     hostkey: &CertHostkey<'_>,
     hostname: &str,
@@ -833,9 +680,8 @@ fn check_ssh_hostkey(
     }
 }
 
-/// Record an accepted host key as a plain entry in `~/.ssh/known_hosts`,
-/// creating the directory when needed. A failure to record is warned about
-/// and otherwise ignored — the transfer proceeds.
+/// Record an accepted host key in `~/.ssh/known_hosts`; a failure to record
+/// is warned about and ignored — the transfer proceeds.
 fn record_hostkey(hostname: &str, hostkey: &CertHostkey<'_>, blob: &[u8]) {
     let Some(path) = user_known_hosts() else {
         eprintln!("warning: no home directory, the host key for '{hostname}' was not recorded");
@@ -881,21 +727,18 @@ fn known_hosts_files() -> Vec<PathBuf> {
     files
 }
 
-/// `~/.ssh/known_hosts`, when the home directory is known.
 fn user_known_hosts() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(Path::new(&home).join(".ssh").join("known_hosts"))
 }
 
-/// A parsed known_hosts entry: the host pattern field — possibly hashed,
-/// possibly a comma-separated list — and the decoded key blob.
+/// The host pattern — possibly hashed, possibly a comma-separated list —
+/// and the key blob.
 struct HostkeyEntry {
     pattern: String,
     blob: Vec<u8>,
 }
 
-/// Read the known_hosts files, skipping lines that are blank, comments,
-/// markers, or do not parse.
 fn read_known_hosts(files: &[PathBuf]) -> Vec<HostkeyEntry> {
     let mut entries = Vec::new();
     for file in files {
@@ -911,10 +754,8 @@ fn read_known_hosts(files: &[PathBuf]) -> Vec<HostkeyEntry> {
     entries
 }
 
-/// Parse one known_hosts line — `[marker ]hosts keytype base64blob` — into
-/// an entry; `None` for blank lines, comments, marker lines (`@revoked`,
-/// `@cert-authority`), and lines without a host, a key type, and a
-/// decodable key blob.
+/// Parse one known_hosts line — `[hosts keytype base64blob]` — skipping
+/// blanks, comments, and marker lines (`@revoked`, `@cert-authority`).
 fn parse_known_hosts_line(line: &str) -> Option<HostkeyEntry> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
@@ -927,9 +768,6 @@ fn parse_known_hosts_line(line: &str) -> Option<HostkeyEntry> {
     Some(HostkeyEntry { pattern, blob })
 }
 
-/// The outcome of matching a host key against the known_hosts entries: a
-/// recorded key equal to the presented one, entries for the host without
-/// it, or no entries for the host at all.
 #[derive(Debug, PartialEq)]
 enum HostkeyVerdict {
     Match,
@@ -938,10 +776,7 @@ enum HostkeyVerdict {
 }
 
 /// Match `blob` against the entries whose host pattern matches `hostname`
-/// (compared case-insensitively, as OpenSSH does): a recorded key equal to
-/// it is a [`HostkeyVerdict::Match`], host-matching entries without it are
-/// a [`HostkeyVerdict::Mismatch`], and no host-matching entry is
-/// [`HostkeyVerdict::Unknown`].
+/// (case-insensitively, as OpenSSH does).
 fn lookup_hostkey(entries: &[HostkeyEntry], hostname: &str, blob: &[u8]) -> HostkeyVerdict {
     let mut matched_host = false;
     for entry in entries {
@@ -960,9 +795,6 @@ fn lookup_hostkey(entries: &[HostkeyEntry], hostname: &str, blob: &[u8]) -> Host
     }
 }
 
-/// Whether a known_hosts host pattern matches `hostname`, compared
-/// case-insensitively. Hashed entries are compared by HMAC-SHA1 over the
-/// lowercased hostname; plain entries by OpenSSH's pattern list.
 fn host_matches(pattern: &str, hostname: &str) -> bool {
     let hostname = hostname.to_lowercase();
     match pattern.strip_prefix("|1|") {
@@ -971,9 +803,8 @@ fn host_matches(pattern: &str, hostname: &str) -> bool {
     }
 }
 
-/// Whether a hashed host pattern — the `|1|salt|digest` form, salt and
-/// digest both base64 — matches the lowercased `hostname`: the digest is
-/// the HMAC-SHA1 of the hostname under the decoded salt, which must be 20
+/// Whether a hashed host pattern — `|1|salt|digest`, base64 — matches: the
+/// digest is the HMAC-SHA1 of the hostname under the salt, which must be 20
 /// bytes, as OpenSSH writes it.
 fn hashed_host_matches(hashed: &str, hostname: &str) -> bool {
     let Some((salt_b64, digest_b64)) = hashed.split_once('|') else {
@@ -990,10 +821,8 @@ fn hashed_host_matches(hashed: &str, hostname: &str) -> bool {
 
 /// Whether a comma-separated pattern list matches `hostname`, as OpenSSH's
 /// `match_pattern_list` does: a negated (`!`) pattern that matches rejects
-/// the hostname outright, otherwise a positive match accepts it. Each
-/// pattern is matched case-insensitively, with a port stripped from it —
-/// the transport reports no port, so `[host]:port` entries match
-/// hostname-blind.
+/// outright. A port is stripped from each pattern, since the transport
+/// reports no port.
 fn pattern_matches_list(patterns: &str, hostname: &str) -> bool {
     let mut matched = false;
     for raw in patterns.split(',') {
@@ -1012,10 +841,8 @@ fn pattern_matches_list(patterns: &str, hostname: &str) -> bool {
     matched
 }
 
-/// Strip a port from a host pattern: `[host]:port` and `[addr]:port`
-/// reduce to the bracketed part, a bare `[addr]` drops its brackets (the
-/// hostname the transport reports never carries them), and `host:port`
-/// reduces to the host.
+/// Strip a port from a host pattern; a bare `[addr]` drops its brackets —
+/// the hostname the transport reports never carries them.
 fn strip_port(pattern: &str) -> &str {
     if let Some(inner) = pattern.strip_prefix('[') {
         return inner.split_once(']').map_or(pattern, |(inner, _)| inner);
@@ -1230,8 +1057,8 @@ fn base64_encode(data: &[u8]) -> String {
     encoded
 }
 
-/// Decode `encoded` from base64, as known_hosts stores keys and salts;
-/// `None` for a character outside the alphabet. Padding ends the input.
+/// Decode `encoded` from base64; `None` for a character outside the
+/// alphabet. Padding ends the input.
 fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
     let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
     let mut bits = 0u32;
@@ -1250,7 +1077,6 @@ fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// The 6-bit value of a base64 character, or `None` outside the alphabet.
 fn b64_value(byte: u8) -> Option<u8> {
     match byte {
         b'A'..=b'Z' => Some(byte - b'A'),
@@ -1463,8 +1289,7 @@ mod tests {
     fn ssh_without_username_errors() {
         let (config, _) = test_config(&[]);
 
-        // Git never credential-prompts for ssh, so the missing username is
-        // an error whether or not prompting would otherwise be allowed.
+        // Git never credential-prompts for ssh: the error stands with or without prompting.
         for may_prompt in [false, true] {
             let err = resolve(&config, "ssh://example.com/repo.git", None, may_prompt)
                 .err()
@@ -1505,8 +1330,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let password_file = dir.path().join("password");
         std::fs::write(&password_file, "first").unwrap();
-        // The helper hands out the stored password, and `erase` replaces
-        // it — the state a real store leaves behind after a rejection.
+        // Mimics a real store after a rejection: `erase` overwrites the password.
         let helper = format!(
             "!f() {{ if [ \"$1\" = erase ]; then echo second > {}; \
              else echo username=alice; echo password=$(cat {}); fi; }}; f",
@@ -1656,9 +1480,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let first = out.path().join("first-ran");
         let second = out.path().join("second-ran");
-        // The helper values are quoted in the file: libgit2 truncates an
-        // unquoted value at `;`, so the shell one-liners must be quoted to
-        // survive the round trip (as `set_str` would do).
+        // Quoted: libgit2 truncates unquoted config values at `;`.
         let raw = format!(
             "[credential]\n\thelper = \"!f() {{ touch {first}; exit 1; }}; f\"\n\
              \thelper = \"!f() {{ touch {second}; }}; f\"\n",
@@ -2026,7 +1848,6 @@ mod tests {
             lookup_hostkey(&entries, "example.com", b"the key"),
             HostkeyVerdict::Match
         );
-        // Matching is case-insensitive, as OpenSSH does it.
         assert_eq!(
             lookup_hostkey(&entries, "EXAMPLE.COM", b"the key"),
             HostkeyVerdict::Match
@@ -2044,8 +1865,7 @@ mod tests {
             HostkeyVerdict::Unknown
         );
 
-        // A salt that is not 20 bytes never matches, as OpenSSH's
-        // `extract_salt` requires.
+        // OpenSSH's `extract_salt` requires a 20-byte salt.
         let short_salt = base64_encode(&[0u8; 19]);
         assert!(!host_matches(
             &format!("|1|{short_salt}|nnUK16ANsXd3hL31YfAkGOluSjU="),
@@ -2060,7 +1880,6 @@ mod tests {
         assert!(pattern_matches_list("example.com", "example.com"));
         assert!(pattern_matches_list("www?.example.com", "www1.example.com"));
         assert!(!pattern_matches_list("www?.example.com", "www.example.com"));
-        // A negated pattern beats a positive one, as in OpenSSH.
         assert!(!pattern_matches_list(
             "!bad.example.com,*.example.com",
             "bad.example.com"
@@ -2069,7 +1888,6 @@ mod tests {
             "!bad.example.com,*.example.com",
             "good.example.com"
         ));
-        // Case-insensitive, and port entries match hostname-blind.
         assert!(pattern_matches_list("EXAMPLE.COM", "example.com"));
         assert!(pattern_matches_list("[example.com]:2222", "example.com"));
     }
