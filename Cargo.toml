@@ -8,9 +8,10 @@ name = "gk"
 path = "src/main.rs"
 
 [dependencies]
+color-eyre = "0.6"
 console = "0.16"
 ctrlc = "3"
-defcmd = "0.2.1"
+defcmd = { version = "0.3.0", features = ["color-eyre"] }
 dialoguer = "0.12"
 git2 = { version = "0.21.0", features = ["https", "ssh"] }
 octocrab = { version = "0.55", default-features = false, features = ["default-client", "rustls", "rustls-ring"] }
