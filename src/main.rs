@@ -41,7 +41,7 @@ fn status(
             let commit = commit?;
             println!(
                 "{}: {}",
-                color::yellow(commit.as_object().short_id()?.as_str()?),
+                color::commit(commit.as_object().short_id()?.as_str()?),
                 commit.summary()?.unwrap_or_default()
             );
         }
@@ -276,8 +276,9 @@ fn cherry_pick(
         worktree.push(&push_remote, force)?;
         let suffix = if force { " (force)" } else { "" };
         println!(
-            "{}",
-            color::green(format!("pushed {branch} to {push_remote}{suffix}"))
+            "pushed {} to {}{suffix}",
+            color::branch(&branch),
+            color::remote(&push_remote)
         );
     }
     Ok(())
@@ -313,8 +314,9 @@ fn push(
     worktree.push(&remote, force)?;
     let suffix = if force { " (force)" } else { "" };
     println!(
-        "{}",
-        color::green(format!("pushed {branch} to {remote}{suffix}"))
+        "pushed {} to {}{suffix}",
+        color::branch(&branch),
+        color::remote(&remote)
     );
     Ok(())
 }
@@ -376,7 +378,7 @@ fn remove(
             } else {
                 err.message().to_string()
             };
-            failed.push(format!("{}: {detail}", color::bold_stderr(&name)));
+            failed.push(format!("{}: {detail}", color::branch_stderr(&name)));
         }
     }
     if !failed.is_empty() {
@@ -446,14 +448,19 @@ fn update(
     };
 
     match outcome.pull {
-        PullOutcome::UpToDate => println!("{}", color::cyan("already up to date")),
+        PullOutcome::UpToDate => println!("already up to date"),
         PullOutcome::Updated {
             branch,
             remote,
             skipped_commits,
             dropped_commits,
         } => {
-            let mut line = format!("updated {branch} from {remote}/{branch}");
+            let mut line = format!(
+                "updated {} from {}/{}",
+                color::branch(&branch),
+                color::remote(&remote),
+                color::branch(&branch)
+            );
             let mut notes: Vec<String> = Vec::new();
             if skipped_commits > 0 {
                 let plural = if skipped_commits == 1 {
@@ -476,17 +483,17 @@ fn update(
             if !notes.is_empty() {
                 line.push_str(&format!(" ({})", notes.join(", ")));
             }
-            println!("{}", color::green(line));
+            println!("{line}");
         }
     }
     for name in &outcome.updated {
-        println!("{}", color::green(format!("updated {name}")));
+        println!("updated {}", color::branch(name));
     }
     for name in &outcome.up_to_date {
-        println!("{}", color::cyan(format!("{name} already up to date")));
+        println!("{} already up to date", color::branch(name));
     }
     for name in &outcome.pruned {
-        println!("{}", color::green(format!("pruned {name}")));
+        println!("pruned {}", color::branch(name));
     }
 
     let mut push_failed: Vec<String> = Vec::new();
@@ -504,11 +511,12 @@ fn update(
             });
             match result {
                 Ok(push_remote) => println!(
-                    "{}",
-                    color::green(format!("pushed {name} to {push_remote} (force)"))
+                    "pushed {} to {} (force)",
+                    color::branch(name),
+                    color::remote(&push_remote)
                 ),
                 Err(err) => {
-                    push_failed.push(format!("{}: {}", color::bold_stderr(name), err.message()))
+                    push_failed.push(format!("{}: {}", color::branch_stderr(name), err.message()))
                 }
             }
         }
@@ -523,7 +531,7 @@ fn update(
         let failed: Vec<String> = outcome
             .failed
             .iter()
-            .map(|(name, err)| format!("{}: {}", color::bold_stderr(name), err.message()))
+            .map(|(name, err)| format!("{}: {}", color::branch_stderr(name), err.message()))
             .collect();
         problems.push(format!(
             "{} of {total} branch(es) failed to update:\n{}",
@@ -597,11 +605,19 @@ fn reparent(
     };
 
     let outcome = repo.reparent(&branch, onto.as_deref(), no_update)?;
-    let parent = outcome.parent.as_deref().unwrap_or("the default branch");
-    println!(
-        "{}",
-        color::green(format!("reparented {branch} onto {parent}"))
-    );
+    // The fallback is a phrase, not a branch name, so only a recorded parent
+    // gets the branch styling.
+    match outcome.parent.as_deref() {
+        Some(parent) => println!(
+            "reparented {} onto {}",
+            color::branch(&branch),
+            color::branch(parent)
+        ),
+        None => println!(
+            "reparented {} onto the default branch",
+            color::branch(&branch)
+        ),
+    }
 
     // The rewrite makes the remote copies stale, so the push is a --force-with-lease.
     if push {
@@ -613,8 +629,9 @@ fn reparent(
             };
             worktree.push(&push_remote, true)?;
             println!(
-                "{}",
-                color::green(format!("pushed {rebuilt} to {push_remote} (force)"))
+                "pushed {} to {} (force)",
+                color::branch(rebuilt),
+                color::remote(&push_remote)
             );
         }
     }
@@ -727,7 +744,7 @@ fn header(id: Option<&str>, name: &str, notes: &[Note]) -> String {
         Some(id) => format!("{} · ", color::dim(id)),
         None => String::new(),
     };
-    let mut header = format!("==== {prefix}{}", color::bold(name));
+    let mut header = format!("==== {prefix}{}", color::branch(name));
     if !notes.is_empty() {
         let notes = notes
             .iter()
@@ -1001,7 +1018,7 @@ fn prompt_drop_conflict(
 ) -> Result<bool, git2::Error> {
     eprintln!(
         "rebasing {} conflicts\n  summary: {}\n  paths: {}",
-        conflict.commit,
+        color::commit_stderr(&conflict.commit),
         conflict.summary,
         conflict.paths.join(", ")
     );
@@ -1011,7 +1028,10 @@ fn prompt_drop_conflict(
         if cancelled() {
             return Ok(false);
         }
-        eprintln!("Drop {} and continue the update? [y/N/d]", conflict.commit);
+        eprintln!(
+            "Drop {} and continue the update? [y/N/d]",
+            color::commit_stderr(&conflict.commit)
+        );
         eprintln!("  y  drop it and continue");
         eprintln!("  N  stop the update");
         eprintln!("  d  show the conflict, then ask again");
@@ -1044,7 +1064,11 @@ fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(),
         let old_tree = commit.parent(0)?.tree()?;
         repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)?
     };
-    println!("--- {} {}", conflict.commit, conflict.summary);
+    println!(
+        "--- {} {}",
+        color::commit(&conflict.commit),
+        conflict.summary
+    );
     // git2's print writes nothing unless the callback writes it.
     diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
         let origin = line.origin();
