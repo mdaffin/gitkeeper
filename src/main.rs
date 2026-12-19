@@ -748,10 +748,10 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
 
     let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
     for &i in &managed {
-        if let Some(parent) = metas[i].parent {
-            if managed_names.contains(parent) {
-                children.entry(parent).or_default().push(i);
-            }
+        if let Some(parent) = metas[i].parent
+            && managed_names.contains(parent)
+        {
+            children.entry(parent).or_default().push(i);
         }
     }
     for kids in children.values_mut() {
@@ -799,7 +799,7 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
     for &root in &roots {
         if children
             .get(metas[root].name)
-            .map_or(true, |kids| kids.is_empty())
+            .is_none_or(|kids| kids.is_empty())
         {
             // A solo root consumes no stack letter.
             continue;

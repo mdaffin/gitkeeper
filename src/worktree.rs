@@ -369,7 +369,7 @@ fn remove_config_section_header(repo: &Repository, branch: &str) -> Result<()> {
         if end > 0 && line[end - 1] == b'\n' {
             end -= 1;
         }
-        if &line[..end] != header {
+        if line[..end] != header {
             cleaned.extend_from_slice(line);
         }
     }
