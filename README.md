@@ -17,8 +17,9 @@ different area to fix a bug or create a hotfix.
 ## Requirements
 
 - [git](https://git-scm.com/)
-- [gh](https://cli.github.com/) and a login (`gh auth login`) — only if you use the
-  PR features. `gk status` and basic branch management work without it.
+- A GitHub personal access token in the `GITHUB_TOKEN` or `GH_TOKEN` environment
+  variable — only if you use the PR features. `gk status` and basic branch
+  management work without it.
 
 ## Install
 
@@ -121,7 +122,7 @@ interactive list so you can pick which ones to include.
 | `--branch`        | `-b`  | The branch to cherry-pick onto. Prompted for if omitted.                                                                                                                                 |
 | `--remote`        | `-r`  | The remote to list commits against, base a new branch on, and push to. Defaults to the repo's default remote for the list and branch creation, and the branch's own remote for the push. |
 | `--create-branch` | `-c`  | Create the branch and its worktree before the cherry-pick.                                                                                                                               |
-| `--from`          | `-F`  | Base the new branch on this one, enabling stacked PRs in `gh`.                                                                                                                           |
+| `--from`          | `-F`  | Base the new branch on this one, enabling stacked PRs.                                                                                                                                   |
 | `--push`          | `-p`  | Push the branch to the remote.                                                                                                                                                           |
 | `--pr`            |       | Push the branch and create a GitHub PR.                                                                                                                                                  |
 | `--draft`         |       | Create the GitHub PR as a draft.                                                                                                                                                         |
