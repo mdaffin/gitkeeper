@@ -17,8 +17,9 @@ different area to fix a bug or create a hotfix.
 ## Requirements
 
 - [git](https://git-scm.com/)
-- A GitHub personal access token in the `GITHUB_TOKEN` or `GH_TOKEN` environment
-  variable — only if you use the PR features. `gk status` and basic branch
+- GitHub access — only if you use the PR features. `gk auth login` signs you in
+  through the browser, or a personal access token in the `GITHUB_TOKEN` or
+  `GH_TOKEN` environment variable works. `gk status` and basic branch
   management work without it.
 
 ## Install

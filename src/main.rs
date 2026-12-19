@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::process::{Command, ExitCode};
 
-use color_eyre::eyre::{self, Report};
+use color_eyre::eyre::{self, ContextCompat, Report, bail};
 use console::{Key, Term};
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
@@ -659,7 +659,6 @@ fn run_in(
     })
 }
 
-#[allow(unused)]
 /// Push a branch that is managed by gitkeeper and create a github pr for it
 #[command]
 fn pr(
@@ -683,10 +682,99 @@ fn pr(
     no_web: bool,
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
-    unimplemented!(
-        "gk pr: GitHub pull-request support is not yet implemented; the whole command is deferred, including --base, --draft, --no-web, --remote, and --force-with-lease"
-    );
+    let branch = match branch {
+        Some(branch) => branch,
+        None => match prompt_branch(&repo, "pr")? {
+            Some(branch) => branch,
+            None => return Ok(()),
+        },
+    };
+    let worktree = repo.worktree_for_branch(&branch)?;
+    let remote = match remote {
+        Some(remote) => remote,
+        None => worktree.default_remote()?,
+    };
+    let gh_repo = github::parse_remote(&worktree.remote_url(&remote)?)?;
+
+    // The PR targets --base, else the branch's parent when it is stacked on
+    // one, else the remote's default branch.
+    let (base, stacked) = match &base {
+        Some(base) => (base.clone(), false),
+        None => match repo.parent(&branch)? {
+            Some(parent) => (parent, true),
+            None => (repo.default_branch(&remote)?, false),
+        },
+    };
+    if stacked {
+        // A stacked PR needs its base on GitHub: the parent branch pushed,
+        // and its own PR open.
+        let pushed = matches!(
+            repo.worktree_for_branch(&base)?.sync_status(&remote)?,
+            Some(state) if !matches!(state, BranchState::NotPushed)
+        );
+        if !pushed {
+            return Err(err_to_error(format!(
+                "the parent branch {base} is not pushed to {remote}; push it first with `gk push -b {base}`"
+            )));
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(err_to_error)?;
+    let url = runtime.block_on(async {
+        let crab = github::client().await?;
+        if stacked && !github::has_open_pr(&crab, &gh_repo, &base).await? {
+            bail!("the parent branch {base} has no open PR; open one first with `gk pr -b {base}`");
+        }
+        worktree.push(&remote, force)?;
+        let (title, body) = pr_title_and_body(&repo, &branch)?;
+        github::open_pr(
+            &crab,
+            &gh_repo,
+            &branch,
+            &base,
+            &title,
+            body.as_deref(),
+            draft,
+        )
+        .await
+    })?;
+    if !no_web {
+        github::open_browser(&url);
+    }
     Ok(())
+}
+
+/// The PR title and body from the branch's own commits: the first commit's
+/// subject titles the PR, the rest form its body, oldest first.
+fn pr_title_and_body(repo: &GitKeeper, branch: &str) -> Result<(String, Option<String>), Report> {
+    let head = format!("refs/heads/{branch}");
+    let from = repo
+        .base_commit(branch)?
+        .context("the branch has no recorded base commit")?
+        .to_string();
+    let commits: Vec<git2::Commit> = repo
+        .commits_in_range(&from, &head)?
+        .collect::<std::result::Result<_, _>>()?;
+    let Some(first) = commits.last() else {
+        return Err(eyre::eyre!(
+            "branch {branch} has no commits to open a PR for"
+        ));
+    };
+    let title = first.summary()?.unwrap_or_default().to_string();
+    let body: Vec<String> = commits[..commits.len() - 1]
+        .iter()
+        .rev()
+        .filter_map(|commit| commit.summary().ok().flatten().map(str::to_string))
+        .collect();
+    let body = if body.is_empty() {
+        None
+    } else {
+        Some(body.join("\n"))
+    };
+    Ok((title, body))
 }
 
 #[allow(unused)]
