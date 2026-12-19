@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct TestRepo {
+    #[expect(dead_code, reason = "held for its Drop")]
     tmp: tempfile::TempDir,
     path: PathBuf,
     origins: Vec<tempfile::TempDir>,

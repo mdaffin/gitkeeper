@@ -107,7 +107,7 @@ fn assert_contains(haystack: &str, needle: &str, context: &str) {
 #[test]
 fn update_reports_when_everything_is_up_to_date() {
     let repo = Repo::new();
-    let (ok, stdout, stderr) = repo.gk(&["create", "A"]);
+    let (ok, _, stderr) = repo.gk(&["create", "A"]);
     assert!(ok, "gk create failed: {stderr}");
 
     let (ok, stdout, stderr) = repo.gk(&["update"]);
@@ -281,7 +281,7 @@ fn update_names_the_branch_when_the_pull_conflicts() {
     git(&["push", "-q", "origin", "main"]);
     repo.git(&["fetch", "-q", "origin"]);
 
-    let (ok, stdout, stderr) = repo.gk(&["update"]);
+    let (ok, _, stderr) = repo.gk(&["update"]);
     assert!(!ok, "gk update should fail");
     assert_contains(&stderr, "cannot pull main", "the error names the branch");
     assert_contains(&stderr, "x.txt", "the error names the conflicting path");

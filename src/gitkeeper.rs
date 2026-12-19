@@ -12,6 +12,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+type ConflictHandler<'a> = dyn FnMut(&PullConflict) -> Result<bool> + 'a;
+
 /// Handle to a git repository and its gitkeeper-managed worktrees.
 pub struct GitKeeper {
     inner: Repository,
@@ -912,7 +914,7 @@ impl GitKeeper {
     pub fn pull(
         &mut self,
         remote: &str,
-        mut on_conflict: Option<&mut dyn FnMut(&PullConflict) -> Result<bool>>,
+        mut on_conflict: Option<&mut ConflictHandler<'_>>,
     ) -> Result<PullOutcome> {
         let head = self.inner.head().map_err(|err| pull_error(None, err))?;
         if !head.is_branch() {
@@ -1185,7 +1187,7 @@ impl GitKeeper {
         branches: &[String],
         force: bool,
         prune: bool,
-        on_conflict: Option<&mut dyn FnMut(&PullConflict) -> Result<bool>>,
+        on_conflict: Option<&mut ConflictHandler<'_>>,
     ) -> Result<UpdateOutcome> {
         let remote_name = match remote {
             Some(remote) => remote.to_string(),
@@ -1415,7 +1417,7 @@ thread_local! {
     /// Test-only cancellation flag: a cancel test arms it for its own thread,
     /// so it does not race with the pull/update calls of tests running in
     /// parallel.
-    static CANCELLED_THIS_THREAD: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static CANCELLED_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test-only: make [`cancelled`] report `true` on this thread until the
