@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::process::{Command, ExitCode};
 
+use color_eyre::eyre::{self, Report};
 use console::{Key, Term};
 use defcmd::command;
 use dialoguer::{Input, MultiSelect, Select};
@@ -382,17 +383,12 @@ fn remove(
         }
     }
     if !failed.is_empty() {
-        return Err(git2::Error::new(
-            git2::ErrorCode::GenericError,
-            git2::ErrorClass::Worktree,
-            format!(
-                "{} of {} worktree(s) failed to remove:\n{}",
-                failed.len(),
-                targets.len(),
-                failed.join("\n")
-            ),
-        )
-        .into());
+        return Err(err_to_error(format!(
+            "{} of {} worktree(s) failed to remove:\n{}",
+            failed.len(),
+            targets.len(),
+            failed.join("\n")
+        )));
     }
     Ok(())
 }
@@ -547,12 +543,7 @@ fn update(
         ));
     }
     if !problems.is_empty() {
-        return Err(git2::Error::new(
-            git2::ErrorCode::GenericError,
-            git2::ErrorClass::Worktree,
-            problems.join("\n"),
-        )
-        .into());
+        return Err(err_to_error(problems.join("\n")));
     }
     Ok(())
 }
@@ -1120,12 +1111,7 @@ fn print_conflict_hunks(repo: &git2::Repository, path: &str) {
 }
 
 fn err_to_error<E: std::fmt::Display>(err: E) -> Error {
-    git2::Error::new(
-        git2::ErrorCode::GenericError,
-        git2::ErrorClass::Os,
-        err.to_string(),
-    )
-    .into()
+    Error(eyre::eyre!("{err}"))
 }
 
 /// `selected` indexes a newest-first list; return the picked items oldest-first.
@@ -1173,26 +1159,21 @@ fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -
     ordered
 }
 
-/// Rendered as git2's plain message: its `Display` appends `; class=…; code=…`
-/// trivia that says nothing to the user.
-#[derive(Debug)]
-struct Error(git2::Error);
+/// The CLI's error: a color-eyre report, rendered through the hook defcmd's
+/// `color-eyre` feature installs. A git2 failure enters as its message alone:
+/// git2's `Display` appends `; class=…; code=…` trivia that says nothing to
+/// the user.
+struct Error(Report);
 
-impl std::fmt::Display for Error {
+impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.message())
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        self.0.fmt(f)
     }
 }
 
 impl From<git2::Error> for Error {
     fn from(error: git2::Error) -> Self {
-        Error(error)
+        Error(eyre::eyre!("{}", error.message()))
     }
 }
 
