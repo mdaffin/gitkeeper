@@ -8,43 +8,36 @@ use crate::{BranchState, Result, branch_state, default_remote, porcelain_status_
 use git2::Repository;
 use std::path::{Path, PathBuf};
 
-/// A gitkeeper-managed worktree: the [`git2::Worktree`] and the
-/// repository checked out in it.
+/// A gitkeeper-managed worktree: the [`git2::Worktree`] checked out in it.
 pub struct Worktree {
     worktree: git2::Worktree,
     repo: git2::Repository,
 }
 
 impl Worktree {
-    /// Open the repository for the given worktree.
     pub(crate) fn open(worktree: git2::Worktree) -> Result<Worktree> {
         let repo = git2::Repository::open_from_worktree(&worktree)?;
         Ok(Worktree { repo, worktree })
     }
 
-    /// The name of the worktree, or `None` if it has no name.
     pub fn name(&self) -> Result<Option<&str>> {
         self.worktree.name()
     }
 
-    /// The path to the worktree.
     pub fn path(&self) -> &Path {
         self.worktree.path()
     }
 
-    /// The branch the worktree has checked out.
-    ///
-    /// Fails when the worktree is on a detached `HEAD`, which has no local
-    /// branch.
+    /// The branch the worktree has checked out. Fails when the worktree is on
+    /// a detached `HEAD`, which has no local branch.
     pub fn branch(&self) -> Result<git2::Branch<'_>> {
         self.repo
             .find_branch(self.repo.head()?.shorthand()?, git2::BranchType::Local)
     }
 
     /// Whether the worktree has uncommitted changes or untracked files — the
-    /// equivalent of `git status --porcelain` being non-empty.
-    ///
-    /// Ignored files do not count, just as `git status` does not list them.
+    /// equivalent of `git status --porcelain` being non-empty. Ignored files
+    /// do not count.
     pub fn is_dirty(&self) -> Result<bool> {
         Ok(!self
             .repo
@@ -54,10 +47,8 @@ impl Worktree {
 
     /// Stash the worktree's uncommitted tracked changes — the autostash step
     /// of the reparent rebuild, which matches [`crate::GitKeeper::pull`]'s —
-    /// and report whether anything was stashed.
-    ///
-    /// Only tracked changes count: untracked and ignored files are left in
-    /// place, matching the check `pull`'s autostash uses.
+    /// and report whether anything was stashed. Only tracked changes count:
+    /// untracked and ignored files are left in place.
     pub(crate) fn stash_tracked_changes(&mut self) -> Result<bool> {
         let keep = git2::Status::WT_NEW.union(git2::Status::IGNORED);
         let dirty = self
@@ -75,10 +66,9 @@ impl Worktree {
     /// of the autostash. Fails when the stashed changes conflict with the
     /// current working tree, leaving the stash in the stash list.
     ///
-    /// libgit2's `stash_pop` drops the stash even when the apply conflicts —
-    /// it checks the conflict markers out and reports success — so the apply
-    /// and the drop are split here: the stash is only dropped once the apply
-    /// is clean, and a conflict leaves it recoverable from the stash list.
+    /// libgit2's `stash_pop` drops the stash even when the apply conflicts,
+    /// so the apply and the drop are split: a conflict leaves the stash
+    /// recoverable.
     pub(crate) fn stash_pop(&mut self) -> Result<()> {
         self.repo.stash_apply(0, None)?;
         if self.repo.index()?.has_conflicts() {
@@ -92,16 +82,12 @@ impl Worktree {
     }
 
     /// How the branch this worktree is checked out on compares with its copy
-    /// on `remote`.
-    ///
-    /// `None` when the worktree is on a detached `HEAD` (there is no branch to
-    /// compare), otherwise the same states as [`crate::GitKeeper::sync_status`].
+    /// on `remote`. `None` when the worktree is on a detached `HEAD`.
     pub fn sync_status(&self, remote: &str) -> Result<Option<BranchState>> {
         let branch = match self.branch() {
             // `name()` borrows the temporary branch, so convert to an owned
             // String inside the arm.
             Ok(branch) => branch.name()?.map(str::to_string),
-            // A detached worktree has no branch to compare.
             Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
@@ -114,17 +100,13 @@ impl Worktree {
     /// The default remote for the branch this worktree has checked out.
     ///
     /// Considers the branch's upstream (`branch.<name>.remote`) first, then
-    /// `remote.pushDefault`, a remote with a `refs/remotes/<name>/HEAD` ref
-    /// (set by `git clone` or `git remote set-head`), and the sole remote
-    /// when there is exactly one. Fails with [`git2::ErrorCode::NotFound`]
-    /// when none applies.
-    ///
-    /// A detached worktree has no branch, so the lookup starts from the
-    /// repository-level signals.
+    /// `remote.pushDefault`, a remote with a `refs/remotes/<name>/HEAD` ref,
+    /// and the sole remote when there is exactly one. Fails with
+    /// [`git2::ErrorCode::NotFound`] when none applies. A detached worktree
+    /// starts from the repository-level signals.
     pub fn default_remote(&self) -> Result<String> {
         let branch = match self.branch() {
             Ok(branch) => branch.name()?.map(str::to_string),
-            // A detached (or unborn) worktree has no branch to look up.
             Err(err)
                 if matches!(
                     err.code(),
@@ -139,15 +121,13 @@ impl Worktree {
     }
 
     /// Push this worktree's branch to `remote`, setting it as the branch's
-    /// upstream — the equivalent of `git push --set-upstream <remote> <branch>`.
+    /// upstream.
     ///
-    /// With `force`, the push behaves like `git push --force-with-lease`: it is
-    /// refused when the remote branch no longer matches the commit recorded in
-    /// `refs/remotes/{remote}/{branch}`. Without `force`, the server rejects
-    /// any push that would clobber newer commits.
+    /// With `force`, the push behaves like `git push --force-with-lease`: it
+    /// is refused when the remote branch no longer matches the commit
+    /// recorded in `refs/remotes/{remote}/{branch}`.
     ///
-    /// Pushes the branch the worktree is checked out on; a detached worktree has
-    /// no branch and so cannot be pushed.
+    /// A detached worktree has no branch and cannot be pushed.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -229,17 +209,14 @@ impl Worktree {
 
     /// Cherry-pick the given commits onto this worktree, in the order given.
     ///
-    /// Each commit is applied to the worktree and then committed on top of
-    /// the current `HEAD`, reusing the commit's original message and author;
-    /// the committer is taken from the environment. A pick that results in
-    /// no changes (e.g. the commit is already applied) is skipped rather than
-    /// creating an empty commit.
+    /// Each commit keeps its original message and author; the committer comes
+    /// from the environment. A pick that results in no changes (already
+    /// applied) is skipped rather than creating an empty commit.
     ///
     /// Returns the ids of the new commits, in the order they were created.
     /// A pick that conflicts is an error naming the commit and the conflicting
-    /// paths. When a pick fails, the branch, index, and working tree are
-    /// restored to their state before the call, discarding the picks already
-    /// made, and the original error is returned.
+    /// paths; the branch, index, and working tree are then restored to their
+    /// state before the call.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -270,7 +247,7 @@ impl Worktree {
                 if index.has_conflicts() {
                     // libgit2's cherrypick leaves the index conflicted and
                     // reports success; write_tree would then refuse with a
-                    // boilerplate message naming neither commit nor paths.
+                    // boilerplate message.
                     let mut paths: Vec<String> = Vec::new();
                     for conflict in index.conflicts()? {
                         let conflict = conflict?;
@@ -296,7 +273,6 @@ impl Worktree {
                 }
                 let tree_id = index.write_tree()?;
                 if tree_id == head.tree()?.id() {
-                    // Already applied, so skip rather than make an empty commit.
                     continue;
                 }
 
@@ -317,8 +293,7 @@ impl Worktree {
         })();
 
         // libgit2's cherrypick leaves CHERRY_PICK_HEAD and MERGE_MSG behind
-        // after a successful pick; clear them so the worktree does not look
-        // like a cherry-pick is in progress.
+        // after a successful pick.
         let _ = self.repo.cleanup_state();
 
         match result {
@@ -336,9 +311,7 @@ impl Worktree {
     }
 
     /// Reset this worktree's branch to point at `reference` and restore the
-    /// index and working tree to match it — the equivalent of
-    /// `git reset --hard <ref>`.
-    ///
+    /// index and working tree to match it — `git reset --hard <ref>`.
     /// Untracked and ignored files are left alone.
     pub fn hard_reset_to(&self, reference: &str) -> Result<()> {
         let commit = self.repo.revparse_single(reference)?.peel_to_commit()?;
@@ -380,19 +353,13 @@ impl Worktree {
 }
 
 /// Remove the `[branch "<branch>"]` section header from the repository's
-/// config file.
-///
-/// [`git2::Branch::delete`] removes the section's keys, but libgit2's config
-/// writer keeps the section header line when its last key goes, and libgit2
-/// has no API to remove a section header
-/// (<https://github.com/libgit2/libgit2/issues/5901>); git's writer drops
-/// empty sections, so `git branch -D` leaves nothing behind. Only the header
-/// line exactly as git and libgit2 write it is removed — a hand-edited header
-/// in another spelling is left alone.
+/// config file. libgit2's config writer keeps the header line when its last
+/// key goes and has no API to remove one
+/// (<https://github.com/libgit2/libgit2/issues/5901>); only the header line
+/// exactly as git and libgit2 write it is removed.
 fn remove_config_section_header(repo: &Repository, branch: &str) -> Result<()> {
     let path = repo.commondir().join("config");
     let Ok(contents) = std::fs::read(&path) else {
-        // No config file: no section to remove.
         return Ok(());
     };
     let header = config_section_header(branch);
@@ -412,8 +379,6 @@ fn remove_config_section_header(repo: &Repository, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// The config file line of the `[branch "<branch>"]` section header, as git
-/// and libgit2 write it: the subsection quoted, `"` and `\` escaped.
 fn config_section_header(branch: &str) -> Vec<u8> {
     let mut header = Vec::with_capacity(branch.len() + 16);
     header.extend_from_slice(b"[branch \"");
@@ -437,10 +402,8 @@ impl std::fmt::Debug for Worktree {
 }
 
 /// [`Iterator`] over the gitkeeper-managed worktrees of a repository,
-/// produced by [`crate::GitKeeper::managed_worktrees`].
-///
-/// Yields one [`Worktree`] per item (wrapped in `Result`); worktrees
-/// outside the data dir are skipped.
+/// produced by [`crate::GitKeeper::managed_worktrees`]. Worktrees outside the
+/// data dir are skipped.
 pub struct ManagedWorktrees<'repo> {
     repo: &'repo Repository,
     data_dir: PathBuf,
@@ -450,8 +413,6 @@ pub struct ManagedWorktrees<'repo> {
 }
 
 impl<'repo> ManagedWorktrees<'repo> {
-    /// Build the iterator over the managed worktrees of `repo`, from its
-    /// worktree list `names`; worktrees outside `data_dir` are skipped.
     pub(crate) fn new(
         repo: &'repo Repository,
         data_dir: PathBuf,
@@ -668,9 +629,6 @@ mod worktree_tests {
         );
     }
 
-    // `Branch::delete` removes the section's keys, but libgit2's config
-    // writer keeps the section header line when its last key goes — which is
-    // why `Worktree::remove` removes the orphaned header itself.
     #[test]
     fn branch_delete_removes_the_config_keys_but_keeps_the_section_header() {
         let repo = TestRepo::new("main");
@@ -1540,8 +1498,6 @@ mod cherry_pick_tests {
 
         let a = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let b = repo.git_stdout(&["rev-parse", "HEAD"]);
-        // The conflict must fail the run and say which commit and paths
-        // conflicted; the rollback below only makes sense if the run failed.
         let err = worktree.cherry_pick([&a, &b]).unwrap_err();
         assert!(
             err.message().contains("x.txt"),

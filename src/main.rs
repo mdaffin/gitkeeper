@@ -1,7 +1,5 @@
-//! Port of the `./gk` Nushell script: every `#[command]` function is a subcommand whose
-//! signature is the command line, so the CLI shape matches `gk`. The script's `main <name>`
-//! defs become subcommands of defcmd's root `main`: `fn cherry_pick` is invoked as
-//! `gk cherry-pick`.
+//! Port of the `./gk` Nushell script: every `#[command]` function is a subcommand
+//! whose signature is the command line, so the CLI shape matches `gk`.
 #![warn(missing_docs)]
 
 use std::collections::{HashMap, HashSet};
@@ -51,7 +49,6 @@ fn status(
     }
 
     let repo = GitKeeper::discover(".")?;
-    // The remote for the main section: what was given, or the repo's default.
     let main_remote = match &remote {
         Some(remote) => remote.clone(),
         None => repo.default_remote()?,
@@ -66,32 +63,25 @@ fn status(
 
     // TODO fetch PR status and other branch details
 
-    // Gather every managed worktree into a section before printing anything:
-    // the stack layout needs the whole parent/child picture, not the
-    // iteration order the worktrees happen to come in.
+    // Stack layout needs the whole parent/child picture, not the worktrees'
+    // iteration order.
     let mut sections: Vec<StatusSection> = Vec::new();
     for worktree in repo.managed_worktrees()? {
         let worktree = worktree?;
         let worktree_name = worktree.name()?.unwrap_or_default();
         let worktree_remote = match &remote {
             Some(remote) => remote.clone(),
-            // Without an explicit remote, compare against the worktree's own
-            // branch remote, the same remote `gk push` would push to.
             None => worktree.default_remote()?,
         };
-        // The checked-out branch, if any; a detached HEAD has none.
         let branch = match worktree.branch() {
             Ok(branch) => branch.name()?.map(str::to_string),
             Err(err) if err.code() == git2::ErrorCode::NotFound => None,
             Err(err) => return Err(err.into()),
         };
-        // The branch this one is stacked on, if any.
         let parent = match &branch {
             Some(branch) => repo.parent(branch)?,
             None => None,
         };
-        // Show only the branch's own commits: from its recorded base commit
-        // to its head, or the remote head without one.
         let base = match &branch {
             Some(branch) => repo.base_commit(branch)?,
             None => None,
@@ -106,9 +96,6 @@ fn status(
             true,
         );
         sections.push(StatusSection {
-            // A stacked branch shows under its branch name, matching what
-            // `git branch` lists; a detached worktree has no branch, so it
-            // keeps its worktree name.
             name: branch.clone().unwrap_or_else(|| worktree_name.to_string()),
             parent,
             managed: branch.is_some(),
@@ -118,8 +105,6 @@ fn status(
         });
     }
 
-    // Order the sections into stacks and solos, then print each under a blank
-    // line.
     let metas: Vec<SectionMeta> = sections
         .iter()
         .map(|section| SectionMeta {
@@ -192,8 +177,6 @@ fn cherry_pick(
 
     let repo = GitKeeper::discover(".")?;
 
-    // Resolve the target branch. Without `-b`: create a new one (typed name)
-    // when `--create-branch` is set, otherwise pick an existing managed branch.
     let branch = match branch {
         Some(branch) => branch,
         None => {
@@ -209,20 +192,12 @@ fn cherry_pick(
         }
     };
 
-    // Acquire the worktree: create the branch + worktree (base = `--from`,
-    // else the `-r` remote's default branch, else the default remote's) when
-    // `--create-branch` is set, otherwise use the existing managed worktree.
-    // `--force` applies to both paths: it recreates an existing branch on
-    // create, and pushes with `--force-with-lease` below.
     let worktree = if create_branch {
         repo.create(&branch, from.as_deref(), remote.as_deref(), force)?
     } else {
         repo.worktree_for_branch(&branch)?
     };
 
-    // When no commits are given, list the commits on the current branch that are
-    // ahead of the default branch of the `-r` remote — or of the repo's default
-    // remote when none is given — and let the user choose which to pick.
     let commits = if commits.is_empty() {
         let list_remote = match &remote {
             Some(remote) => remote.clone(),
@@ -254,14 +229,11 @@ fn cherry_pick(
         let selected = match selected {
             Some(selected) if !selected.is_empty() => selected,
             _ => {
-                // The user cancelled (Esc/q) or selected nothing.
                 println!("No commits selected.");
                 return Ok(());
             }
         };
 
-        // The list is newest-first, so apply the selection in chronological
-        // (oldest-first) order.
         let ids = commits
             .iter()
             .map(|commit| commit.id().to_string())
@@ -273,9 +245,6 @@ fn cherry_pick(
 
     worktree.cherry_pick(&commits)?;
 
-    // Push the branch when asked, to the `-r` remote or to the worktree
-    // branch's own default remote: `--force` makes the push a
-    // `--force-with-lease`, matching the create path above.
     if push {
         let push_remote = match &remote {
             Some(remote) => remote.clone(),
@@ -314,8 +283,6 @@ fn push(
         },
     };
     let worktree = repo.worktree_for_branch(&branch)?;
-    // The push target: what was given with `-r`, or the worktree branch's
-    // own default remote — the one the branch is pushed to without `-r`.
     let remote = match remote {
         Some(remote) => remote,
         None => worktree.default_remote()?,
@@ -364,8 +331,6 @@ fn remove(
     branch: Vec<String>,
 ) -> Result<(), Error> {
     let repo = GitKeeper::discover(".")?;
-    // `--empty` adds every managed branch that holds no commits of its own
-    // to the set to remove; a branch named and empty is removed once.
     let mut targets = branch;
     if empty {
         for name in empty_branches(&repo)? {
@@ -374,8 +339,7 @@ fn remove(
             }
         }
     }
-    // Read each branch's recorded parent up front: the ordering needs them,
-    // and a config read failure must fail loudly rather than be swallowed.
+    // Read parents up front: the ordering closure below cannot propagate errors.
     let mut parents = std::collections::HashMap::new();
     for name in &targets {
         parents.insert(name.clone(), repo.parent(name)?);
@@ -393,8 +357,6 @@ fn remove(
         }
     }
     if !failed.is_empty() {
-        // The aggregate error carries every per-branch failure, so defcmd
-        // prints each one exactly once.
         return Err(git2::Error::new(
             git2::ErrorCode::GenericError,
             git2::ErrorClass::Worktree,
@@ -446,16 +408,11 @@ fn update(
         );
     }
     let mut repo = GitKeeper::discover(".")?;
-    // Ctrl+C cancels the update at its next safe point, restoring the
-    // repository, instead of killing the process mid-operation.
     cancel_update_on_ctrl_c();
-    // On a terminal, offer to drop a commit that conflicts and continue;
-    // anywhere else — or with prompting disabled — the pull fails with the
-    // conflict named, as before.
     let prompt = std::io::stdin().is_terminal() && !prompt_disabled()?;
     let outcome = if prompt {
-        // The handler shows conflict details, so it needs its own handle:
-        // `repo` is borrowed mutably by `update`.
+        // The handler needs its own repo handle: `repo` is borrowed
+        // mutably by `update`.
         let detail_repo = git2::Repository::discover(".")?;
         let mut handler = move |conflict: &PullConflict| -> Result<bool, git2::Error> {
             prompt_drop_conflict(&detail_repo, conflict)
@@ -623,9 +580,7 @@ fn reparent(
         color::green(format!("reparented {branch} onto {parent}"))
     );
 
-    // Push the rebuilt branches when asked: the rewrite makes the remote
-    // copies stale, so the push is a --force-with-lease. `-r` overrides the
-    // target; otherwise each branch is pushed to its own default remote.
+    // The rewrite makes the remote copies stale, so the push is a --force-with-lease.
     if push {
         for rebuilt in &outcome.rebuilt {
             let worktree = repo.worktree_for_branch(rebuilt)?;
@@ -661,10 +616,7 @@ fn run_in(
     let repo = GitKeeper::discover(".")?;
     let worktree = repo.worktree_for_branch(&branch)?;
 
-    // Run the command with the worktree as the working directory, so it acts
-    // on the branch's checkout just as `git -C <worktree>` would for git, and
-    // pass its exit code through so callers can tell success from failure. A
-    // command killed by a signal has no exit code, so that counts as failure.
+    // A command killed by a signal has no exit code; that counts as failure.
     let status = Command::new(command)
         .args(args)
         .current_dir(worktree.path())
@@ -676,7 +628,6 @@ fn run_in(
     })
 }
 
-// Deferred commands (not yet implemented).
 #[allow(unused)]
 /// Push a branch that is managed by gitkeeper and create a github pr for it
 #[command]
@@ -707,7 +658,6 @@ fn pr(
     Ok(())
 }
 
-// Deferred commands (not yet implemented).
 #[allow(unused)]
 /// Log in to GitHub for the PR features
 #[command("auth login")]
@@ -717,24 +667,17 @@ fn auth_login() -> Result<(), Error> {
     )
 }
 
-/// A short status note for a branch header: uncommitted changes, and how the
-/// branch sits against its remote copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Note {
-    /// The worktree has uncommitted changes or untracked files.
+    /// Includes untracked files.
     Dirty,
-    /// The branch has not been pushed to its remote.
     NotPushed,
-    /// The branch is fully in sync with its remote copy.
     Pushed,
-    /// The branch has local commits its remote copy does not have.
     Ahead(usize),
-    /// The branch's remote copy has commits it does not have.
     Behind(usize),
 }
 
 impl Note {
-    /// The note with its color: dirty red, out of sync yellow, in sync green.
     fn rendered(&self) -> String {
         let text = self.text();
         let styled = match self {
@@ -745,7 +688,6 @@ impl Note {
         styled.to_string()
     }
 
-    /// The note's text, e.g. `"ahead 1"`.
     fn text(&self) -> String {
         match self {
             Note::Dirty => "dirty".to_string(),
@@ -757,11 +699,6 @@ impl Note {
     }
 }
 
-/// A section header of the status output. A branch in a multi-branch stack gets
-/// its stack ID as a dim prefix between the `====` rails:
-/// `==== S1.1 · branch [note, ...] ====`. A solo branch and main have no ID:
-/// `==== branch [note, ...] ====`. The branch is bold and each note in its
-/// color.
 fn header(id: Option<&str>, name: &str, notes: &[Note]) -> String {
     let prefix = match id {
         Some(id) => format!("{} · ", color::dim(id)),
@@ -780,71 +717,35 @@ fn header(id: Option<&str>, name: &str, notes: &[Note]) -> String {
     header
 }
 
-/// One managed worktree's slice of the `status` output, gathered before the
-/// sections are ordered into stacks.
 struct StatusSection {
-    /// The name shown in the header: the checked-out branch name, or the
-    /// worktree name when the HEAD is detached and there is no branch.
     name: String,
-    /// The branch this one is stacked on, from `gk-parent`, if any.
     parent: Option<String>,
-    /// Whether the worktree has a checked-out branch. A detached HEAD does not,
-    /// so it carries no parent metadata and prints as a solo section.
     managed: bool,
-    /// The status notes for the header.
     notes: Vec<Note>,
-    /// The start of the commit range to show.
     from: String,
-    /// The ref whose commits are shown, `worktrees/<name>/HEAD`.
     head: String,
 }
 
-/// The stacking-relevant view of a [`StatusSection`], for [`plan_sections`].
 struct SectionMeta<'a> {
-    /// The section's displayed name: a branch name, or a worktree name.
     name: &'a str,
-    /// The recorded parent branch name, if any.
     parent: Option<&'a str>,
-    /// Whether this is a managed branch (has a branch) rather than a detached
-    /// worktree.
     managed: bool,
 }
 
-/// A section in the ordered `status` output: where it sits and its stack ID.
 struct Planned {
-    /// Index into the input sections this section prints.
     index: usize,
-    /// The stack ID (`a1`, `a2`, `a2a1`, …) for a branch in a multi-branch
-    /// stack, or `None` for a solo branch, a detached worktree, or main.
     id: Option<String>,
 }
 
-/// Order the status sections into stacks and solos.
-///
-/// A **stack root** is a managed branch with no recorded parent, or one whose
-/// recorded parent has no managed worktree; its subtree — the root plus every
-/// branch stacked on it, directly or transitively — is one **stack**. Stacks
-/// print depth-first, a branch's section after its parent's, with stacks and
-/// siblings sorted alphabetically by name. A stack of two or more branches gets
-/// lettered IDs: stacks are lettered `a`, `b`, … in root order (solos consume no
-/// letter) and the root is `<letter>1`; a branch's only child continues the stack
-/// by stepping the number up (`a1` → `a2`), while a branch with several children
-/// forks, each child opening a lettered lineage — `a2a1`, `a2b1`, … — numbered
-/// from 1. Solo branches (a root with no children) and detached worktrees get no
-/// ID.
-///
-/// Solos print before all stacks, keeping the lettered structure contiguous.
-///
-/// `gk-parent` metadata can in principle form a cycle; this never panics — the
-/// depth-first walk stops revisiting a branch, and any branch unreachable from a
-/// root (a cycle member) is broken out and printed as a solo.
+/// Order the status sections into stacks and solos. Stacks print depth-first
+/// with lettered IDs — a single child steps the number up (`a1` → `a2`), a
+/// fork opens lettered lineages (`a2a1`, `a2b1`, …) — and solos, which consume
+/// no letter, print first. A `gk-parent` cycle never panics: branches
+/// unreachable from a root print as solos.
 fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
-    // The managed branches, by input index, and the set of their names.
     let managed: Vec<usize> = (0..metas.len()).filter(|&i| metas[i].managed).collect();
     let managed_names: HashSet<&str> = managed.iter().map(|&i| metas[i].name).collect();
 
-    // Direct children of each managed branch, keyed by the parent's name and
-    // sorted by the child's name for a deterministic order.
     let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
     for &i in &managed {
         if let Some(parent) = metas[i].parent {
@@ -857,8 +758,6 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
         kids.sort_by_key(|&i| metas[i].name);
     }
 
-    // Stack roots: managed branches with no recorded parent, or whose recorded
-    // parent has no managed worktree.
     let mut roots: Vec<usize> = managed
         .iter()
         .filter(|&&i| match metas[i].parent {
@@ -869,9 +768,7 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
         .collect();
     roots.sort_by_key(|&i| metas[i].name);
 
-    // Reachability from the roots, to break cycles: a branch whose recorded
-    // parents never land on a root is in a cycle and must be printed some
-    // other way.
+    // Reachability from the roots breaks cycles.
     let mut reached = HashSet::new();
     let mut queue: Vec<usize> = roots.clone();
     while let Some(i) = queue.pop() {
@@ -883,8 +780,6 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
         }
     }
 
-    // Solos: roots with no children, branches stranded in a cycle, and detached
-    // worktrees. They print first, sorted by name, with no ID.
     let mut solos: Vec<usize> = roots
         .iter()
         .filter(|&&root| !children.contains_key(metas[root].name))
@@ -899,8 +794,6 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
         planned.push(Planned { index, id: None });
     }
 
-    // Stacks: roots with children, in root order, each lettered and printed
-    // depth-first. The visited set stops a cycle from recursing forever.
     let mut visited = HashSet::new();
     let mut stack = 0;
     for &root in &roots {
@@ -908,7 +801,7 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
             .get(metas[root].name)
             .map_or(true, |kids| kids.is_empty())
         {
-            // A solo root, not a stack: no ID, and it consumes no stack letter.
+            // A solo root consumes no stack letter.
             continue;
         }
         stack += 1;
@@ -926,11 +819,6 @@ fn plan_sections(metas: &[SectionMeta]) -> Vec<Planned> {
     planned
 }
 
-/// Append `index`'s subtree to `planned`, depth-first. The branch prints under
-/// the ID `prefix` plus `number`. A single child continues the stack by stepping
-/// the number up; several children fork, each opening a lettered lineage —
-/// `<id>a1`, `<id>b1`, … — numbered from 1. A branch already `visited` is
-/// skipped, breaking any cycle.
 fn plan_subtree(
     index: usize,
     prefix: &str,
@@ -950,7 +838,6 @@ fn plan_subtree(
     });
     if let Some(kids) = children.get(metas[index].name) {
         if kids.len() == 1 {
-            // A single child continues the stack: the number steps up.
             plan_subtree(
                 kids[0],
                 prefix,
@@ -961,7 +848,6 @@ fn plan_subtree(
                 planned,
             );
         } else {
-            // A fork: each child opens a lettered lineage, numbered from 1.
             for (position, &kid) in kids.iter().enumerate() {
                 plan_subtree(
                     kid,
@@ -990,22 +876,15 @@ fn nth_letter(index: usize) -> String {
     label.into_iter().collect()
 }
 
-/// The status notes for a branch header, in order, e.g. `[dirty, pushed]`;
-/// empty when there is nothing to report.
-///
-/// `report_push_state` selects whether the pushed / not-pushed states are
-/// noted: worktrees are meant to be pushed, so the state is useful there,
-/// while the main branch is not meant to be pushed and the state is noise.
-/// Ahead/behind counts are always reported, with a zero side omitted:
-/// `ahead 1`, not `ahead 1, behind 0`.
+/// `report_push_state` notes the pushed / not-pushed states: worktrees are
+/// meant to be pushed; the main branch is not, so they are noise there.
+/// Ahead/behind counts are always reported, omitting the zero side.
 fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool) -> Vec<Note> {
     let mut notes = Vec::new();
     if dirty {
         notes.push(Note::Dirty);
     }
     match sync {
-        // A detached `HEAD` has no branch to compare, so there is nothing to
-        // say.
         None => {}
         Some(BranchState::NotPushed) if report_push_state => notes.push(Note::NotPushed),
         Some(BranchState::AheadBehind { ahead, behind })
@@ -1021,18 +900,13 @@ fn branch_notes(dirty: bool, sync: Option<BranchState>, report_push_state: bool)
                 notes.push(Note::Behind(behind));
             }
         }
-        // The main branch is not meant to be pushed, so its pushed and
-        // not-pushed states are not reported.
         _ => {}
     }
     notes
 }
 
-/// Ask the user which managed branch to act on, listing the branches of the
-/// managed worktrees. `purpose` names the operation in the prompt and in the
-/// message for having no branches — "cherry-pick onto", "reparent", or
-/// "push". Returns the chosen branch, or `None` when there is no branch to
-/// pick or the user cancels — both reported as "nothing to do".
+/// `purpose` names the operation in the prompt. Returns the chosen branch, or
+/// `None` when there is none to pick or the user cancels.
 fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Error> {
     let mut branches: Vec<String> = Vec::new();
     for worktree in repo.managed_worktrees()? {
@@ -1052,15 +926,13 @@ fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Erro
     match selection {
         Some(index) => Ok(Some(branches.swap_remove(index))),
         None => {
-            // The user cancelled (Esc/q).
             println!("No branch selected.");
             Ok(None)
         }
     }
 }
 
-/// The branch a managed worktree is checked out on, or its worktree name when
-/// the worktree is on a detached `HEAD` and so has no branch.
+/// The checked-out branch, or the worktree name on a detached `HEAD`.
 fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
     // `branch.name()` borrows the temporary branch, so convert to an owned
     // String inside the closure.
@@ -1083,8 +955,7 @@ fn worktree_branch(worktree: &gitkeeper::Worktree) -> String {
         .to_string()
 }
 
-/// Prompt the user to type the name of a new branch to create. Returns the
-/// entered name, or `None` when it comes back blank.
+/// Returns `None` when the entered name is blank.
 fn prompt_new_branch_name() -> Result<Option<String>, Error> {
     let name = Input::<String>::new()
         .with_prompt("Branch name")
@@ -1098,11 +969,9 @@ fn prompt_new_branch_name() -> Result<Option<String>, Error> {
     Ok(Some(name))
 }
 
-/// Ask whether to drop a conflicting commit and continue the update: the
-/// `gk update` pull's conflict handler on a terminal. `y` drops the commit;
-/// `N` — also Enter, Ctrl+C, and Esc — stops the update, which fails naming
-/// the conflict; `d` shows the commit's diff and the conflict hunks, then
-/// asks again.
+/// The update's conflict handler: `y` drops the commit; any other answer
+/// (including Enter, Ctrl+C, and Esc) stops the update, which fails naming
+/// the conflict.
 fn prompt_drop_conflict(
     repo: &git2::Repository,
     conflict: &PullConflict,
@@ -1115,8 +984,7 @@ fn prompt_drop_conflict(
     );
     let term = Term::stdout();
     loop {
-        // Ctrl+C can land while the previous `d` is being shown, before the
-        // next raw-mode read starts.
+        // Ctrl+C can land between showing `d` and the next raw-mode read.
         if cancelled() {
             return Ok(false);
         }
@@ -1137,16 +1005,13 @@ fn prompt_drop_conflict(
             Key::Enter | Key::Char('n') | Key::Char('N') | Key::CtrlC | Key::Escape => {
                 return Ok(false);
             }
-            // Unknown: the terminal cannot deliver keys — stop rather than
-            // ask forever.
+            // Unknown means the terminal cannot deliver keys; stop rather than ask forever.
             Key::Unknown => return Ok(false),
             _ => {}
         }
     }
 }
 
-/// Print what the conflicting commit changes — its diff against its parent —
-/// and where it conflicts: the marked-up hunks in the working tree.
 fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(), git2::Error> {
     let commit = repo.revparse_single(&conflict.commit)?.peel_to_commit()?;
     let new_tree = commit.tree()?;
@@ -1157,17 +1022,14 @@ fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(),
         repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)?
     };
     println!("--- {} {}", conflict.commit, conflict.summary);
-    // git2's print invokes the callback per patch line; nothing is written
-    // unless the callback writes it. Headers ('F', 'H', 'B') carry their own
-    // formatting; content lines get their origin sigil.
+    // git2's print writes nothing unless the callback writes it.
     diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
         let origin = line.origin();
         let content = String::from_utf8_lossy(line.content());
         if matches!(origin, 'F' | 'H' | 'B') {
             print!("{content}");
         } else {
-            // The no-newline-at-EOF sigils render as their base sigil, as in
-            // git's patch output.
+            // No-newline-at-EOF sigils render as their base sigil, as in git's patch output.
             let sigil = match origin {
                 '=' => ' ',
                 '>' => '+',
@@ -1187,8 +1049,6 @@ fn show_conflict(repo: &git2::Repository, conflict: &PullConflict) -> Result<(),
     Ok(())
 }
 
-/// Print the conflict hunks — the marked-up region between `<<<<<<<` and
-/// `>>>>>>>` — that the conflicted cherry-pick left in `path`.
 fn print_conflict_hunks(repo: &git2::Repository, path: &str) {
     let Some(workdir) = repo.workdir() else {
         return;
@@ -1212,8 +1072,6 @@ fn print_conflict_hunks(repo: &git2::Repository, path: &str) {
     }
 }
 
-/// Wrap an error in an [`Error`], so failures — interactive prompt
-/// failures and CLI validation alike — report like the rest of the CLI.
 fn err_to_error<E: std::fmt::Display>(err: E) -> Error {
     git2::Error::new(
         git2::ErrorCode::GenericError,
@@ -1223,8 +1081,7 @@ fn err_to_error<E: std::fmt::Display>(err: E) -> Error {
     .into()
 }
 
-/// Return the items at `selected` (indices into a newest-first `items` list),
-/// oldest-first — the order they should be cherry-picked.
+/// `selected` indexes a newest-first list; return the picked items oldest-first.
 fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     let mut idx = selected.to_vec();
     idx.sort_unstable();
@@ -1233,9 +1090,7 @@ fn reorder_selected<T: Clone>(items: &[T], selected: &[usize]) -> Vec<T> {
     picked
 }
 
-/// The managed branches that hold no commits of their own, sorted by name:
-/// the `--empty` removal targets. A branch's own commits are exactly
-/// `gk-base-commit..branch`, so the branch is empty when that range is.
+/// The managed branches with no commits of their own, sorted by name.
 fn empty_branches(repo: &GitKeeper) -> Result<Vec<String>, Error> {
     let mut empty = Vec::new();
     for name in repo.managed_branches()? {
@@ -1254,42 +1109,25 @@ fn empty_branches(repo: &GitKeeper) -> Result<Vec<String>, Error> {
     Ok(empty)
 }
 
-/// Order the requested branch names for removal so that, within the requested
-/// set, a child comes before its parent: removing the child first reparents
-/// its children while the parent still exists, and removing the parent
-/// afterwards converges rather than leaving a dangling intermediate.
-///
-/// `parent_of` reports each name's recorded parent. A name is orderable once
-/// no other remaining name is stacked on it; the first such name, in the given
-/// order, is taken next. A cycle cannot be fully ordered — pathological
-/// metadata, not constructible through the CLI alone — so the rest keeps the
-/// given order rather than panicking.
+/// Order names so a child comes before its parent within the set, so the
+/// child's reparenting lands while the parent still exists. A cycle
+/// (pathological metadata) keeps the given order rather than panicking.
 fn removal_order(names: &[String], parent_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut remaining: Vec<String> = names.to_vec();
     let mut ordered = Vec::new();
     while let Some(pos) = remaining.iter().position(|name| {
-        // Orderable once nothing still remaining is stacked on it: those
-        // members must be removed first.
         !remaining
             .iter()
             .any(|other| other != name && parent_of(other).as_deref() == Some(name.as_str()))
     }) {
         ordered.push(remaining.remove(pos));
     }
-    // Whatever is left is in a cycle: keep the given order, don't panic.
     ordered.extend(remaining);
     ordered
 }
 
-/// An error the CLI reports to the user: a [`git2::Error`] rendered as its
-/// plain libgit2 message.
-///
-/// Commands return this so their failures stand out from the data they print;
-/// any [`git2::Error`] converts into it with `?` or `.into()`. defcmd prints
-/// it after an `Error:` prefix, which is the marker that a failure happened.
-/// [`git2::Error`]'s own `Display` appends `; class=…; code=…` trivia that
-/// says nothing to the user, so the message comes from [`git2::Error::message`]
-/// instead.
+/// Rendered as git2's plain message: its `Display` appends `; class=…; code=…`
+/// trivia that says nothing to the user.
 #[derive(Debug)]
 struct Error(git2::Error);
 
@@ -1325,7 +1163,6 @@ mod tests {
 
     #[test]
     fn worktree_notes_cover_dirty_and_push_state() {
-        // Worktrees are meant to be pushed, so their push state is reported.
         assert_eq!(branch_notes(false, None, true), Vec::<Note>::new());
         assert_eq!(branch_notes(true, None, true), vec![Note::Dirty]);
         assert_eq!(
@@ -1364,8 +1201,6 @@ mod tests {
 
     #[test]
     fn main_notes_hide_the_push_state() {
-        // The main branch is not meant to be pushed, so its push state is
-        // noise: only dirty and non-zero ahead/behind counts are reported.
         assert_eq!(branch_notes(false, None, false), Vec::<Note>::new());
         assert_eq!(branch_notes(true, None, false), vec![Note::Dirty]);
         assert_eq!(
@@ -1422,8 +1257,6 @@ mod tests {
         );
     }
 
-    /// Run `plan_sections` over `(name, parent, managed)` triples and report the
-    /// resulting `(name, id)` pairs in print order.
     fn plan(input: &[(&str, Option<&str>, bool)]) -> Vec<(String, Option<String>)> {
         let metas: Vec<SectionMeta> = input
             .iter()
@@ -1623,8 +1456,6 @@ mod tests {
     #[test]
     fn selected_is_replayed_in_chronological_order() {
         let items = vec!["newest", "middle", "oldest"];
-        // dialoguer returns selected indices ascending, but the order must not
-        // depend on how they arrive.
         assert_eq!(reorder_selected(&items, &[0, 2]), vec!["oldest", "newest"]);
         assert_eq!(reorder_selected(&items, &[2, 0]), vec!["oldest", "newest"]);
         assert_eq!(

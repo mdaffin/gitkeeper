@@ -27,11 +27,6 @@ impl GitKeeper {
 
     /// Create a new branch and a gitkeeper-managed worktree for it.
     ///
-    /// The branch `name` is created based on `from` and checked out in a
-    /// worktree at `<data_dir>/<name>` — nested paths that cannot collide,
-    /// since git forbids a branch and one extending its name with `/`. The
-    /// worktree's admin name percent-encodes the branch name (`feature/foo`
-    /// becomes `feature%2Ffoo`), since a worktree name cannot contain `/`.
     /// `from` is a branch name, not an arbitrary revision: it resolves to the
     /// local branch of that name if it exists, and otherwise to the branch of
     /// the same name on `remote`; with `None`, the base is `remote`'s default
@@ -39,10 +34,10 @@ impl GitKeeper {
     /// [`Self::default_remote`] when `None`.
     ///
     /// Records `branch.<name>.gk-base-commit` for the new branch, and
-    /// `branch.<name>.gk-parent` when `from` is given, in the repository's
-    /// local config. With `force`, an existing branch is replaced and its own
-    /// worktree is reused — reset to the base reference, metadata updated to
-    /// match. Without `force`, an existing branch or worktree is an error.
+    /// `branch.<name>.gk-parent` when `from` is given. With `force`, an
+    /// existing branch is replaced and its own worktree reused — reset to the
+    /// base reference, metadata updated to match. Without `force`, an existing
+    /// branch or worktree is an error.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -84,23 +79,17 @@ impl GitKeeper {
             match self.worktree_for_branch(name) {
                 Ok(worktree) => {
                     worktree.hard_reset_to(&reference)?;
-                    // The branch's base has changed, so rewrite both keys:
-                    // the parent set or cleared per `from`, and the new base
-                    // commit in place of the stale bookmark.
                     self.set_parent(name, from)?;
                     self.set_base_commit(name, base_commit.id())?;
                     return Ok(worktree);
                 }
-                // No worktree has this branch yet: fall through and create one.
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {}
                 Err(err) => return Err(err),
             }
         }
 
-        // Remember whether we created a new branch, so that if the worktree then
-        // fails to be created we roll the branch back instead of leaving it
-        // orphaned. A branch that already existed (only possible with `force`)
-        // is intentionally left as-is.
+        // Roll back only a branch this call created; a pre-existing one
+        // (only possible with `force`) is left alone.
         let new_branch = self
             .inner
             .find_branch(name, git2::BranchType::Local)
@@ -111,7 +100,6 @@ impl GitKeeper {
             .into_reference();
 
         let result = (|| {
-            // The worktree path may be nested; ensure its parent exists.
             std::fs::create_dir_all(path.parent().ok_or_else(|| {
                 io_err_to_git2(std::io::Error::other(
                     "worktree path has no parent directory",
@@ -129,16 +117,14 @@ impl GitKeeper {
 
         match result {
             Ok(worktree) => {
-                // Record the parent metadata only once the worktree exists,
-                // so a failed worktree creation cannot leave orphaned keys
-                // behind on the rollback path below.
+                // After the worktree exists, so a failed creation cannot
+                // leave orphaned keys for the rollback below.
                 self.set_parent(name, from)?;
                 self.set_base_commit(name, base_commit.id())?;
                 Ok(worktree)
             }
             Err(err) => {
                 if new_branch {
-                    // Best-effort cleanup; the original error is what we report.
                     let _ = self
                         .inner
                         .find_branch(name, git2::BranchType::Local)
@@ -156,26 +142,22 @@ impl GitKeeper {
     }
 
     /// The worktree with `branch` checked out, failing with
-    /// [`git2::ErrorCode::NotFound`] when no worktree has it — the lookup the
-    /// operations that need a worktree start from.
+    /// [`git2::ErrorCode::NotFound`] when no worktree has it.
     ///
-    /// Git checks a branch out in at most one worktree, so there is at most
-    /// one match. Worktrees with a detached or unborn `HEAD` are skipped:
-    /// they have no branch to match. Every worktree of the repository is
-    /// searched, not only the ones under [`Self::data_dir`], so a single-
-    /// branch operation also reaches an externally placed worktree.
+    /// Every worktree of the repository is searched, not only the ones under
+    /// [`Self::data_dir`], so a single-branch operation also reaches an
+    /// externally placed worktree.
     pub fn worktree_for_branch(&self, branch: &str) -> Result<Worktree> {
         let names = self.inner.worktrees()?;
         for entry in names.iter() {
             // `iter()` yields `Ok(None)` only for out-of-range indices, which
-            // cannot happen here; skipping keeps the loop total.
+            // cannot happen here.
             let Some(name) = entry? else {
                 continue;
             };
             let worktree = Worktree::open(self.inner.find_worktree(name)?)?;
-            // The branch check is reduced to a `bool` in its own scope: the
-            // `Branch` borrows the worktree and runs a destructor, so the
-            // borrow must end before the worktree can be returned.
+            // The `Branch` borrows the worktree and runs a destructor, so the
+            // check must end before the worktree can be returned.
             let is_match = {
                 let checked_out = match worktree.branch() {
                     Ok(branch) => branch,
@@ -335,12 +317,10 @@ impl GitKeeper {
     /// `branch.<name>.gk-base-commit`, or `None` when no base commit is
     /// recorded.
     ///
-    /// The stored value is a bookmark in _this_ branch's own history, marking
-    /// where its own commits start — the commit the branch was actually based
-    /// on — not the parent's current tip. The branch's own commits are
-    /// exactly `gk-base-commit..branch`, and the bookmark survives the parent
-    /// being rewritten. A stored value that is not a valid commit oid is an
-    /// error, not `None`: a corrupt bookmark must not masquerade as "unset".
+    /// The stored value is a bookmark in _this_ branch's own history — the
+    /// commit its own commits start from — not the parent's current tip. A
+    /// stored value that is not a valid commit oid is an error, not `None`:
+    /// a corrupt bookmark must not masquerade as "unset".
     pub fn base_commit(&self, branch: &str) -> Result<Option<git2::Oid>> {
         let config = self.inner.config()?;
         let key = base_commit_key(branch);
@@ -381,10 +361,8 @@ impl GitKeeper {
 
     /// The gitkeeper-managed branches that exist locally, sorted by name.
     ///
-    /// A branch is managed when a `branch.<name>.gk-base-commit` key is set
-    /// in the repository's config; keys for branches that no longer exist
-    /// locally are skipped, so the result lists branches [`Self::create`] can
-    /// still act on.
+    /// Keys for branches that no longer exist locally are skipped, so the
+    /// result lists branches [`Self::create`] can still act on.
     pub fn managed_branches(&self) -> Result<Vec<String>> {
         let mut branches = BTreeSet::new();
         let config = self.inner.config()?;
@@ -411,17 +389,13 @@ impl GitKeeper {
         Ok(branches.into_iter().collect())
     }
 
-    /// The full refname of the branch `branch` is stacked on, or `None` when no
-    /// parent is recorded for it — the case for a branch based on the default
-    /// branch.
+    /// The full refname of the branch `branch` is stacked on, or `None` when
+    /// no parent is recorded for it.
     ///
     /// A recorded parent is a branch name, resolved local-then-remote exactly
-    /// like [`Self::create`]'s `from`: the local branch of that name wins, and
-    /// otherwise the branch of the same name on the default remote
-    /// ([`Self::default_remote`]) is used.
-    ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when the recorded parent
-    /// exists nowhere; the error names the branch and the missing parent.
+    /// like [`Self::create`]'s `from`. Fails with [`git2::ErrorCode::NotFound`]
+    /// when the recorded parent exists nowhere; the error names the branch and
+    /// the missing parent.
     pub fn parent_ref(&self, branch: &str) -> Result<Option<String>> {
         let Some(parent) = self.parent(branch)? else {
             return Ok(None);
@@ -441,19 +415,14 @@ impl GitKeeper {
 
     /// The managed branches stacked directly on `branch`, sorted by name.
     ///
-    /// A branch with no children — or one that is not managed at all, having
-    /// no worktree and no recorded parent — yields an empty `Vec` rather than
-    /// an error.
-    ///
-    /// Only direct children are returned, not grandchildren: a branch stacked
-    /// on one of `branch`'s children is not included.
+    /// A branch with no children — or one that is not managed at all — yields
+    /// an empty `Vec` rather than an error.
     pub fn children(&self, branch: &str) -> Result<Vec<String>> {
         let mut children = Vec::new();
         for worktree in self.managed_worktrees()? {
             let worktree = worktree?;
-            // The worktree's admin name is the percent-encoded branch name,
-            // so the config key cannot be derived from it; the checked-out
-            // branch's name is the branch name the key uses.
+            // The admin name is percent-encoded, so the config key must use
+            // the checked-out branch's name.
             let checked_out = match worktree.branch() {
                 Ok(branch) => branch,
                 // A detached (or unborn) worktree has no branch to look up.
@@ -468,38 +437,28 @@ impl GitKeeper {
                 Err(err) => return Err(err),
             };
             let Some(name) = checked_out.name()? else {
-                // A branch with no name has nothing to look up.
                 continue;
             };
-            // `parent` reads the repository's local config, the same file
-            // every worktree shares.
             if self.parent(name)?.as_deref() == Some(branch) {
                 children.push(name.to_string());
             }
         }
-        // Worktree iteration order is not guaranteed stable, so sort by branch
-        // name for a deterministic result.
+        // Worktree iteration order is not guaranteed stable, so sort for a
+        // deterministic result.
         children.sort();
         Ok(children)
     }
 
     /// Remove the managed branch `branch`, then reparent its children onto
-    /// the branch's own parent.
+    /// the branch's own parent, or unset their `gk-parent` when it had none,
+    /// so they fall back to the default branch. The children's
+    /// `gk-base-commit` bookmarks are kept: they mark where each child's own
+    /// commits start and stay valid across a reparent.
     ///
-    /// The removed branch's recorded parent is read, and its children
-    /// enumerated, before the removal — once the worktree is pruned and the
-    /// branch deleted, both are gone. After a successful removal each child's
-    /// `gk-parent` is set to the removed branch's parent, or unset when the
-    /// removed branch had none, so the child falls back to the default branch.
-    /// The child's `gk-base-commit` is kept: it is a bookmark in the child's
-    /// own history and stays valid across a reparent.
-    ///
-    /// A failed removal — a dirty worktree without `force`, or no managed
-    /// worktree — leaves the children's metadata untouched.
+    /// The recorded parent and the children are read before the removal —
+    /// once the branch is deleted, both are gone. A failed removal leaves the
+    /// children's metadata untouched.
     pub fn remove_and_reparent(&self, branch: &str, force: bool) -> Result<()> {
-        // Read before the removal: `Worktree::remove` deletes the branch and
-        // with it the `branch.<name>.gk-parent` key, and once the worktree is
-        // pruned the branch is no longer anyone's child.
         let parent = self.parent(branch)?;
         let children = self.children(branch)?;
         self.worktree_for_branch(branch)?.remove(force)?;
@@ -514,35 +473,23 @@ impl GitKeeper {
     /// parent.
     ///
     /// `onto` is a branch name, not a revision: it resolves like
-    /// [`Self::create`]'s `from` — the local branch of that name if it exists,
-    /// and otherwise the branch of the same name on the default remote
-    /// ([`Self::default_remote`]). Nothing is fetched, so a stale remote
+    /// [`Self::create`]'s `from`. Nothing is fetched, so a stale remote
     /// reference resolves to whatever is locally known. `None` reparents onto
-    /// the default branch, recorded by clearing `gk-parent` — the
-    /// representation a branch created without `--from` has — and based on
-    /// `refs/remotes/<default remote>/HEAD`.
+    /// the default branch, recorded by clearing `gk-parent`.
     ///
-    /// With `no_update`, only the parent metadata changes: `gk-parent` is
-    /// rewritten after the same validation, and the history is left alone.
-    /// Otherwise each branch of the subtree — `branch` and its descendants,
-    /// parent-first — is rebuilt: its own commits (`gk-base-commit..branch`)
-    /// are re-picked onto the new base and its `gk-base-commit` bookmark
-    /// moves with them. Uncommitted changes to tracked files are stashed per
-    /// branch and restored after its rebuild, like [`Self::pull`]; untracked
-    /// and ignored files are left in place.
+    /// With `no_update`, only the `gk-parent` metadata changes. Otherwise
+    /// each branch of the subtree — `branch` and its descendants, parent-first
+    /// — is rebuilt: its own commits (`gk-base-commit..branch`) are re-picked
+    /// onto the new base and its bookmark moves with them. Uncommitted tracked
+    /// changes are stashed per branch and restored after its rebuild, like
+    /// [`Self::pull`].
     ///
-    /// Fails without changing anything when `branch` is not a managed branch,
-    /// `onto` names no branch, `onto` is `branch` itself or one of its
-    /// descendants, or a branch of the subtree has no recorded
-    /// `gk-base-commit` — without the bookmark its own commits are undefined.
-    /// A failure partway through the rebuild — a cherry-pick conflict —
-    /// restores the branches already rebuilt to their original tips and
-    /// `gk-parent` to its previous value. A stash that cannot be restored
-    /// after a successful rebuild is reported with the branch kept rebuilt
-    /// and the stash left in the stash list, like [`Self::pull`].
-    ///
-    /// Returns the parent as recorded and the branches whose history was
-    /// rebuilt, so the caller can report it.
+    /// Fails without changing anything when `branch` is not managed, `onto`
+    /// names no branch, `onto` is `branch` itself or one of its descendants,
+    /// or a branch of the subtree has no recorded `gk-base-commit`. A failure
+    /// partway through the rebuild restores the branches already rebuilt and
+    /// `gk-parent`. A stash that cannot be restored leaves the branch rebuilt
+    /// and the stash in the stash list.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -561,14 +508,8 @@ impl GitKeeper {
         onto: Option<&str>,
         no_update: bool,
     ) -> Result<ReparentOutcome> {
-        // `branch` must be managed: the same NotFound error `remove` reports
-        // for a branch with no worktree.
         self.worktree_for_branch(branch)?;
 
-        // The new parent: the name as recorded. An explicit `onto` resolves
-        // local-then-remote like `create`'s `from`, and fails before anything
-        // changes when no branch has that name; `None` is the default branch,
-        // recorded by clearing `gk-parent`.
         let (parent, onto_ref) = match onto {
             Some(name) => (
                 Some(name.to_string()),
@@ -577,9 +518,8 @@ impl GitKeeper {
             None => (None, None),
         };
 
-        // `onto` must not be `branch` itself or a branch stacked on it: walk
-        // up from `onto` through the recorded parents, guarded against
-        // pre-existing cycles.
+        // `onto` must not be `branch` itself or stacked on it: walk up from
+        // `onto` through the recorded parents.
         if let Some(name) = onto {
             let mut seen = HashSet::new();
             let mut current = Some(name.to_string());
@@ -602,7 +542,6 @@ impl GitKeeper {
         }
 
         if no_update {
-            // Metadata only: the history is left alone.
             self.set_parent(branch, parent.as_deref())?;
             return Ok(ReparentOutcome {
                 parent,
@@ -610,10 +549,8 @@ impl GitKeeper {
             });
         }
 
-        // Enumerate the subtree — `branch` and its descendants, parent-first —
-        // and record each branch's original tip and bookmark before anything
-        // is mutated, so deterministic failures change nothing and a failed
-        // rebuild can be undone.
+        // Recorded before any mutation, so deterministic failures change
+        // nothing and a failed rebuild can be undone.
         let order = self.reparent_order(branch)?;
         let mut originals = Vec::with_capacity(order.len());
         for name in &order {
@@ -630,9 +567,7 @@ impl GitKeeper {
             let tip = self.inner.refname_to_id(&format!("refs/heads/{name}"))?;
             originals.push((name.clone(), tip, base));
         }
-        // The reference the rebuild is based on: the resolved `onto`, or
-        // `refs/remotes/<default remote>/HEAD` for the default branch. Only
-        // resolved here, so `no_update` needs no default remote.
+        // Resolved lazily, so `no_update` needs no default remote.
         let base_ref = match onto_ref {
             Some(base_ref) => base_ref,
             None => format!("refs/remotes/{}/HEAD", self.default_remote()?),
@@ -642,10 +577,6 @@ impl GitKeeper {
 
         self.set_parent(branch, parent.as_deref())?;
 
-        // Rebuild parent-first: each child's target is its parent's new tip.
-        // A failed branch is restored by the helper below; the branches
-        // rebuilt before it and the parent metadata are rolled back here,
-        // best-effort, and the original error is what gets reported.
         let mut rebuilt = Vec::new();
         let mut base = new_base;
         for (index, (name, _, bookmark)) in originals.iter().enumerate() {
@@ -655,9 +586,8 @@ impl GitKeeper {
                     base = new_tip;
                 }
                 Ok(RebuildOutcome::StashConflict(err)) => {
-                    // The branch keeps its rebuilt history, but the walk
-                    // stops here: its worktree is left with the stash-pop
-                    // conflict markers.
+                    // The branch keeps its rebuilt history; its worktree is
+                    // left with the stash-pop conflict markers.
                     return Err(err);
                 }
                 Err(err) => {
@@ -678,10 +608,9 @@ impl GitKeeper {
     /// A context-insensitive identity for the change `commit` makes: the
     /// paths, modes, and statuses its diff touches, plus the content of its
     /// added and removed lines — binary files contribute their blob ids
-    /// instead. Unlike a patch-id this ignores surrounding context and line
-    /// numbers, so a commit squash-merged after an unrelated change rewrote
-    /// nearby lines still matches its own. A commit with more than one
-    /// parent has no change of its own and is `None`.
+    /// instead. Unlike a patch-id this ignores context and line numbers, so
+    /// a commit squash-merged after an unrelated change rewrote nearby lines
+    /// still matches its own. A commit with more than one parent is `None`.
     fn change_signature(&self, commit: &git2::Commit<'_>) -> Result<Option<Vec<u8>>> {
         if commit.parent_count() > 1 {
             return Ok(None);
@@ -694,9 +623,8 @@ impl GitKeeper {
             .inner
             .diff_tree_to_tree(old_tree.as_ref(), Some(&commit.tree()?), None)?;
 
-        // Collected per callback category and concatenated in a fixed order:
-        // `foreach` interleaves the callbacks per delta, so the parts cannot
-        // be appended to one buffer from three closures.
+        // `foreach` interleaves its callbacks per delta, so the parts cannot
+        // be appended to one buffer.
         let mut files: Vec<u8> = Vec::new();
         let mut binaries: Vec<u8> = Vec::new();
         let mut lines: Vec<u8> = Vec::new();
@@ -727,8 +655,7 @@ impl GitKeeper {
                 true
             };
             let mut binary_cb = |delta: git2::DiffDelta<'_>, _: git2::DiffBinary<'_>| -> bool {
-                // The delta's blob ids stand in for the (unavailable) binary
-                // content: equal oids are equal bytes.
+                // The blob ids stand in for the unavailable binary content.
                 for id in [delta.old_file().id(), delta.new_file().id()] {
                     binaries.extend_from_slice(id.as_bytes());
                 }
@@ -739,8 +666,8 @@ impl GitKeeper {
                                line: git2::DiffLine<'_>|
              -> bool {
                 // Context lines carry the drift this signature must ignore;
-                // the EOFNL markers are kept distinct so a change that only
-                // differs in trailing-newline handling is not dropped.
+                // the EOFNL markers stay distinct so a trailing-newline-only
+                // change is not dropped.
                 let tag = match line.origin_value() {
                     git2::DiffLineType::Addition => 1,
                     git2::DiffLineType::AddEOFNL => 2,
@@ -763,10 +690,9 @@ impl GitKeeper {
 
     /// The ids of the branch's own commits (`base..tip`) that are already in
     /// the parent's new history: change-equivalent to a commit in
-    /// `merge_base(tip, new_base)..new_base`. Rebasing a branch upstream
-    /// gives its commits new shas, so only the change they make identifies
-    /// them; re-picking one onto `new_base` would conflict once the parent
-    /// has touched the same region, so the rebuild drops it instead.
+    /// `merge_base(tip, new_base)..new_base`. Rebasing upstream gives commits
+    /// new shas, so only the change they make identifies them; re-picking one
+    /// would conflict once the parent has touched the same region.
     fn already_applied(
         &self,
         base: git2::Oid,
@@ -810,21 +736,18 @@ impl GitKeeper {
 
     /// Rebuild `branch` onto `new_base`: stash its uncommitted tracked
     /// changes, reset the branch to `new_base`, re-pick its own commits
-    /// (`base..branch`) oldest-first, and move the `gk-base-commit` bookmark
-    /// to `new_base`; then restore the stash.
+    /// (`base..branch`) oldest-first, move the `gk-base-commit` bookmark to
+    /// `new_base`, and restore the stash.
     ///
-    /// Own commits that are change-equivalent to a commit in the parent's new
-    /// history (see [`Self::already_applied`]) are dropped instead of
-    /// re-picked; with `force`, all own commits are dropped and the branch
-    /// collapses onto `new_base`.
+    /// Own commits change-equivalent to one in the parent's new history (see
+    /// [`Self::already_applied`]) are dropped instead of re-picked; with
+    /// `force`, all own commits are dropped.
     ///
-    /// On a rebuild failure the branch is restored to its original tip and
-    /// bookmark, and any stash taken is popped back onto it, best-effort, and
-    /// the error is returned. (`cherry_pick` has already rolled its own picks
-    /// back, so the worktree is at `new_base` when this starts.) A stash that
-    /// conflicts with the rebuilt history is [`RebuildOutcome::StashConflict`]
-    /// : the branch keeps its rebuilt history and the stash remains in the
-    /// stash list.
+    /// On failure the branch is restored to its original tip and bookmark and
+    /// any stash taken is popped back, best-effort, before the error is
+    /// returned. A stash that conflicts with the rebuilt history is
+    /// [`RebuildOutcome::StashConflict`]: the branch keeps its rebuilt history
+    /// and the stash remains in the stash list.
     fn rebuild_branch_onto(
         &self,
         branch: &str,
@@ -835,8 +758,6 @@ impl GitKeeper {
         let mut worktree = self.worktree_for_branch(branch)?;
         let original_tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
 
-        // The branch's own commits, oldest-first: the revwalk's newest-first
-        // order reversed.
         let mut own: Vec<String> = self
             .commits_in_range(&base.to_string(), &format!("refs/heads/{branch}"))?
             .map(|commit| commit.map(|commit| commit.id().to_string()))
@@ -875,9 +796,6 @@ impl GitKeeper {
                 Ok(RebuildOutcome::Done(tip))
             }
             Err(err) => {
-                // Restore the branch to its original tip and bookmark and pop
-                // the stash back onto it, best-effort: the original error is
-                // what we report.
                 let _ = worktree.hard_reset_to(&original_tip.to_string());
                 let _ = self.set_base_commit(branch, base);
                 if stashed {
@@ -888,11 +806,9 @@ impl GitKeeper {
         }
     }
 
-    /// `branch` and its descendants, in depth-first parent-first order, for
-    /// the reparent rebuild: a branch comes before its children, so each
-    /// child can rebuild onto its parent's new tip. Guarded against
-    /// pre-existing cycles in the recorded parents: each branch is visited at
-    /// most once.
+    /// `branch` and its descendants, depth-first parent-first, so each child
+    /// can rebuild onto its parent's new tip. Each branch is visited at most
+    /// once, guarding against cycles in the recorded parents.
     fn reparent_order(&self, branch: &str) -> Result<Vec<String>> {
         fn collect(
             keeper: &GitKeeper,
@@ -915,13 +831,10 @@ impl GitKeeper {
         Ok(order)
     }
 
-    /// The managed branches ordered parent-first for [`Self::update`]: every
-    /// branch comes after the managed branches it is stacked on, so each
-    /// rebuilds onto its parent's new tip.
-    ///
-    /// The roots are the managed branches with no recorded parent, or whose
-    /// parent is not managed itself. Cycles in the recorded parents cannot
-    /// strand a branch: any branch left unvisited is appended in name order.
+    /// The managed branches ordered parent-first for [`Self::update`]. The
+    /// roots are the managed branches with no recorded parent or whose parent
+    /// is not managed; cycles cannot strand a branch — any unvisited branch is
+    /// appended in name order.
     fn update_order(&self) -> Result<Vec<String>> {
         let managed = self.managed_branches()?;
         let managed_set: HashSet<String> = managed.iter().cloned().collect();
@@ -969,36 +882,24 @@ impl GitKeeper {
 
     /// Update the current branch from `remote` by rebasing the local commits
     /// on top of `refs/remotes/{remote}/{branch}` — the equivalent of
-    /// `git pull --rebase --autostash`.
+    /// `git pull --rebase --autostash`. The fetch prunes like
+    /// `git fetch --prune`, so a branch deleted on `remote` loses its
+    /// tracking ref.
     ///
-    /// The fetch prunes like `git fetch --prune`: a branch deleted on
-    /// `remote` loses its `refs/remotes/{remote}/…` ref, so a stale ref never
-    /// outlives the branch it tracks.
+    /// Uncommitted tracked changes are stashed before the rebase and popped
+    /// back afterwards; untracked and ignored files are left in place. Changes
+    /// the stash cannot clear — a submodule whose HEAD moved, for one — fail
+    /// the pull with an error naming them. Commits already applied upstream
+    /// are skipped, counted in [`PullOutcome::Updated::skipped_commits`].
     ///
-    /// Uncommitted changes to tracked files are stashed before the rebase and
-    /// popped back afterwards; untracked and ignored files are left in place.
-    /// Changes the stash cannot clear — a submodule whose HEAD moved, for
-    /// instance — fail the pull with an error naming them, once the stashed
-    /// changes are restored.
+    /// A detached `HEAD` is an error, as is a branch with no upstream on
+    /// `remote`.
     ///
-    /// Commits already applied upstream are skipped rather than rebased
-    /// again; [`PullOutcome::Updated::skipped_commits`] counts them.
-    ///
-    /// This updates only the branch `HEAD` points at. A detached `HEAD` has
-    /// no branch to update and is an error, as is a branch with no upstream
-    /// on `remote`.
-    ///
-    /// When a commit cannot be applied cleanly, `on_conflict` — when given —
-    /// is asked whether to drop it and continue: dropping skips the commit,
-    /// like `git rebase --skip`, and is counted in
+    /// When a commit conflicts, `on_conflict` — when given — decides whether
+    /// to drop it and continue, like `git rebase --skip`; drops are counted in
     /// [`PullOutcome::Updated::dropped_commits`]. Declining — or no handler —
-    /// stops the pull: the branch, index, and working tree are restored to
-    /// their state before the call (including any stashed changes), and an
-    /// error naming the commit and the conflicting paths is returned. Every
-    /// pull error names the branch it failed on.
-    ///
-    /// Returns which of [`PullOutcome::UpToDate`] or
-    /// [`PullOutcome::Updated`] happened, so the caller can report it.
+    /// stops the pull: the branch, index, and working tree are restored, and
+    /// an error naming the commit and the conflicting paths is returned.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -1043,8 +944,6 @@ impl GitKeeper {
         );
         let mut fetch = git2::FetchOptions::new();
         fetch.remote_callbacks(auth.callbacks);
-        // Like the script's `git fetch --prune`: a branch deleted on the
-        // remote must not leave a stale tracking ref behind.
         fetch.prune(git2::FetchPrune::On);
         remote
             .fetch::<&str>(&[], Some(&mut fetch), None)
@@ -1112,10 +1011,9 @@ impl GitKeeper {
                 )
                 .map_err(|err| pull_error(Some(&branch), err))?;
             stashed = true;
-            // The rebase refuses to start while the worktree differs from the
-            // index, and stashing cannot clear everything — a submodule whose
-            // HEAD moved, for one. Name the leftovers instead of letting the
-            // rebase's boilerplate "unstaged changes exist in workdir" surface.
+            // Stashing cannot clear everything (a moved submodule HEAD, for
+            // one) and the rebase refuses to start while the worktree is
+            // dirty; name the leftovers.
             let leftover = unstaged(&self.inner)?;
             if !leftover.is_empty() {
                 let _ = self.inner.stash_pop(0, None);
@@ -1131,10 +1029,6 @@ impl GitKeeper {
             }
         }
 
-        // The branch's own commits, oldest-first: the revwalk's newest-first
-        // order reversed. Those change-equivalent to a commit upstream added
-        // are dropped rather than re-picked (see `already_applied`); the rest
-        // are cherry-picked onto the upstream tip below.
         let mut own: Vec<git2::Oid> = self
             .commits_in_range(&upstream.to_string(), &head_id.to_string())?
             .map(|commit| commit.map(|commit| commit.id()))
@@ -1145,14 +1039,10 @@ impl GitKeeper {
         own.retain(|id| !applied.contains(&id.to_string()));
         let skipped = total - own.len();
 
-        // The branch's head while replaying, as an oid: holding a `Commit`
-        // here would borrow `self.inner` for the rest of the function and
-        // block the mutable borrows the restore paths below need.
+        // As an oid, not a `Commit`: a `Commit` would borrow `self.inner` for
+        // the rest of the function and block the mutable borrows the restore
+        // paths need.
         let mut head = upstream;
-        // Move the branch onto the upstream tip: HEAD is on the branch, so
-        // the ref follows it. The commit is scoped to this block so its
-        // borrow of `self.inner` ends before the restore paths below, which
-        // need it mutably.
         {
             let upstream_commit = self
                 .inner
@@ -1183,8 +1073,7 @@ impl GitKeeper {
                         return Err(pull_conflict_error(&conflict));
                     }
                     dropped += 1;
-                    // Discard the conflicted pick: a hard reset to the current
-                    // head clears the index conflicts.
+                    // A hard reset clears the index conflicts.
                     let head_commit = self.inner.find_commit(head)?;
                     self.inner
                         .reset(head_commit.as_object(), git2::ResetType::Hard, None)?;
@@ -1193,8 +1082,6 @@ impl GitKeeper {
                 let tree_id = index.write_tree()?;
                 let head_commit = self.inner.find_commit(head)?;
                 if tree_id == head_commit.tree()?.id() {
-                    // Already applied content: skip rather than make an empty
-                    // commit.
                     continue;
                 }
 
@@ -1212,9 +1099,8 @@ impl GitKeeper {
             Ok(())
         })();
 
-        // libgit2's cherrypick leaves CHERRY_PICK_HEAD and MERGE_MSG behind
-        // after a successful pick; clear them so the repo does not look like
-        // a cherry-pick is in progress.
+        // libgit2 leaves CHERRY_PICK_HEAD and MERGE_MSG behind after a
+        // successful pick.
         let _ = self.inner.cleanup_state();
 
         match replayed {
@@ -1255,55 +1141,35 @@ impl GitKeeper {
     }
 
     /// Update the default branch from `remote`, then rebuild every
-    /// gitkeeper-managed branch on top of its parent's new tip, so branches
-    /// track new commits, amendments, and merges on the default branch.
+    /// gitkeeper-managed branch on top of its parent's new tip.
     ///
-    /// `branches` limits the update to the named branches — matched exactly,
-    /// not their descendants — which are rebuilt parent-first after the
-    /// default branch. A name that is not a managed branch fails before
-    /// anything changes. An empty slice updates every managed branch.
+    /// `branches` limits the update to the named managed branches (matched
+    /// exactly, not their descendants), rebuilt parent-first; a name that is
+    /// not a managed branch fails before anything changes. An empty slice
+    /// updates every managed branch.
     ///
-    /// The default branch is the target of `refs/remotes/<remote>/HEAD`;
-    /// `remote` defaults to [`Self::default_remote`]. The pull rebases
-    /// `HEAD`, so `HEAD` must be on the default branch — anywhere else is an
-    /// error, before anything changes.
+    /// The pull rebases `HEAD`, so `HEAD` must be on the default branch
+    /// (`refs/remotes/<remote>/HEAD`; `remote` defaults to
+    /// [`Self::default_remote`]) — anywhere else is an error before anything
+    /// changes.
     ///
-    /// The managed branches ([`Self::managed_branches`]) are then rebuilt
-    /// parent-first. A branch whose parent has moved — its tip differs from
-    /// the recorded `gk-base-commit` bookmark — is re-picked onto the
-    /// parent's new tip, with its uncommitted changes stashed and restored
-    /// like [`Self::pull`]; a branch whose parent has not moved is left
-    /// alone. A branch that fails (a conflict, a parent that exists nowhere,
-    /// no worktree) is recorded in [`UpdateOutcome::failed`] and its
-    /// descendants are skipped; the remaining branches still update.
+    /// A branch whose parent has moved — its tip differs from its recorded
+    /// `gk-base-commit` bookmark — is re-picked onto the parent's new tip,
+    /// stashing and restoring uncommitted changes like [`Self::pull`]. A
+    /// branch that fails is recorded in [`UpdateOutcome::failed`] and its
+    /// descendants are skipped. Commits already change-equivalent to one in
+    /// the parent's new history are dropped instead of re-picked; with
+    /// `force`, all of the branch's own commits are dropped.
     ///
-    /// Commits the branch has of its own that are already in the parent's new
-    /// history — change-equivalent to one of its commits, as when the branch
-    /// was rebased or squash-merged upstream — are dropped from the rebuild
-    /// instead of re-picked. With `force`, every one of the branch's own
-    /// commits is dropped and the branch collapses onto the parent's tip.
+    /// With `prune`, a branch with no commits of its own is removed with
+    /// [`Self::remove_and_reparent`]. The removal is never forced: a branch
+    /// that cannot be removed is recorded in [`UpdateOutcome::failed`]. The
+    /// default branch is never pruned.
     ///
-    /// With `prune`, a branch that holds no commits of its own is removed
-    /// with [`Self::remove_and_reparent`] and its children are reparented
-    /// onto its parent. Two ways a branch qualifies: it is already empty —
-    /// its tip equals its `gk-base-commit` bookmark — or the rebuild leaves
-    /// its tip on the parent's, every commit it held being in the parent's
-    /// history. An already empty branch is pruned even with `force`, since
-    /// removing it drops no commits; a branch a forced rebuild collapsed
-    /// onto the parent is not, since a forced collapse drops commits without
-    /// proving the work merged upstream. The default branch is never
-    /// pruned. The removal is never forced — a branch that cannot be removed
-    /// (a dirty worktree, say) is recorded in [`UpdateOutcome::failed`] and
-    /// its descendants are skipped.
-    ///
-    /// The pull's conflict handler, if any, is passed through to
-    /// [`Self::pull`]: it decides whether a conflicting commit is dropped and
-    /// the update continues. Branch rebuilds do not consult it — a rebuild
-    /// that conflicts fails into [`UpdateOutcome::failed`].
-    ///
-    /// With [`cancel_update_on_ctrl_c`]'s handler installed, Ctrl+C cancels
-    /// the update at its next check point: the pull restores the branch it
-    /// was updating, and the cancellation is reported as an error.
+    /// The pull's `on_conflict` handler is passed through to [`Self::pull`];
+    /// rebuild conflicts instead fail into [`UpdateOutcome::failed`]. With
+    /// [`cancel_update_on_ctrl_c`]'s handler installed, Ctrl+C cancels the
+    /// update at its next check point.
     ///
     /// ```no_run
     /// # use gitkeeper::GitKeeper;
@@ -1384,8 +1250,7 @@ impl GitKeeper {
                     ));
                 }
             }
-            // The managed order filtered in place, so the selection keeps
-            // its parent-first order.
+            // Keeps the selection in parent-first order.
             order
                 .into_iter()
                 .filter(|branch| branches.iter().any(|name| name == branch))
@@ -1458,21 +1323,18 @@ impl GitKeeper {
 
             match result {
                 Ok(UpdateStep::UpToDate) => up_to_date.push(branch),
-                Ok(UpdateStep::Empty) => {
-                    // The branch holds no commits of its own: nothing to keep.
-                    match self.remove_and_reparent(&branch, false) {
-                        Ok(()) => pruned.push(branch),
-                        Err(err) => {
-                            failed.push((branch.clone(), err));
-                            failed_names.insert(branch);
-                        }
+                Ok(UpdateStep::Empty) => match self.remove_and_reparent(&branch, false) {
+                    Ok(()) => pruned.push(branch),
+                    Err(err) => {
+                        failed.push((branch.clone(), err));
+                        failed_names.insert(branch);
                     }
-                }
+                },
                 Ok(UpdateStep::Rebuilt(base, RebuildOutcome::Done(tip)))
                     if prune && !force && branch != default_branch && tip == base =>
                 {
-                    // The rebuild kept every unmerged commit and still landed
-                    // on the parent: the branch's work is all merged upstream.
+                    // The rebuild keeps non-upstream commits, so landing back
+                    // on the parent's tip means all the work is upstream.
                     match self.remove_and_reparent(&branch, false) {
                         Ok(()) => pruned.push(branch),
                         Err(err) => {
@@ -1498,16 +1360,13 @@ impl GitKeeper {
         })
     }
 
-    /// Resolve a branch name to a full refname, local branch first.
+    /// Resolve a branch name to a full refname: the local branch first, then
+    /// the branch of the same name on `remote` (or
+    /// [`Self::default_remote`] when `None`).
     ///
     /// `name` is a branch name, not a revision: a sha, `HEAD~1`, or a full
-    /// refname is not accepted. The local branch wins over a remote branch
-    /// of the same name; otherwise the branch of that name on `remote` is
-    /// used (`refs/remotes/<remote>/<name>`), where `<remote>` is `remote`
-    /// or, when it is `None`, [`Self::default_remote`].
-    ///
-    /// Fails with [`git2::ErrorCode::NotFound`] when neither a local nor a
-    /// remote branch with this name exists.
+    /// refname is not accepted. Fails with [`git2::ErrorCode::NotFound`] when
+    /// neither a local nor a remote branch with this name exists.
     fn resolve_branch_ref(&self, name: &str, remote: Option<&str>) -> Result<String> {
         let local = format!("refs/heads/{name}");
         // Any error means "no such branch", not just NotFound: a malformed
@@ -1531,21 +1390,18 @@ impl GitKeeper {
     }
 }
 
-/// Set when Ctrl+C asks the update to cancel: the check points abort at the
-/// next safe moment instead of the signal killing the process mid-operation.
+/// Set by [`cancel_update_on_ctrl_c`]; the update aborts at its next check
+/// point.
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Make Ctrl+C cancel a running update: the signal no longer kills the
-/// process — it raises [`CANCELLED`], and the update's check points abort at
-/// the next safe moment, restoring the repository and reporting the
-/// cancellation. The CLI installs this for `gk update`; if a handler is
-/// already installed, Ctrl+C keeps its current behaviour.
+/// Make Ctrl+C cancel a running update instead of killing the process: the
+/// signal raises [`CANCELLED`] and the update aborts at its next check point.
+/// If a handler is already installed, Ctrl+C keeps its current behaviour.
 pub fn cancel_update_on_ctrl_c() {
     let _ = ctrlc::set_handler(|| CANCELLED.store(true, Ordering::SeqCst));
 }
 
-/// Whether Ctrl+C has asked to cancel: [`GitKeeper::update`]'s check points —
-/// and its conflict prompt — stop at the next one.
+/// Whether Ctrl+C has asked to cancel.
 pub fn cancelled() -> bool {
     #[cfg(test)]
     if CANCELLED_THIS_THREAD.with(|cancelled| cancelled.get()) {
@@ -1580,7 +1436,6 @@ impl Drop for CancelGuard {
     }
 }
 
-/// The error a cancelled update reports.
 fn cancelled_error() -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::User,
@@ -1589,8 +1444,6 @@ fn cancelled_error() -> git2::Error {
     )
 }
 
-/// Describe the conflicts in `index` as a [`PullConflict`]: the short id and
-/// summary of the commit being applied, and the paths that conflict.
 fn pull_conflict(
     repo: &Repository,
     commit_id: git2::Oid,
@@ -1618,9 +1471,6 @@ fn pull_conflict(
     })
 }
 
-/// The error a pull reports when a commit conflicts and the handler declines
-/// to drop it: the commit and the conflicting paths. The pull's error
-/// wrapping names the branch.
 fn pull_conflict_error(conflict: &PullConflict) -> git2::Error {
     git2::Error::new(
         git2::ErrorCode::Unmerged,
@@ -1635,8 +1485,7 @@ fn pull_conflict_error(conflict: &PullConflict) -> git2::Error {
 }
 
 /// Name the branch in a raw [`GitKeeper::pull`] error, keeping its code and
-/// class. `branch` is `None` while the branch is not known yet, e.g. when
-/// HEAD itself cannot be read.
+/// class. `branch` is `None` while the branch is not known yet.
 fn pull_error(branch: Option<&str>, err: git2::Error) -> git2::Error {
     let what = match branch {
         Some(branch) => format!("cannot pull {branch}"),
@@ -1651,12 +1500,12 @@ fn pull_error(branch: Option<&str>, err: git2::Error) -> git2::Error {
 
 /// The outcome of rebuilding one branch of a reparent onto a new base.
 enum RebuildOutcome {
-    /// The branch was rebuilt and any stashed changes restored; the value is
-    /// the branch's new tip.
+    /// Rebuilt and stashed changes restored; the value is the branch's new
+    /// tip.
     Done(git2::Oid),
-    /// The branch was rebuilt, but its stashed changes conflict with the
-    /// rebuilt history and remain in the stash list; the error is what the
-    /// whole reparent reports.
+    /// Rebuilt, but the stashed changes conflict with the rebuilt history
+    /// and remain in the stash list; the error is what the whole reparent
+    /// reports.
     StashConflict(git2::Error),
 }
 
@@ -1667,8 +1516,7 @@ enum UpdateStep {
     /// The branch holds no commits of its own — a `--prune` candidate,
     /// never the default branch.
     Empty,
-    /// The branch was rebuilt onto its parent's new tip: the tip it was
-    /// rebuilt onto, and the rebuild's outcome.
+    /// The branch was rebuilt onto its parent's new tip.
     Rebuilt(git2::Oid, RebuildOutcome),
 }
 
@@ -1876,8 +1724,8 @@ mod create_branch_tests {
         repo.add_origin("main");
         repo.add_remote("upstream", "main");
         // Move upstream/main ahead of origin/main so the two candidate bases
-        // differ; the default remote is origin (it wins among remotes with a
-        // HEAD ref), so only an explicit `upstream` picks the newer base.
+        // differ; origin is the default remote, so only an explicit `upstream`
+        // picks the newer base.
         repo.write_file("upstream-only.txt", "newer");
         repo.commit_all("upstream-only commit");
         repo.git_run(&["push", "-q", "upstream", "main"]);
@@ -1920,8 +1768,7 @@ mod create_branch_tests {
             "`from` resolves against the given remote when it is not a local branch"
         );
 
-        // Without the remote, `topic` exists neither locally nor on origin,
-        // so the creation fails naming both refs it looked for.
+        // Without the remote, `topic` exists neither locally nor on origin.
         let err = repo
             .keeper()
             .create("feature2", Some("topic"), None, false)
@@ -2036,10 +1883,9 @@ mod create_branch_tests {
     fn stale_parent_is_cleared_when_recreating_without_from() {
         let mut repo = TestRepo::new("main");
         repo.add_origin("main");
-        // Leave stale keys behind, pointing at a commit that is not the default
-        // base. Branch deletion removes the branch's whole `branch.<name>.*`
-        // section (and renaming moves it to the new name), so stale keys can
-        // only come from hand-written config, which `create` must not inherit.
+        // Branch deletion removes the branch's whole `branch.<name>.*`
+        // section, so stale keys can only come from hand-written config,
+        // which `create` must not inherit.
         repo.git_run(&["branch", "topic"]);
         repo.write_file("topic-only.txt", "topic");
         repo.commit_all("topic moves ahead");
@@ -2510,7 +2356,6 @@ mod commits_in_range_tests {
         repo.commit_all("second");
         repo.write_file("c.txt", "3");
         repo.commit_all("third");
-        // Mark the start of the range with a branch.
         repo.git_run(&["branch", "base", "HEAD~3"]);
 
         let gk = repo.keeper();
@@ -3522,8 +3367,7 @@ mod pull_tests {
         repo.write_file("local.txt", "local content");
         repo.commit_all("local commit");
 
-        // A remote commit on top of the base commit, not the local one, so
-        // the pull replays the local commit onto it.
+        // A remote commit on top of the base commit, not the local one.
         advance_remote(&repo, "main~1", "remote.txt", "remote commit");
 
         let outcome = repo.keeper().pull("origin", None).unwrap();
@@ -4601,8 +4445,7 @@ mod reparent_tests {
             .unwrap_err();
 
         // libgit2's cherrypick leaves the index conflicted and reports success;
-        // the wrapper reports the conflict as Unmerged, naming the commit and
-        // the conflicting paths — the same error gk cherry-pick gives.
+        // the wrapper surfaces that as Unmerged.
         assert_eq!(err.code(), git2::ErrorCode::Unmerged);
         assert_eq!(
             repo.git_stdout(&["rev-parse", "refs/heads/A"]),
@@ -4652,8 +4495,6 @@ mod reparent_tests {
         commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
         commit_in_worktree(&repo, "B", "b.txt", "B content", "b commit");
 
-        // Advance the default branch and push it, so the remote default
-        // moves ahead of the stack.
         repo.write_file("main.txt", "main content");
         repo.commit_all("main commit");
         repo.git_run(&["push", "-q", "origin", "main"]);

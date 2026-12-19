@@ -17,8 +17,7 @@ type Result<T> = std::result::Result<T, git2::Error>;
 /// reported by [`GitKeeper::sync_status`] and [`Worktree::sync_status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchState {
-    /// The remote has no branch with this name, so the branch has not been
-    /// pushed.
+    /// The remote has no branch with this name.
     NotPushed,
     /// The branch exists on the remote, with `ahead` local commits the remote
     /// does not have and `behind` remote commits the local branch does not.
@@ -26,8 +25,6 @@ pub enum BranchState {
 }
 
 impl BranchState {
-    /// Whether the branch is fully in sync with its remote copy: everything
-    /// local has been pushed and the remote has nothing new.
     pub fn is_in_sync(&self) -> bool {
         matches!(
             self,
@@ -39,12 +36,9 @@ impl BranchState {
     }
 }
 
-/// Compare `branch` with `refs/remotes/{remote}/{branch}`: how many commits
-/// each side has that the other does not.
-///
-/// `None` when the local branch does not exist (e.g. a detached `HEAD` has no
-/// branch to compare); [`BranchState::NotPushed`] when the branch exists
-/// locally but the remote has no branch with that name.
+/// `None` when the local branch does not exist (a detached `HEAD` has no
+/// branch); [`BranchState::NotPushed`] when the branch exists locally but
+/// the remote has no branch with that name.
 fn branch_state(repo: &Repository, branch: &str, remote: &str) -> Result<Option<BranchState>> {
     let local = match repo.refname_to_id(&format!("refs/heads/{branch}")) {
         Ok(oid) => oid,
@@ -52,11 +46,8 @@ fn branch_state(repo: &Repository, branch: &str, remote: &str) -> Result<Option<
     };
     let remote_id = match repo.refname_to_id(&format!("refs/remotes/{remote}/{branch}")) {
         Ok(oid) => oid,
-        // The branch exists locally but the remote has no copy of it.
         Err(_) => return Ok(Some(BranchState::NotPushed)),
     };
-    // Each side counts the commits reachable from itself but not the other,
-    // like `git rev-list --left-right --count`.
     let mut walk = repo.revwalk()?;
     walk.push(local)?;
     walk.hide(remote_id)?;
@@ -77,9 +68,7 @@ pub enum PullOutcome {
     UpToDate,
     /// The branch was rebased onto `{remote}/{branch}`.
     Updated {
-        /// The branch that was updated.
         branch: String,
-        /// The remote it was updated from.
         remote: String,
         /// Commits skipped because their patches are already upstream.
         skipped_commits: usize,
@@ -97,9 +86,7 @@ pub enum PullOutcome {
 pub struct PullConflict {
     /// The conflicting commit's short id.
     pub commit: String,
-    /// The conflicting commit's summary line.
     pub summary: String,
-    /// The paths that conflict.
     pub paths: Vec<String>,
 }
 
@@ -121,7 +108,6 @@ pub struct ReparentOutcome {
 /// or failed.
 #[derive(Debug)]
 pub struct UpdateOutcome {
-    /// The pull of the default branch from the remote.
     pub pull: PullOutcome,
     /// The branches whose history was rebuilt onto their parent's new tip,
     /// parent-first.
