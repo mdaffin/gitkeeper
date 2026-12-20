@@ -279,6 +279,40 @@ impl GitKeeper {
         default_remote(&self.inner, branch.as_deref())
     }
 
+    /// The name of the default branch of `remote`, from the symbolic
+    /// `refs/remotes/<remote>/HEAD` ref.
+    pub fn default_branch(&self, remote: &str) -> Result<String> {
+        let prefix = format!("refs/remotes/{remote}/");
+        let head_ref = self
+            .inner
+            .find_reference(&format!("{prefix}HEAD"))
+            .map_err(|err| {
+                if err.code() == git2::ErrorCode::NotFound {
+                    git2::Error::new(
+                        git2::ErrorCode::NotFound,
+                        git2::ErrorClass::Reference,
+                        format!(
+                            "remote `{remote}` has no default branch: \
+                             {prefix}HEAD does not exist"
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        head_ref
+            .symbolic_target()?
+            .and_then(|target| target.strip_prefix(&prefix))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                git2::Error::new(
+                    git2::ErrorCode::NotFound,
+                    git2::ErrorClass::Reference,
+                    format!("remote `{remote}` has no default branch"),
+                )
+            })
+    }
+
     /// Iterator over commits reachable from `to` but not from `from` — the
     /// equivalent of `git log <from>..<to>`.
     ///
@@ -2562,6 +2596,23 @@ mod default_remote_tests {
         repo.git_run(&["remote", "set-head", "--delete", "two"]);
 
         assert!(repo.keeper().default_remote().is_err());
+    }
+
+    #[test]
+    fn default_branch_reads_the_remote_head_ref() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+
+        assert_eq!(repo.keeper().default_branch("origin").unwrap(), "main");
+    }
+
+    #[test]
+    fn default_branch_errors_without_a_remote_head_ref() {
+        let mut repo = TestRepo::new("main");
+        repo.add_remote("origin", "main");
+        repo.git_run(&["remote", "set-head", "--delete", "origin"]);
+
+        assert!(repo.keeper().default_branch("origin").is_err());
     }
 
     #[test]

@@ -120,6 +120,11 @@ impl Worktree {
         default_remote(&self.repo, branch.as_deref())
     }
 
+    /// The URL `remote` fetches from, as configured for the repository.
+    pub fn remote_url(&self, remote: &str) -> Result<String> {
+        Ok(self.repo.find_remote(remote)?.url()?.to_string())
+    }
+
     /// Push this worktree's branch to `remote`, setting it as the branch's
     /// upstream.
     ///

@@ -4,9 +4,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use color_eyre::eyre::{ContextCompat, Result, bail};
+use color_eyre::eyre::{ContextCompat, Result, WrapErr, bail};
 use http::Uri;
 use octocrab::Octocrab;
 use serde_json::{Value, json};
@@ -20,6 +20,44 @@ const CLIENT_ID: &str = "Iv23liuC5VkUEWCkROVT";
 
 /// The host logins are stored for.
 const HOST: &str = "github.com";
+
+/// A GitHub repository: its owner and name, without the `.git` suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    pub owner: String,
+    pub name: String,
+}
+
+/// The GitHub repository a remote URL points at. Understands the `https://`
+/// and scp-like (`git@host:path`) forms; only `github.com` remotes are
+/// supported.
+pub fn parse_remote(url: &str) -> Result<Repo> {
+    let (host, path) = match url.split_once("://") {
+        Some((_, rest)) => {
+            let rest = rest.split_once('@').map_or(rest, |(_, rest)| rest);
+            rest.split_once('/')
+                .with_context(|| format!("cannot read a GitHub repository from {url}"))?
+        }
+        None => url
+            .split_once('@')
+            .map_or(url, |(_, rest)| rest)
+            .split_once(':')
+            .with_context(|| format!("cannot read a GitHub repository from {url}"))?,
+    };
+    if host != HOST {
+        bail!("only {HOST} remotes are supported, not {host}");
+    }
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.rsplitn(2, '/');
+    match (parts.next(), parts.next()) {
+        (Some(name), Some(owner)) if !name.is_empty() && !owner.is_empty() => Ok(Repo {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        }),
+        _ => bail!("cannot read a GitHub repository from {url}"),
+    }
+}
 
 /// Run the device-flow login: show a one-time code for the user to enter at
 /// GitHub, poll until they authorize, and store the resulting token.
@@ -119,6 +157,73 @@ async fn username(token: &str) -> Result<String> {
     Ok(crab.current().user().await?.login)
 }
 
+/// The API client for the stored login, refreshed when its token has expired.
+/// `GITHUB_TOKEN` or `GH_TOKEN` is the headless fallback.
+pub async fn client() -> Result<Octocrab> {
+    let token = resolve_token().await?;
+    Ok(Octocrab::builder().personal_token(token).build()?)
+}
+
+async fn resolve_token() -> Result<String> {
+    if let Some(entry) = stored_entry()? {
+        let expired = entry["expires_at"]
+            .as_i64()
+            .is_some_and(|expires_at| expires_at <= unix_now());
+        if !expired {
+            if let Some(token) = entry["token"].as_str() {
+                return Ok(token.to_owned());
+            }
+        } else if let Some(refresh_token) = entry["refresh_token"].as_str() {
+            return refresh(refresh_token).await;
+        } else {
+            bail!("the stored GitHub token has expired; run `gk auth login` again");
+        }
+    }
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Some(token) = std::env::var(var).ok().filter(|token| !token.is_empty()) {
+            return Ok(token);
+        }
+    }
+    bail!("not logged in to GitHub; run `gk auth login` or set GITHUB_TOKEN");
+}
+
+/// The stored entry for [`HOST`], if the hosts file has one.
+fn stored_entry() -> Result<Option<Value>> {
+    let hosts: Value = std::fs::read_to_string(hosts_path()?)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    Ok(hosts.get(HOST).cloned())
+}
+
+/// Exchange `refresh_token` for a fresh token pair, store it, and return the
+/// new access token.
+async fn refresh(refresh_token: &str) -> Result<String> {
+    let crab = Octocrab::builder()
+        .base_uri("https://github.com")?
+        .add_header(http::header::ACCEPT, "application/json".to_owned())
+        .build()?;
+    let value = post_json(
+        &crab,
+        "/login/oauth/access_token",
+        &json!({
+            "client_id": CLIENT_ID,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }),
+    )
+    .await
+    .context("refreshing the GitHub token failed; run `gk auth login` again")?;
+    let token = value["access_token"]
+        .as_str()
+        .context("GitHub returned no access token")?;
+    let user = stored_entry()?
+        .and_then(|entry| entry["user"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    save_token(&hosts_path()?, hosts_entry(&user, &value))?;
+    Ok(token.to_owned())
+}
+
 /// The stored logins: `$XDG_CONFIG_HOME/gitkeeper/hosts.json`, falling back
 /// to `~/.config/gitkeeper/hosts.json`.
 fn hosts_path() -> Result<PathBuf> {
@@ -133,7 +238,7 @@ fn hosts_path() -> Result<PathBuf> {
 }
 
 /// The entry stored for a login: the token, its refresh token when the app
-/// issued one, and the user it belongs to.
+/// issued one, when the token expires, and the user it belongs to.
 fn hosts_entry(user: &str, response: &Value) -> Value {
     let mut entry = serde_json::Map::new();
     entry.insert("user".into(), json!(user));
@@ -141,7 +246,20 @@ fn hosts_entry(user: &str, response: &Value) -> Value {
     if let Some(refresh_token) = response["refresh_token"].as_str() {
         entry.insert("refresh_token".into(), json!(refresh_token));
     }
+    if let Some(expires_in) = response["expires_in"].as_i64() {
+        entry.insert(
+            "expires_at".into(),
+            json!(unix_now().saturating_add(expires_in)),
+        );
+    }
     Value::Object(entry)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or_default()
 }
 
 /// Store `entry` for [`HOST`], keeping any other hosts in the file, readable
@@ -168,8 +286,66 @@ fn save_token(path: &Path, entry: Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `head` — a branch name in `repo` — has an open pull request.
+pub async fn has_open_pr(crab: &Octocrab, repo: &Repo, head: &str) -> Result<bool> {
+    let pulls = crab
+        .pulls(repo.owner.as_str(), repo.name.as_str())
+        .list()
+        .state(octocrab::params::State::Open)
+        .head(format!("{}:{head}", repo.owner))
+        .send()
+        .await?;
+    Ok(!pulls.items.is_empty())
+}
+
+/// Open a pull request for `head` against `base` in `repo`, unless one is
+/// already open for the branch, and print its URL. Returns the URL.
+pub async fn open_pr(
+    crab: &Octocrab,
+    repo: &Repo,
+    head: &str,
+    base: &str,
+    title: &str,
+    body: Option<&str>,
+    draft: bool,
+) -> Result<String> {
+    let existing = crab
+        .pulls(repo.owner.as_str(), repo.name.as_str())
+        .list()
+        .state(octocrab::params::State::Open)
+        .head(format!("{}:{head}", repo.owner))
+        .send()
+        .await?;
+    if let Some(pr) = existing.items.first() {
+        let url = pr
+            .html_url
+            .as_ref()
+            .context("GitHub returned no PR URL")?
+            .to_string();
+        println!("PR already open: {url}");
+        return Ok(url);
+    }
+
+    let pulls = crab.pulls(repo.owner.as_str(), repo.name.as_str());
+    let mut create = pulls.create(title, head, base);
+    if draft {
+        create = create.draft(true);
+    }
+    if let Some(body) = body {
+        create = create.body(body);
+    }
+    let pr = create.send().await?;
+    let url = pr
+        .html_url
+        .as_ref()
+        .context("GitHub returned no PR URL")?
+        .to_string();
+    println!("{} Opened PR #{}: {url}", color::green("✓"), pr.number);
+    Ok(url)
+}
+
 /// Best effort: no browser to open is not a failed login.
-fn open_browser(url: &str) {
+pub fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(target_os = "macos"))]
@@ -229,5 +405,46 @@ mod tests {
         let entry = hosts_entry("mdaffin", &json!({"access_token": "ghu_secret"}));
         assert!(entry.get("refresh_token").is_none());
         assert_eq!(entry["token"], json!("ghu_secret"));
+    }
+
+    #[test]
+    fn hosts_entry_records_the_expiry_when_github_gives_one() {
+        let before = unix_now();
+        let entry = hosts_entry(
+            "mdaffin",
+            &json!({"access_token": "ghu_secret", "expires_in": 28800}),
+        );
+        let expires_at = entry["expires_at"].as_i64().unwrap();
+        assert!(expires_at >= before + 28800);
+
+        let entry = hosts_entry("mdaffin", &json!({"access_token": "ghu_secret"}));
+        assert!(entry.get("expires_at").is_none());
+    }
+
+    #[test]
+    fn parse_remote_reads_the_repository_from_the_usual_url_forms() {
+        for url in [
+            "git@github.com:mdaffin/gitkeeper.git",
+            "ssh://git@github.com/mdaffin/gitkeeper.git",
+            "https://github.com/mdaffin/gitkeeper.git",
+            "https://github.com/mdaffin/gitkeeper",
+        ] {
+            assert_eq!(
+                parse_remote(url).unwrap(),
+                Repo {
+                    owner: "mdaffin".to_string(),
+                    name: "gitkeeper".to_string(),
+                },
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_remote_rejects_other_hosts_and_unreadable_urls() {
+        assert!(parse_remote("git@gitlab.com:mdaffin/gitkeeper.git").is_err());
+        assert!(parse_remote("https://gitlab.com/mdaffin/gitkeeper.git").is_err());
+        assert!(parse_remote("https://github.com/mdaffin").is_err());
+        assert!(parse_remote("nonsense").is_err());
     }
 }
