@@ -629,8 +629,8 @@ impl GitKeeper {
         let mut rebuilt = Vec::new();
         let mut base = new_base;
         for (index, (name, _, bookmark)) in originals.iter().enumerate() {
-            match self.rebuild_branch_onto(name, *bookmark, base, false) {
-                Ok(RebuildOutcome::Done(new_tip)) => {
+            match self.rebuild_branch_onto(name, *bookmark, base, Some(base), false) {
+                Ok(RebuildOutcome::Done(new_tip, _)) => {
                     rebuilt.push(name.clone());
                     base = new_tip;
                 }
@@ -789,14 +789,40 @@ impl GitKeeper {
         Ok(dropped)
     }
 
+    /// Whether `oid` is an ancestor of (or equal to) `other` in the commit
+    /// graph. Unrelated histories are not ancestors of each other.
+    fn is_ancestor(&self, oid: git2::Oid, other: git2::Oid) -> bool {
+        self.inner
+            .merge_base(oid, other)
+            .is_ok_and(|base| base == oid)
+    }
+
+    /// The tip of `branch`'s parent on `remote` — the parent's
+    /// remote-tracking branch — when that ref exists. A branch with no
+    /// recorded parent hangs off the default branch.
+    fn parent_remote_tip(
+        &self,
+        parent: Option<&str>,
+        default_branch: &str,
+        remote: &str,
+    ) -> Option<git2::Oid> {
+        let parent = parent.unwrap_or(default_branch);
+        self.inner
+            .refname_to_id(&format!("refs/remotes/{remote}/{parent}"))
+            .ok()
+    }
+
     /// Rebuild `branch` onto `new_base`: stash its uncommitted tracked
     /// changes, reset the branch to `new_base`, re-pick its own commits
     /// (`base..branch`) oldest-first, move the `gk-base-commit` bookmark to
     /// `new_base`, and restore the stash.
     ///
-    /// Own commits change-equivalent to one in the parent's new history (see
+    /// Own commits change-equivalent to one in `applied_in`'s history (see
     /// [`Self::already_applied`]) are dropped instead of re-picked; with
-    /// `force`, all own commits are dropped.
+    /// `force`, all own commits are dropped. `applied_in` is the history
+    /// that counts as upstream — normally the parent's remote-tracking tip,
+    /// so a commit that only local main holds is kept; `None` scans nothing
+    /// and drops nothing.
     ///
     /// On failure the branch is restored to its original tip and bookmark and
     /// any stash taken is popped back, best-effort, before the error is
@@ -808,6 +834,7 @@ impl GitKeeper {
         branch: &str,
         base: git2::Oid,
         new_base: git2::Oid,
+        applied_in: Option<git2::Oid>,
         force: bool,
     ) -> Result<RebuildOutcome> {
         let mut worktree = self.worktree_for_branch(branch)?;
@@ -821,14 +848,15 @@ impl GitKeeper {
 
         if force {
             own.clear();
-        } else {
+        } else if let Some(applied_in) = applied_in {
             let dropped = self.already_applied(
                 &base.to_string(),
                 &original_tip.to_string(),
-                &new_base.to_string(),
+                &applied_in.to_string(),
             )?;
             own.retain(|id| !dropped.contains(id));
         }
+        let all_dropped = own.is_empty();
 
         let stashed = worktree.stash_tracked_changes()?;
 
@@ -852,7 +880,7 @@ impl GitKeeper {
                     )));
                 }
                 let tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
-                Ok(RebuildOutcome::Done(tip))
+                Ok(RebuildOutcome::Done(tip, all_dropped))
             }
             Err(err) => {
                 let _ = worktree.hard_reset_to(&original_tip.to_string());
@@ -1220,14 +1248,18 @@ impl GitKeeper {
     /// `gk-base-commit` bookmark — is re-picked onto the parent's new tip,
     /// stashing and restoring uncommitted changes like [`Self::pull`]. A
     /// branch that fails is recorded in [`UpdateOutcome::failed`] and its
-    /// descendants are skipped. Commits already change-equivalent to one in
-    /// the parent's new history are dropped instead of re-picked; with
-    /// `force`, all of the branch's own commits are dropped.
+    /// descendants are skipped. Commits already change-equivalent to one on
+    /// the parent's remote-tracking branch — not merely on local main,
+    /// which may hold unpushed commits — are dropped instead of re-picked;
+    /// with `force`, all of the branch's own commits are dropped.
     ///
-    /// With `prune`, a branch with no commits of its own is removed with
-    /// [`Self::remove_and_reparent`]. The removal is never forced: a branch
-    /// that cannot be removed is recorded in [`UpdateOutcome::failed`]. The
-    /// default branch is never pruned.
+    /// With `prune`, a branch whose work is provably upstream is removed
+    /// with [`Self::remove_and_reparent`]: every one of its own commits was
+    /// dropped as already applied, re-picking them landed on a parent tip
+    /// that is itself on the remote, or it holds no commits of its own on a
+    /// base the remote already contains. The removal is never forced: a
+    /// branch that cannot be removed is recorded in
+    /// [`UpdateOutcome::failed`]. The default branch is never pruned.
     ///
     /// The pull's `on_conflict` handler is passed through to [`Self::pull`];
     /// rebuild conflicts instead fail into [`UpdateOutcome::failed`]. With
@@ -1349,8 +1381,9 @@ impl GitKeeper {
                 return Err(cancelled_error());
             }
             let result = (|| -> Result<UpdateStep> {
-                if let Some(parent) = self.parent(&branch)?
-                    && failed_names.contains(&parent)
+                let parent = self.parent(&branch)?;
+                if let Some(parent) = parent.as_deref()
+                    && failed_names.contains(parent)
                 {
                     return Err(git2::Error::new(
                         git2::ErrorCode::Invalid,
@@ -1358,6 +1391,11 @@ impl GitKeeper {
                         format!("skipped: its parent `{parent}` failed to update"),
                     ));
                 }
+                // What counts as upstream for this branch: the parent's
+                // remote-tracking tip, not local main, which may hold
+                // commits that were never pushed.
+                let remote_tip =
+                    self.parent_remote_tip(parent.as_deref(), &default_branch, &remote_name);
 
                 let base = match self.parent_ref(&branch)? {
                     Some(reference) => self.inner.refname_to_id(&reference)?,
@@ -1373,41 +1411,51 @@ impl GitKeeper {
                 };
                 if prune && branch != default_branch {
                     let tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
-                    if tip == bookmark {
-                        return Ok(UpdateStep::Empty);
+                    // Prune an empty branch only when its base is provably
+                    // upstream: an ancestor of the parent's remote tip.
+                    if tip == bookmark
+                        && remote_tip
+                            .is_some_and(|remote_tip| self.is_ancestor(bookmark, remote_tip))
+                    {
+                        return Ok(UpdateStep::Prunable);
                     }
                 }
                 if base == bookmark {
                     return Ok(UpdateStep::UpToDate);
                 }
-                self.rebuild_branch_onto(&branch, bookmark, base, force)
-                    .map(|outcome| UpdateStep::Rebuilt(base, outcome))
+                match self.rebuild_branch_onto(&branch, bookmark, base, remote_tip, force) {
+                    // Landing back on the parent's tip with every own commit
+                    // dropped — or the re-picks all already applied on a tip
+                    // that is itself on the remote — means the branch's work
+                    // is provably upstream.
+                    Ok(RebuildOutcome::Done(tip, all_dropped))
+                        if prune
+                            && !force
+                            && branch != default_branch
+                            && tip == base
+                            && (all_dropped
+                                || remote_tip.is_some_and(|remote_tip| {
+                                    self.is_ancestor(base, remote_tip)
+                                })) =>
+                    {
+                        Ok(UpdateStep::Prunable)
+                    }
+                    Ok(outcome) => Ok(UpdateStep::Rebuilt(outcome)),
+                    Err(err) => Err(err),
+                }
             })();
 
             match result {
                 Ok(UpdateStep::UpToDate) => up_to_date.push(branch),
-                Ok(UpdateStep::Empty) => match self.remove_and_reparent(&branch, false) {
+                Ok(UpdateStep::Prunable) => match self.remove_and_reparent(&branch, false) {
                     Ok(()) => pruned.push(branch),
                     Err(err) => {
                         failed.push((branch.clone(), err));
                         failed_names.insert(branch);
                     }
                 },
-                Ok(UpdateStep::Rebuilt(base, RebuildOutcome::Done(tip)))
-                    if prune && !force && branch != default_branch && tip == base =>
-                {
-                    // The rebuild keeps non-upstream commits, so landing back
-                    // on the parent's tip means all the work is upstream.
-                    match self.remove_and_reparent(&branch, false) {
-                        Ok(()) => pruned.push(branch),
-                        Err(err) => {
-                            failed.push((branch.clone(), err));
-                            failed_names.insert(branch);
-                        }
-                    }
-                }
-                Ok(UpdateStep::Rebuilt(_, RebuildOutcome::Done(_))) => updated.push(branch),
-                Ok(UpdateStep::Rebuilt(_, RebuildOutcome::StashConflict(err))) | Err(err) => {
+                Ok(UpdateStep::Rebuilt(RebuildOutcome::Done(..))) => updated.push(branch),
+                Ok(UpdateStep::Rebuilt(RebuildOutcome::StashConflict(err))) | Err(err) => {
                     failed.push((branch.clone(), err));
                     failed_names.insert(branch);
                 }
@@ -1563,9 +1611,11 @@ fn pull_error(branch: Option<&str>, err: git2::Error) -> git2::Error {
 
 /// The outcome of rebuilding one branch of a reparent onto a new base.
 enum RebuildOutcome {
-    /// Rebuilt and stashed changes restored; the value is the branch's new
-    /// tip.
-    Done(git2::Oid),
+    /// Rebuilt and stashed changes restored; the values are the branch's new
+    /// tip and whether every one of its own commits was dropped as already
+    /// applied — vacuously `true` when it had none to begin with or the
+    /// rebuild was forced.
+    Done(git2::Oid, bool),
     /// Rebuilt, but the stashed changes conflict with the rebuilt history
     /// and remain in the stash list; the error is what the whole reparent
     /// reports.
@@ -1576,11 +1626,11 @@ enum RebuildOutcome {
 enum UpdateStep {
     /// The parent has not moved; rebuilding would only rewrite shas.
     UpToDate,
-    /// The branch holds no commits of its own — a `--prune` candidate,
+    /// The branch's work is provably upstream — a `--prune` candidate,
     /// never the default branch.
-    Empty,
+    Prunable,
     /// The branch was rebuilt onto its parent's new tip.
-    Rebuilt(git2::Oid, RebuildOutcome),
+    Rebuilt(RebuildOutcome),
 }
 
 /// The config key holding the parent branch name of `branch`. The branch
@@ -5155,6 +5205,41 @@ q6
             repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
             "second commit\nmain extends the region\nsquashed a commit\nbase content\ninitial"
         );
+    }
+
+    #[test]
+    fn update_prune_keeps_a_branch_whose_equivalent_is_only_on_local_main() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+
+        repo.keeper().create("A", None, None, false).unwrap();
+        commit_in_worktree(&repo, "A", "a.txt", "A content", "a commit");
+
+        // The same change lands on local main but stays unpushed: nothing
+        // on the remote proves A's work is upstream, so --prune must keep
+        // the branch.
+        repo.write_file("a.txt", "A content");
+        repo.commit_all("the same change, only local");
+
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.pruned.is_empty(), "A's change is not upstream");
+        assert!(repo.has_branch("A"));
+        assert_eq!(
+            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
+            repo.git_stdout(&["rev-parse", "refs/heads/main"]),
+            "the re-pick is already applied on main's tip, and A stays"
+        );
+
+        // A second update must not prune it either: A now sits on main's
+        // unpushed tip with its bookmark there, holding no commits of its
+        // own — but the base is not on the remote.
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert!(outcome.pruned.is_empty());
+        assert!(repo.has_branch("A"));
     }
 
     #[test]
