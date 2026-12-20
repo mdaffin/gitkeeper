@@ -724,8 +724,13 @@ fn pr(
         .build()
         .map_err(err_to_error)?;
     let url = runtime.block_on(async {
-        let crab = github::client().await?;
-        if stacked && !github::has_open_pr(&crab, &gh_repo, &base).await? {
+        if stacked
+            && !github::authorized(|crab| {
+                let (gh_repo, base) = (gh_repo.clone(), base.clone());
+                async move { github::has_open_pr(&crab, &gh_repo, &base).await }
+            })
+            .await?
+        {
             bail!("the parent branch {base} has no open PR; open one first with `gk pr -b {base}`");
         }
         worktree.push(&remote, force)?;
@@ -736,15 +741,27 @@ fn pr(
             color::remote(&remote)
         );
         let (title, body) = pr_title_and_body(&repo, &branch)?;
-        github::open_pr(
-            &crab,
-            &gh_repo,
-            &branch,
-            &base,
-            &title,
-            body.as_deref(),
-            draft,
-        )
+        github::authorized(|crab| {
+            let (gh_repo, branch, base, title, body) = (
+                gh_repo.clone(),
+                branch.clone(),
+                base.clone(),
+                title.clone(),
+                body.clone(),
+            );
+            async move {
+                github::open_pr(
+                    &crab,
+                    &gh_repo,
+                    &branch,
+                    &base,
+                    &title,
+                    body.as_deref(),
+                    draft,
+                )
+                .await
+            }
+        })
         .await
     })?;
     if !no_web {

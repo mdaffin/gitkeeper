@@ -582,6 +582,7 @@ dependencies = [
  "dialoguer",
  "git2",
  "http",
+ "http-body-util",
  "octocrab",
  "quickcheck",
  "quickcheck_macros",

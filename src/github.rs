@@ -1,14 +1,15 @@
 //! Token resolution and the octocrab client shared by `gk auth login`, `gk pr`,
 //! `gk cherry-pick --pr`, and `gk status`.
 
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use color_eyre::eyre::{ContextCompat, Result, WrapErr, bail};
-use http::Uri;
-use octocrab::Octocrab;
+use color_eyre::eyre::{ContextCompat, Report, Result, WrapErr, bail};
+use http::{StatusCode, Uri};
+use octocrab::{Error as OctocrabError, Octocrab};
 use serde_json::{Value, json};
 
 use crate::color;
@@ -162,6 +163,40 @@ async fn username(token: &str) -> Result<String> {
 pub async fn client() -> Result<Octocrab> {
     let token = resolve_token().await?;
     Ok(Octocrab::builder().personal_token(token).build()?)
+}
+
+/// Run `f` against the stored login's client. When the API rejects the token
+/// with a 401 — its expiry bookkeeping can be stale — refresh the login and
+/// retry once.
+pub async fn authorized<F, Fut, T>(f: F) -> Result<T>
+where
+    F: Fn(Octocrab) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let crab = client().await?;
+    match f(crab).await {
+        Err(err) if is_unauthorized(&err) => {
+            if let Some(entry) = stored_entry()? {
+                if let Some(refresh_token) = entry["refresh_token"].as_str() {
+                    let token = refresh(refresh_token).await?;
+                    return f(Octocrab::builder().personal_token(token).build()?).await;
+                }
+                return Err(
+                    err.wrap_err("the stored GitHub token has expired; run `gk auth login` again")
+                );
+            }
+            Err(err)
+        }
+        result => result,
+    }
+}
+
+/// Whether the error is GitHub rejecting the token.
+fn is_unauthorized(err: &Report) -> bool {
+    let Some(OctocrabError::GitHub { source, .. }) = err.downcast_ref::<OctocrabError>() else {
+        return false;
+    };
+    source.status_code == StatusCode::UNAUTHORIZED
 }
 
 async fn resolve_token() -> Result<String> {
@@ -419,6 +454,45 @@ mod tests {
 
         let entry = hosts_entry("mdaffin", &json!({"access_token": "ghu_secret"}));
         assert!(entry.get("expires_at").is_none());
+    }
+
+    #[test]
+    fn is_unauthorized_detects_a_rejected_token() {
+        let err = github_error(401, r#"{"message":"Bad credentials"}"#);
+        assert!(is_unauthorized(&err));
+    }
+
+    #[test]
+    fn is_unauthorized_ignores_other_errors() {
+        // A 403 is a permissions problem, not a dead token.
+        let err = github_error(403, r#"{"message":"Forbidden"}"#);
+        assert!(!is_unauthorized(&err));
+
+        // An error that did not come from the API.
+        let err = Report::from(std::io::Error::other("connection reset"));
+        assert!(!is_unauthorized(&err));
+    }
+
+    /// A real octocrab API error for `status` and body, as the transport
+    /// builds it from a response.
+    fn github_error(status: u16, body: &'static str) -> Report {
+        use octocrab::OctoBody;
+
+        use http_body_util::combinators::BoxBody;
+
+        let response = http::Response::builder()
+            .status(status)
+            .body(BoxBody::new(OctoBody::from(body)))
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        Report::from(
+            runtime
+                .block_on(octocrab::map_github_error(response))
+                .unwrap_err(),
+        )
     }
 
     #[test]
