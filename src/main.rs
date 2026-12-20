@@ -267,7 +267,7 @@ fn cherry_pick(
         None => repo.create(&branch, from.as_deref(), remote.as_deref(), force)?,
     };
 
-    worktree.cherry_pick(&commits)?;
+    worktree.cherry_pick(&commits, true)?;
 
     if push {
         let push_remote = match &remote {

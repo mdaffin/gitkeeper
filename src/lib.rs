@@ -118,9 +118,9 @@ pub struct UpdateOutcome {
     /// The branches `--prune` removed because their work is provably
     /// upstream: every own commit dropped as change-equivalent to one on
     /// the parent's remote-tracking branch, re-picks landing on a parent tip
-    /// that is itself on the remote, or no own commits on a base the remote
-    /// already contains. Their children were reparented onto their parent.
-    /// The default branch is never pruned. Empty without `prune`.
+    /// that is itself on the remote, or no own commits at all. Their
+    /// children were reparented onto their parent. The default branch is
+    /// never pruned. Empty without `prune`.
     pub pruned: Vec<String>,
     /// The branches that could not be rebuilt, or could not be pruned after
     /// rebuilding, each with the error reported for it. A failed branch's

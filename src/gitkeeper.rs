@@ -659,7 +659,8 @@ impl GitKeeper {
     /// added and removed lines — binary files contribute their blob ids
     /// instead. Unlike a patch-id this ignores context and line numbers, so
     /// a commit squash-merged after an unrelated change rewrote nearby lines
-    /// still matches its own. A commit with more than one parent is `None`.
+    /// still matches its own. A commit with more than one parent, or one
+    /// that changes nothing, is `None`.
     fn change_signature(&self, commit: &git2::Commit<'_>) -> Result<Option<Vec<u8>>> {
         if commit.parent_count() > 1 {
             return Ok(None);
@@ -731,6 +732,11 @@ impl GitKeeper {
                 true
             };
             diff.foreach(&mut file_cb, Some(&mut binary_cb), None, Some(&mut line_cb))?;
+        }
+        if files.is_empty() && binaries.is_empty() && lines.is_empty() {
+            // A commit that changes nothing has no change to be equivalent
+            // to; `None` keeps it out of matching, like a merge commit.
+            return Ok(None);
         }
         files.extend(binaries);
         files.extend(lines);
@@ -824,6 +830,11 @@ impl GitKeeper {
     /// so a commit that only local main holds is kept; `None` scans nothing
     /// and drops nothing.
     ///
+    /// A re-pick the new base's tree already contains is dropped when the
+    /// new base is itself within `applied_in`'s history — provably
+    /// upstream — and kept as an empty commit otherwise, so work that has
+    /// not reached the remote is not lost.
+    ///
     /// On failure the branch is restored to its original tip and bookmark and
     /// any stash taken is popped back, best-effort, before the error is
     /// returned. A stash that conflicts with the rebuilt history is
@@ -857,12 +868,16 @@ impl GitKeeper {
             own.retain(|id| !dropped.contains(id));
         }
         let all_dropped = own.is_empty();
+        // A redundant re-pick may only be dropped when the new base is
+        // provably upstream — within the history that counts as upstream.
+        let base_upstream =
+            applied_in.is_some_and(|applied_in| self.is_ancestor(new_base, applied_in));
 
         let stashed = worktree.stash_tracked_changes()?;
 
         let rebuilt = (|| -> Result<()> {
             worktree.hard_reset_to(&new_base.to_string())?;
-            worktree.cherry_pick(own.iter())?;
+            worktree.cherry_pick(own.iter(), base_upstream)?;
             self.set_base_commit(branch, new_base)
         })();
 
@@ -1251,15 +1266,17 @@ impl GitKeeper {
     /// descendants are skipped. Commits already change-equivalent to one on
     /// the parent's remote-tracking branch — not merely on local main,
     /// which may hold unpushed commits — are dropped instead of re-picked;
-    /// with `force`, all of the branch's own commits are dropped.
+    /// a re-pick whose change only the unpushed local parent's tree already
+    /// holds is kept as an empty commit; with `force`, all of the branch's
+    /// own commits are dropped.
     ///
     /// With `prune`, a branch whose work is provably upstream is removed
     /// with [`Self::remove_and_reparent`]: every one of its own commits was
     /// dropped as already applied, re-picking them landed on a parent tip
-    /// that is itself on the remote, or it holds no commits of its own on a
-    /// base the remote already contains. The removal is never forced: a
-    /// branch that cannot be removed is recorded in
-    /// [`UpdateOutcome::failed`]. The default branch is never pruned.
+    /// that is itself on the remote, or it holds no commits of its own.
+    /// The removal is never forced: a branch that cannot be removed is
+    /// recorded in [`UpdateOutcome::failed`]. The default branch is never
+    /// pruned.
     ///
     /// The pull's `on_conflict` handler is passed through to [`Self::pull`];
     /// rebuild conflicts instead fail into [`UpdateOutcome::failed`]. With
@@ -1411,12 +1428,9 @@ impl GitKeeper {
                 };
                 if prune && branch != default_branch {
                     let tip = self.inner.refname_to_id(&format!("refs/heads/{branch}"))?;
-                    // Prune an empty branch only when its base is provably
-                    // upstream: an ancestor of the parent's remote tip.
-                    if tip == bookmark
-                        && remote_tip
-                            .is_some_and(|remote_tip| self.is_ancestor(bookmark, remote_tip))
-                    {
+                    // An empty branch holds no commits of its own, so
+                    // pruning it cannot lose work.
+                    if tip == bookmark {
                         return Ok(UpdateStep::Prunable);
                     }
                 }
@@ -5217,7 +5231,7 @@ q6
 
         // The same change lands on local main but stays unpushed: nothing
         // on the remote proves A's work is upstream, so --prune must keep
-        // the branch.
+        // the branch and its commit.
         repo.write_file("a.txt", "A content");
         repo.commit_all("the same change, only local");
 
@@ -5227,14 +5241,13 @@ q6
         assert!(outcome.pruned.is_empty(), "A's change is not upstream");
         assert!(repo.has_branch("A"));
         assert_eq!(
-            repo.git_stdout(&["rev-parse", "refs/heads/A"]),
-            repo.git_stdout(&["rev-parse", "refs/heads/main"]),
-            "the re-pick is already applied on main's tip, and A stays"
+            repo.git_stdout(&["log", "--format=%s", "refs/heads/A"]),
+            "a commit\nthe same change, only local\ninitial",
+            "the re-pick is kept, empty, on main's unpushed tip"
         );
 
-        // A second update must not prune it either: A now sits on main's
-        // unpushed tip with its bookmark there, holding no commits of its
-        // own — but the base is not on the remote.
+        // A second update must leave it alone: the bookmark moved with the
+        // rebuild to main's tip, and main has not moved since.
         let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
 
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
@@ -5341,6 +5354,26 @@ q6
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(outcome.pruned, ["A"]);
         assert!(outcome.up_to_date.is_empty());
+        assert!(!repo.has_branch("A"), "the empty branch is removed");
+    }
+
+    #[test]
+    fn update_prune_removes_an_empty_branch_whose_base_is_unpushed() {
+        let mut repo = TestRepo::new("main");
+        repo.add_origin("main");
+        repo.write_file("main.txt", "main content");
+        repo.commit_all("main commit");
+
+        // A hangs off main's unpushed tip and holds no commits of its own,
+        // so pruning cannot lose work even though the remote proves nothing.
+        repo.keeper()
+            .create("A", Some("main"), None, false)
+            .unwrap();
+
+        let outcome = repo.keeper().update(None, &[], false, true, None).unwrap();
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.pruned, ["A"]);
         assert!(!repo.has_branch("A"), "the empty branch is removed");
     }
 
