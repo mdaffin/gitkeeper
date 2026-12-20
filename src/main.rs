@@ -1039,6 +1039,9 @@ fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Erro
     let selection = Select::new()
         .items(branches.clone())
         .with_prompt(format!("Select the branch to {purpose}"))
+        // dialoguer starts with nothing highlighted, so Enter is inert until a
+        // navigation key moves the selection.
+        .default(0)
         .interact_opt()
         .map_err(err_to_error)?;
     match selection {
