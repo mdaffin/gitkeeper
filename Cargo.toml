@@ -11,7 +11,7 @@ path = "src/main.rs"
 color-eyre = "0.6"
 console = "0.16"
 ctrlc = "3"
-defcmd = { version = "0.3.0", features = ["color-eyre"] }
+defcmd = { version = "0.3.1", features = ["color-eyre"] }
 dialoguer = "0.12"
 git2 = { version = "0.21.0", features = ["https", "ssh"] }
 http = "1"
