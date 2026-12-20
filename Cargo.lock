@@ -581,10 +581,13 @@ dependencies = [
  "defcmd",
  "dialoguer",
  "git2",
+ "http",
  "octocrab",
  "quickcheck",
  "quickcheck_macros",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

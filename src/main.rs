@@ -693,9 +693,8 @@ fn pr(
 /// Log in to GitHub for the PR features
 #[command("auth login")]
 fn auth_login() -> Result<(), Error> {
-    unimplemented!(
-        "gk auth login: GitHub authentication is not yet implemented; the login flow — device flow plus token storage — is deferred"
-    )
+    github::login()?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1174,6 +1173,12 @@ impl std::fmt::Debug for Error {
 impl From<git2::Error> for Error {
     fn from(error: git2::Error) -> Self {
         Error(eyre::eyre!("{}", error.message()))
+    }
+}
+
+impl From<Report> for Error {
+    fn from(report: Report) -> Self {
+        Error(report)
     }
 }
 
