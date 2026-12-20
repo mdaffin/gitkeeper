@@ -267,7 +267,7 @@ fn cherry_pick(
         None => repo.create(&branch, from.as_deref(), remote.as_deref(), force)?,
     };
 
-    worktree.cherry_pick(&commits)?;
+    worktree.cherry_pick(&commits, true)?;
 
     if push {
         let push_remote = match &remote {
@@ -729,6 +729,12 @@ fn pr(
             bail!("the parent branch {base} has no open PR; open one first with `gk pr -b {base}`");
         }
         worktree.push(&remote, force)?;
+        let suffix = if force { " (force)" } else { "" };
+        println!(
+            "pushed {} to {}{suffix}",
+            color::branch(&branch),
+            color::remote(&remote)
+        );
         let (title, body) = pr_title_and_body(&repo, &branch)?;
         github::open_pr(
             &crab,
@@ -1039,6 +1045,9 @@ fn prompt_branch(repo: &GitKeeper, purpose: &str) -> Result<Option<String>, Erro
     let selection = Select::new()
         .items(branches.clone())
         .with_prompt(format!("Select the branch to {purpose}"))
+        // dialoguer starts with nothing highlighted, so Enter is inert until a
+        // navigation key moves the selection.
+        .default(0)
         .interact_opt()
         .map_err(err_to_error)?;
     match selection {

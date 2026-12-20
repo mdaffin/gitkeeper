@@ -216,7 +216,8 @@ impl Worktree {
     ///
     /// Each commit keeps its original message and author; the committer comes
     /// from the environment. A pick that results in no changes (already
-    /// applied) is skipped rather than creating an empty commit.
+    /// applied) is skipped when `skip_same_tree`, and recorded as an empty
+    /// commit otherwise.
     ///
     /// Returns the ids of the new commits, in the order they were created.
     /// A pick that conflicts is an error naming the commit and the conflicting
@@ -229,7 +230,7 @@ impl Worktree {
     /// let gk = GitKeeper::discover(".")?;
     /// let wt = gk.worktree_for_branch("feature")?;
     /// // Pick main's tip onto this worktree's branch.
-    /// let picked = wt.cherry_pick(["refs/heads/main"])?;
+    /// let picked = wt.cherry_pick(["refs/heads/main"], true)?;
     /// # let _ = picked;
     /// # Ok(())
     /// # }
@@ -237,6 +238,7 @@ impl Worktree {
     pub fn cherry_pick(
         &self,
         commits: impl IntoIterator<Item = impl AsRef<str>>,
+        skip_same_tree: bool,
     ) -> Result<Vec<git2::Oid>> {
         let original_head = self.repo.head()?.peel_to_commit()?;
         let original = original_head.id();
@@ -277,11 +279,17 @@ impl Worktree {
                     ));
                 }
                 let tree_id = index.write_tree()?;
-                if tree_id == head.tree()?.id() {
-                    continue;
-                }
+                let tree = if tree_id == head.tree()?.id() {
+                    if skip_same_tree {
+                        continue;
+                    }
+                    // The head's tree already holds the change: record the
+                    // commit as empty so the pick is not lost.
+                    head.tree()?
+                } else {
+                    self.repo.find_tree(tree_id)?
+                };
 
-                let tree = self.repo.find_tree(tree_id)?;
                 let message = commit.message()?;
                 let oid = self.repo.commit(
                     Some("HEAD"),
@@ -1290,7 +1298,7 @@ mod cherry_pick_tests {
 
         let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let second = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+        let picked = worktree.cherry_pick([&first, &second], true).unwrap();
 
         assert_eq!(picked.len(), 2, "one new commit per picked commit");
         assert_eq!(
@@ -1320,7 +1328,7 @@ mod cherry_pick_tests {
         repo.commit_all("first");
         let first = repo.git_stdout(&["rev-parse", "HEAD"]);
 
-        worktree.cherry_pick([&first]).unwrap();
+        worktree.cherry_pick([&first], true).unwrap();
 
         let gitdir = repo.git_stdout(&["-C", wt, "rev-parse", "--absolute-git-dir"]);
         for state in ["CHERRY_PICK_HEAD", "MERGE_MSG"] {
@@ -1345,7 +1353,7 @@ mod cherry_pick_tests {
         let base = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
         let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let second = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+        let picked = worktree.cherry_pick([&first, &second], true).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
@@ -1374,7 +1382,7 @@ mod cherry_pick_tests {
         repo.commit_all("the original message");
 
         let commit = repo.git_stdout(&["rev-parse", "HEAD"]);
-        worktree.cherry_pick([&commit]).unwrap();
+        worktree.cherry_pick([&commit], true).unwrap();
 
         assert_eq!(
             repo.git_stdout(&["-C", wt, "log", "--format=%s", "-1"]),
@@ -1401,7 +1409,7 @@ mod cherry_pick_tests {
 
         let abbrev = repo.git_stdout(&["rev-parse", "--short=7", "HEAD~1"]);
         let full = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let picked = worktree.cherry_pick([&abbrev, &full]).unwrap();
+        let picked = worktree.cherry_pick([&abbrev, &full], true).unwrap();
 
         assert_eq!(picked.len(), 2, "both abbreviated and full shas resolve");
         assert!(
@@ -1424,13 +1432,37 @@ mod cherry_pick_tests {
 
         let first = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let second = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let picked = worktree.cherry_pick([&first, &second]).unwrap();
+        let picked = worktree.cherry_pick([&first, &second], true).unwrap();
 
         assert!(picked.is_empty(), "already-applied commits are skipped");
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
             head_before,
             "skipped commits do not move the head"
+        );
+    }
+
+    #[test]
+    fn cherry_pick_records_an_already_applied_commit_as_empty_when_not_skipping() {
+        let mut repo = TestRepo::new("main");
+        repo.write_file("a.txt", "1");
+        repo.commit_all("first");
+        let worktree = created(&mut repo);
+        let wt = worktree.path().to_str().unwrap();
+
+        let first = repo.git_stdout(&["rev-parse", "HEAD"]);
+        let picked = worktree.cherry_pick([&first], false).unwrap();
+
+        assert_eq!(picked.len(), 1, "the already-applied commit is kept");
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "log", "--format=%s", "-1"]),
+            "first",
+            "the empty commit keeps its message"
+        );
+        assert_eq!(
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD^{tree}"]),
+            repo.git_stdout(&["-C", wt, "rev-parse", "HEAD~1^{tree}"]),
+            "the commit is empty: its tree equals the parent's"
         );
     }
 
@@ -1450,7 +1482,9 @@ mod cherry_pick_tests {
         let first = repo.git_stdout(&["rev-parse", "HEAD~2"]);
         let second = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let third = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let picked = worktree.cherry_pick([&first, &second, &third]).unwrap();
+        let picked = worktree
+            .cherry_pick([&first, &second, &third], true)
+            .unwrap();
 
         assert_eq!(picked.len(), 1, "only the new commit is picked");
         assert_eq!(
@@ -1473,7 +1507,7 @@ mod cherry_pick_tests {
         repo.commit_all("first");
         let commit = repo.git_stdout(&["rev-parse", "HEAD"]);
 
-        worktree.cherry_pick([&commit]).unwrap();
+        worktree.cherry_pick([&commit], true).unwrap();
 
         assert!(
             worktree.path().join("local.txt").exists(),
@@ -1503,7 +1537,7 @@ mod cherry_pick_tests {
 
         let a = repo.git_stdout(&["rev-parse", "HEAD~1"]);
         let b = repo.git_stdout(&["rev-parse", "HEAD"]);
-        let err = worktree.cherry_pick([&a, &b]).unwrap_err();
+        let err = worktree.cherry_pick([&a, &b], true).unwrap_err();
         assert!(
             err.message().contains("x.txt"),
             "the conflict names the conflicting path: {}",
@@ -1542,7 +1576,7 @@ mod cherry_pick_tests {
         let wt = worktree.path().to_str().unwrap();
         let head_before = repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]);
 
-        assert!(worktree.cherry_pick(["does-not-exist"]).is_err());
+        assert!(worktree.cherry_pick(["does-not-exist"], true).is_err());
         assert_eq!(
             repo.git_stdout(&["-C", wt, "rev-parse", "HEAD"]),
             head_before,

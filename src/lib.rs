@@ -115,11 +115,12 @@ pub struct UpdateOutcome {
     /// The branches whose parent has not moved, so rebuilding would only
     /// rewrite shas; skipped.
     pub up_to_date: Vec<String>,
-    /// The branches `--prune` removed because they hold no commits of their
-    /// own — already empty, or emptied by the rebuild with everything they
-    /// held now in their parent's history. Their children were reparented
-    /// onto their parent. The default branch is never pruned. Empty without
-    /// `prune`.
+    /// The branches `--prune` removed because their work is provably
+    /// upstream: every own commit dropped as change-equivalent to one on
+    /// the parent's remote-tracking branch, re-picks landing on a parent tip
+    /// that is itself on the remote, or no own commits at all. Their
+    /// children were reparented onto their parent. The default branch is
+    /// never pruned. Empty without `prune`.
     pub pruned: Vec<String>,
     /// The branches that could not be rebuilt, or could not be pruned after
     /// rebuilding, each with the error reported for it. A failed branch's
