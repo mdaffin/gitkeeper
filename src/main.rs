@@ -729,6 +729,12 @@ fn pr(
             bail!("the parent branch {base} has no open PR; open one first with `gk pr -b {base}`");
         }
         worktree.push(&remote, force)?;
+        let suffix = if force { " (force)" } else { "" };
+        println!(
+            "pushed {} to {}{suffix}",
+            color::branch(&branch),
+            color::remote(&remote)
+        );
         let (title, body) = pr_title_and_body(&repo, &branch)?;
         github::open_pr(
             &crab,
